@@ -13,6 +13,7 @@ import {
 } from "@cantoo/pdf-lib";
 import type { DisplayList } from "@blank-sheet/doc-core";
 import { resolveGlyphOutline, type LoadedFont } from "@blank-sheet/doc-core";
+import { throwIfAborted, yieldToBrowser, type Progress } from "./async.js";
 
 /**
  * Degree-elevates a quadratic Bezier to the cubic form PDF path operators
@@ -37,6 +38,11 @@ function quadraticToCubic(
   };
 }
 
+export interface RenderToPdfOptions {
+  onProgress?: (progress: Progress) => void;
+  signal?: AbortSignal;
+}
+
 /**
  * Renders a DisplayList to PDF bytes by emitting the exact same glyph
  * outlines used for canvas as raw filled vector paths — deliberately
@@ -45,12 +51,19 @@ function quadraticToCubic(
  * computed layout. The tradeoff: this PDF's text is not selectable or
  * searchable, which is fine for a POC whose only job is to prove the
  * shared layout engine produces matching geometry.
+ *
+ * Yields to the browser once per page (see async.ts) — building a page's
+ * worth of PDF path operators is synchronous CPU work, and a large
+ * document (hundreds of pages) run as one uninterrupted loop is exactly
+ * what makes a tab look frozen, independent of total run time.
  */
 export async function renderToPdf(
   displayList: DisplayList,
   fonts: Record<string, LoadedFont>,
+  options?: RenderToPdfOptions,
 ): Promise<Uint8Array> {
   const pdfDoc = await PDFDocument.create();
+  const total = displayList.pages.length;
 
   for (const page of displayList.pages) {
     const pdfPage = pdfDoc.addPage([page.size.width, page.size.height]);
@@ -126,6 +139,10 @@ export async function renderToPdf(
       ops.push(fill(), popGraphicsState());
       pdfPage.pushOperators(...ops);
     }
+
+    options?.onProgress?.({ done: page.pageIndex + 1, total });
+    throwIfAborted(options?.signal);
+    await yieldToBrowser();
   }
 
   return pdfDoc.save();

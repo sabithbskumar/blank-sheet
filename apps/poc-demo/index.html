@@ -32,6 +32,13 @@
         padding: 6px 12px;
         cursor: pointer;
       }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #cancelBtn {
+        color: #b91c1c;
+      }
       #boldBtn,
       #italicBtn {
         padding: 6px 10px;
@@ -112,9 +119,14 @@
       <button id="italicBtn"><i>I</i></button>
       <button id="exportBtn">Export PDF</button>
       <button id="diffBtn">Run Diff Check</button>
+      <button id="cancelBtn" hidden>Cancel</button>
+      <button id="stressTestBtn" title="Replaces the document with a large one, for testing export/diff responsiveness">
+        Load stress-test doc
+      </button>
       <span id="result"></span>
     </div>
     <div id="pages"></div>
+    <div id="diffSummary" style="font-size: 12px; margin-top: 8px; white-space: pre-wrap"></div>
     <div id="diffOutput"></div>
     <script type="module" src="/src/main.ts"></script>
   </body>

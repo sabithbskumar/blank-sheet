@@ -3,19 +3,23 @@ import type { EditorState, Transaction } from "prosemirror-state";
 import { createPageCanvas } from "./canvasRenderer.js";
 import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
-import { FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
+import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
 import { schema } from "./editor/schema.js";
 import { createInitialState, isMarkActive, setSelectionAt, toggleMark } from "./editor/state.js";
 import { setupInput } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { hitTestPoint } from "./editor/hitTest.js";
+import { CancelledError } from "./async.js";
 
 const pagesEl = document.getElementById("pages") as HTMLDivElement;
 const resultEl = document.getElementById("result") as HTMLSpanElement;
 const diffOutputEl = document.getElementById("diffOutput") as HTMLDivElement;
+const diffSummaryEl = document.getElementById("diffSummary") as HTMLDivElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
+const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
+const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
 const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
@@ -58,6 +62,15 @@ let currentFontSet: FontSet | null = null;
 let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
 const overlay = new EditorOverlay();
+
+let activeAbortController: AbortController | null = null;
+function setBusy(busy: boolean): void {
+  exportBtn.disabled = busy;
+  diffBtn.disabled = busy;
+  stressTestBtn.disabled = busy;
+  fontSelectEl.disabled = busy;
+  cancelBtn.hidden = !busy;
+}
 
 function dispatch(tr: Transaction): void {
   editorState = editorState.apply(tr);
@@ -177,47 +190,107 @@ async function main(): Promise<void> {
     window.addEventListener("mouseup", onUp);
   });
 
+  cancelBtn.onclick = () => {
+    activeAbortController?.abort();
+  };
+
+  stressTestBtn.onclick = () => {
+    editorState = createInitialState(buildStressTestParagraphs());
+    render();
+  };
+
   exportBtn.onclick = async () => {
     if (!currentDisplayList || !currentFontSet) return;
-    resultEl.textContent = "Exporting PDF…";
-    const fonts = fontsRecord(currentFontSet);
-    const pdfBytes = await renderToPdf(currentDisplayList, fonts);
-    const blob = new Blob([pdfBytes as BlobPart], { type: "application/pdf" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "poc-export.pdf";
-    a.click();
-    URL.revokeObjectURL(url);
-    resultEl.textContent = `Exported PDF (${currentDisplayList.pages.length} pages, ${pdfBytes.byteLength} bytes).`;
+    const controller = new AbortController();
+    activeAbortController = controller;
+    setBusy(true);
+    try {
+      const fonts = fontsRecord(currentFontSet);
+      const pdfBytes = await renderToPdf(currentDisplayList, fonts, {
+        signal: controller.signal,
+        onProgress: ({ done, total }) => {
+          resultEl.textContent = `Exporting PDF… page ${done} / ${total}`;
+        },
+      });
+      const blob = new Blob([pdfBytes as BlobPart], { type: "application/pdf" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "poc-export.pdf";
+      a.click();
+      URL.revokeObjectURL(url);
+      resultEl.textContent = `Exported PDF (${currentDisplayList.pages.length} pages, ${pdfBytes.byteLength} bytes).`;
+    } catch (err) {
+      if (err instanceof CancelledError) {
+        resultEl.textContent = "Export cancelled.";
+      } else {
+        throw err;
+      }
+    } finally {
+      activeAbortController = null;
+      setBusy(false);
+    }
   };
 
   diffBtn.onclick = async () => {
     if (!currentDisplayList || !currentFontSet) return;
     const displayList = currentDisplayList;
-    const fonts = fontsRecord(currentFontSet);
-    resultEl.textContent = "Exporting PDF and running diff check…";
+    const controller = new AbortController();
+    activeAbortController = controller;
+    setBusy(true);
     diffOutputEl.innerHTML = "";
-    const pdfBytes = await renderToPdf(displayList, fonts);
-    const results = await diffAgainstPdf(displayList, fonts, pdfBytes);
+    diffSummaryEl.textContent = "";
+    try {
+      const fonts = fontsRecord(currentFontSet);
+      const pdfBytes = await renderToPdf(displayList, fonts, {
+        signal: controller.signal,
+        onProgress: ({ done, total }) => {
+          resultEl.textContent = `Exporting PDF for diff check… page ${done} / ${total}`;
+        },
+      });
+      const report = await diffAgainstPdf(displayList, fonts, pdfBytes, {
+        signal: controller.signal,
+        onProgress: ({ done, total }) => {
+          resultEl.textContent = `Running diff check… page ${done} / ${total}`;
+        },
+      });
 
-    let worst = 0;
-    for (const r of results) {
-      worst = Math.max(worst, r.mismatchRatio);
-      const wrap = document.createElement("div");
-      const label = document.createElement("div");
-      label.className = "diffLabel";
-      label.textContent = `page ${r.pageIndex + 1}: ${(r.mismatchRatio * 100).toFixed(3)}% mismatched pixels`;
-      r.diffCanvas.style.width = `${r.width / 2}px`;
-      r.diffCanvas.style.height = `${r.height / 2}px`;
-      wrap.appendChild(r.diffCanvas);
-      wrap.appendChild(label);
-      diffOutputEl.appendChild(wrap);
+      let worst = 0;
+      for (const s of report.summaries) worst = Math.max(worst, s.mismatchRatio);
+
+      for (const r of report.details) {
+        const wrap = document.createElement("div");
+        const label = document.createElement("div");
+        label.className = "diffLabel";
+        label.textContent = `page ${r.pageIndex + 1}: ${(r.mismatchRatio * 100).toFixed(3)}% mismatched pixels`;
+        r.diffCanvas.style.width = `${r.width / 2}px`;
+        r.diffCanvas.style.height = `${r.height / 2}px`;
+        wrap.appendChild(r.diffCanvas);
+        wrap.appendChild(label);
+        diffOutputEl.appendChild(wrap);
+      }
+
+      diffSummaryEl.textContent =
+        `${report.summaries.length} page(s) summarized; showing bitmap detail for the worst ${report.details.length}.\n` +
+        [...report.summaries]
+          .sort((a, b) => b.mismatchRatio - a.mismatchRatio)
+          .slice(0, 5)
+          .map((s) => `  page ${s.pageIndex + 1}: ${(s.mismatchRatio * 100).toFixed(3)}%`)
+          .join("\n");
+
+      resultEl.textContent =
+        `Diff complete across ${report.summaries.length} page(s). Worst-page mismatch: ${(worst * 100).toFixed(3)}% ` +
+        `(expect a small nonzero value from antialiasing fuzz, not exactly 0%).`;
+    } catch (err) {
+      if (err instanceof CancelledError) {
+        resultEl.textContent = "Diff check cancelled.";
+      } else {
+        throw err;
+      }
+    } finally {
+      activeAbortController = null;
+      setBusy(false);
     }
-
-    resultEl.textContent =
-      `Diff complete across ${results.length} page(s). Worst-page mismatch: ${(worst * 100).toFixed(3)}% ` +
-      `(expect a small nonzero value from antialiasing fuzz, not exactly 0%).`;
   };
 }
 

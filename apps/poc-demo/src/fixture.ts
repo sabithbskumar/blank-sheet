@@ -56,3 +56,14 @@ export const PARAGRAPHS: string[] = [
   "None of this proves the architecture is finished. Editing, a blinking caret, text selection, bold and italic runs, multiple fonts, right to left text, and font fallback for scripts this font does not cover are all deliberately out of scope here. What this proof of concept is meant to establish is much narrower and much more foundational: that a single shared layout computation can drive two structurally different output targets and have them agree on geometry, which is the one assumption the rest of the project depends on.",
   "If the exported PDF page, rasterized back into an image and compared pixel by pixel against the canvas rendering of the same page, shows differences limited to ordinary antialiasing at the edges of glyphs, that is success. Two independent rasterizers will never produce byte identical pixels for the same filled curve, and chasing that would be chasing the wrong target. What the diff check below is actually looking for is the absence of any structural disagreement about where the shapes themselves are.",
 ];
+
+// The base fixture lays out to ~2 pages; repeating it ~150x lands around
+// 300 pages. Doesn't need to be exact — this exists purely to exercise
+// export/diff responsiveness on a large document, not as a realistic
+// document. A durable dev tool, not a one-off test script.
+export function buildStressTestParagraphs(targetPages = 300, pagesPerBaseSet = 2): string[] {
+  const repeatCount = Math.ceil(targetPages / pagesPerBaseSet);
+  const out: string[] = [];
+  for (let i = 0; i < repeatCount; i++) out.push(...PARAGRAPHS);
+  return out;
+}
