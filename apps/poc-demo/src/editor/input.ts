@@ -1,5 +1,6 @@
 import type { EditorState, Transaction } from "prosemirror-state";
 import { undo, redo } from "prosemirror-history";
+import { ReplaceError } from "prosemirror-model";
 import type { DisplayList } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import {
@@ -12,6 +13,7 @@ import {
   toggleMark,
 } from "./state.js";
 import { moveVertical } from "./hitTest.js";
+import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipboard.js";
 
 export interface EditorController {
   textarea: HTMLTextAreaElement;
@@ -33,7 +35,7 @@ export function setupInput(
   getState: () => EditorState,
   getDisplayList: () => DisplayList,
   getLineHeightPt: () => number,
-  dispatch: (tr: Transaction) => void,
+  rawDispatch: (tr: Transaction) => void,
 ): EditorController {
   const textarea = document.createElement("textarea");
   textarea.setAttribute("aria-hidden", "true");
@@ -55,6 +57,25 @@ export function setupInput(
   const clearBuffer = (): void => {
     textarea.value = "";
   };
+
+  // Mirrors the current ProseMirror selection into the textarea as selected
+  // plain text after every transaction. Without this, the textarea's value
+  // is cleared and unselected after every keystroke, and some browsers
+  // won't reliably fire native copy/cut on a focused-but-empty-and-
+  // unselected text control — this guarantees there's always "something"
+  // selected for the native clipboard command to act on. Also gives a free
+  // plain-text fallback if clipboardData is ever unavailable.
+  function syncTextareaSelection(): void {
+    const state = getState();
+    const { from, to } = state.selection;
+    textarea.value = state.doc.textBetween(from, to, "\n");
+    textarea.setSelectionRange(0, textarea.value.length);
+  }
+
+  function dispatch(tr: Transaction): void {
+    rawDispatch(tr);
+    syncTextareaSelection();
+  }
 
   function moveCaretTo(pos: number, extend: boolean): void {
     const state = getState();
@@ -137,6 +158,40 @@ export function setupInput(
     if (composing) return; // compositionend handles IME-committed text
     const text = textarea.value;
     if (text) dispatch(insertText(getState(), text));
+    clearBuffer();
+  });
+
+  textarea.addEventListener("copy", (e: ClipboardEvent) => {
+    const state = getState();
+    if (state.selection.empty || !e.clipboardData) return;
+    e.preventDefault();
+    writeClipboard(e.clipboardData, state);
+  });
+
+  textarea.addEventListener("cut", (e: ClipboardEvent) => {
+    const state = getState();
+    if (state.selection.empty || !e.clipboardData) return;
+    e.preventDefault();
+    writeClipboard(e.clipboardData, state);
+    dispatch(state.tr.deleteSelection());
+  });
+
+  textarea.addEventListener("paste", (e: ClipboardEvent) => {
+    if (!e.clipboardData) return; // let native paste fall through into the textarea, handled by the input listener
+    e.preventDefault();
+    const html = e.clipboardData.getData("text/html");
+    const state = getState();
+    const slice = html
+      ? parseHtmlToSlice(html)
+      : parsePlainTextToSlice(e.clipboardData.getData("text/plain"), state.storedMarks || state.selection.$from.marks());
+    if (!slice) return;
+    const { from, to } = state.selection;
+    try {
+      dispatch(state.tr.replace(from, to, slice));
+    } catch (err) {
+      if (!(err instanceof ReplaceError)) throw err;
+      // malformed/unsupported clipboard payload — drop silently rather than crash
+    }
     clearBuffer();
   });
 
