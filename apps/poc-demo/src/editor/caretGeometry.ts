@@ -85,6 +85,35 @@ export function caretRectFor(displayList: DisplayList, pos: number, lineHeightPt
   };
 }
 
+/**
+ * The [start, end] doc-position range of the visual line containing `pos` —
+ * spans every run sharing that line's (pageIndex, originY), the same
+ * "same visual line" grouping moveVertical (hitTest.ts) already uses for
+ * lines split into multiple sub-runs by a style boundary.
+ *
+ * Deliberately does NOT reuse `findRunContaining` directly: at a soft-wrap
+ * boundary (one line's docPosEnd == the next line's docPosStart), that
+ * function is biased toward the *next* line (needed for Down-arrow to land
+ * on the line below rather than tying back to the line above). Home/End
+ * want the opposite bias — resolving to the line a boundary position
+ * *terminates*, not the one it starts — otherwise pressing End again right
+ * after a Shift+End selection (whose head sits exactly on that boundary)
+ * would jump forward into the next line instead of staying put.
+ */
+export function lineBoundsFor(displayList: DisplayList, pos: number): { start: number; end: number } | null {
+  const runs = allRunsInOrder(displayList);
+  const current = runs.find((r) => r.run.docPosEnd === pos) ?? findRunContaining(displayList, pos);
+  if (!current) return null;
+  let start = current.run.docPosStart;
+  let end = current.run.docPosEnd;
+  for (const { pageIndex, run } of runs) {
+    if (pageIndex !== current.pageIndex || run.originY !== current.run.originY) continue;
+    start = Math.min(start, run.docPosStart);
+    end = Math.max(end, run.docPosEnd);
+  }
+  return { start, end };
+}
+
 export function selectionRectsFor(
   displayList: DisplayList,
   from: number,

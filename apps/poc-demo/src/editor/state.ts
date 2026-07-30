@@ -48,6 +48,10 @@ export function setSelectionAt(state: EditorState, anchor: number, head: number 
   return state.tr.setSelection(TextSelection.create(state.doc, anchor, head));
 }
 
+export function selectAll(state: EditorState): Transaction {
+  return state.tr.setSelection(TextSelection.create(state.doc, 1, state.doc.content.size - 1));
+}
+
 /** Whether `mark` is active at the current selection/cursor — for toolbar button state. */
 export function isMarkActive(state: EditorState, mark: MarkType): boolean {
   const { from, to, empty } = state.selection;

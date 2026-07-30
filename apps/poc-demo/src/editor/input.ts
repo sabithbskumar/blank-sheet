@@ -8,11 +8,13 @@ import {
   deleteForward,
   insertText,
   moveHorizontal,
+  selectAll,
   setSelectionAt,
   splitParagraph,
   toggleMark,
 } from "./state.js";
 import { moveVertical } from "./hitTest.js";
+import { lineBoundsFor } from "./caretGeometry.js";
 import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipboard.js";
 
 export interface EditorController {
@@ -102,6 +104,11 @@ export function setupInput(
       dispatch(toggleMark(state, schema.marks.em));
       return;
     }
+    if (mod && e.key.toLowerCase() === "a") {
+      e.preventDefault();
+      dispatch(selectAll(state));
+      return;
+    }
 
     switch (e.key) {
       case "ArrowLeft":
@@ -140,6 +147,18 @@ export function setupInput(
         e.preventDefault();
         dispatch(splitParagraph(state));
         return;
+      case "Home": {
+        e.preventDefault();
+        const target = mod ? 1 : lineBoundsFor(getDisplayList(), state.selection.head)?.start;
+        if (target !== undefined) moveCaretTo(target, e.shiftKey);
+        return;
+      }
+      case "End": {
+        e.preventDefault();
+        const target = mod ? state.doc.content.size - 1 : lineBoundsFor(getDisplayList(), state.selection.head)?.end;
+        if (target !== undefined) moveCaretTo(target, e.shiftKey);
+        return;
+      }
       default:
         return;
     }
