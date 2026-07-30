@@ -30,7 +30,7 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
   for (const run of lineRuns) {
     for (const glyph of run.glyphs) {
       const center = run.originX + glyph.x + glyph.advance / 2;
-      if (xPt < center) return glyph.docPos;
+      if (xPt < center) return run.docPosStart + glyph.clusterOffset;
     }
   }
 

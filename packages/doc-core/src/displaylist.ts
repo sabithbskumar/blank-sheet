@@ -28,8 +28,20 @@ export interface PositionedGlyph {
   y: number;
   /** X-advance in points — needed for x-coordinate hit-testing/caret math. */
   advance: number;
-  /** Absolute ProseMirror document position immediately before this glyph's character. */
-  docPos: number;
+  /**
+   * Character offset from the owning GlyphRunItem's `docPosStart` — NOT an
+   * absolute document position. Compute one as
+   * `run.docPosStart + glyph.clusterOffset`.
+   *
+   * Deliberately relative rather than absolute: a glyph's shaped position
+   * within its paragraph is a pure function of that paragraph's own text
+   * and style runs, and never changes when an edit elsewhere in the
+   * document shifts every later paragraph's absolute position by a
+   * constant. Keeping this relative is what lets the layout engine reuse a
+   * cached paragraph's glyph arrays by reference, unmodified, on every
+   * render where only its position (not its content) has changed.
+   */
+  clusterOffset: number;
 }
 
 export interface GlyphRunItem {

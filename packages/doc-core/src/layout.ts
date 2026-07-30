@@ -2,7 +2,7 @@ import type { Node as PMNode } from "prosemirror-model";
 import { pickFont, type FontSet, type LoadedFont } from "./fonts.js";
 import { shapeText } from "./shape.js";
 import { findBreakOpportunities } from "./linebreak.js";
-import type { DisplayList, FontRef, GlyphRunItem, PageDisplayList, RGBA } from "./displaylist.js";
+import type { DisplayList, FontRef, GlyphRunItem, PageDisplayList, PositionedGlyph, RGBA } from "./displaylist.js";
 
 export interface PageStyle {
   pageWidthPt: number;
@@ -48,18 +48,89 @@ interface Line {
   charEnd: number;
 }
 
+/** A maximal run of one line's glyphs sharing one font (a bold/italic boundary). */
+interface CachedSubRun {
+  fontId: string;
+  /** Paragraph-relative char offset range (add the paragraph's contentStart at render time). */
+  charStart: number;
+  charEnd: number;
+  /**
+   * Finished, paragraph-relative glyph positions (see `PositionedGlyph.
+   * clusterOffset`). Reused BY REFERENCE across every render for as long as
+   * this paragraph stays a shape/line-break cache hit — never mutated,
+   * never copied. Assigned directly to `GlyphRunItem.glyphs`.
+   */
+  glyphs: PositionedGlyph[];
+}
+
+/** One visually-broken line, pre-split into font-boundary sub-runs. */
+interface CachedLine {
+  charStart: number;
+  charEnd: number;
+  /** Empty for a blank line (empty paragraph, or a zero-glyph line). */
+  subRuns: CachedSubRun[];
+}
+
+/** Shared, never-mutated placeholder for a blank line's glyph array — avoids allocating a fresh empty array on every render. */
+const EMPTY_GLYPHS: readonly PositionedGlyph[] = [];
+
 /**
- * Caches each paragraph's shaped-and-line-broken result, keyed by the
- * paragraph node's own object reference rather than a content hash.
- * ProseMirror reuses node references for subtrees a transaction didn't
- * touch, so an untouched paragraph is a free reference-equality cache hit —
- * no hashing needed. `Line` stays an internal type; only this opaque handle
- * is public. Invalidated wholesale (see `layoutDocument`) whenever the font
- * set or content width changes, since a cached `Line[]` was shaped/wrapped
- * against a specific font and width.
+ * Converts UAX#14-broken lines (flat LineGlyph[] per line, from
+ * layoutParagraphLines) into the structure LayoutCache stores: each line
+ * pre-split into font-boundary sub-runs, each holding its finished,
+ * paragraph-relative glyph positions. This is exactly the work
+ * layoutDocument's render loop used to redo on every single call (the
+ * font-boundary-detection scan plus one allocation per glyph) — moving it
+ * here means it only reruns when this paragraph's own shape/line-break
+ * result changes, not on every keystroke elsewhere in the document.
+ */
+function buildCachedLines(lines: Line[]): CachedLine[] {
+  return lines.map((line) => {
+    if (line.glyphs.length === 0) {
+      return { charStart: line.charStart, charEnd: line.charEnd, subRuns: [] };
+    }
+
+    const subRuns: CachedSubRun[] = [];
+    let subStart = 0;
+    for (let i = 1; i <= line.glyphs.length; i++) {
+      const boundary = i === line.glyphs.length || line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId;
+      if (!boundary) continue;
+
+      const subGlyphs = line.glyphs.slice(subStart, i);
+      const charStart = subGlyphs[0]!.cluster;
+      const charEnd = i < line.glyphs.length ? line.glyphs[i]!.cluster : line.charEnd;
+
+      subRuns.push({
+        fontId: subGlyphs[0]!.fontId,
+        charStart,
+        charEnd,
+        glyphs: subGlyphs.map((g) => ({
+          glyphId: g.glyphId,
+          x: g.x,
+          y: 0,
+          advance: g.advance,
+          clusterOffset: g.cluster - charStart,
+        })),
+      });
+      subStart = i;
+    }
+    return { charStart: line.charStart, charEnd: line.charEnd, subRuns };
+  });
+}
+
+/**
+ * Caches each paragraph's shaped-and-line-broken-and-sub-run-split result,
+ * keyed by the paragraph node's own object reference rather than a content
+ * hash. ProseMirror reuses node references for subtrees a transaction
+ * didn't touch, so an untouched paragraph is a free reference-equality
+ * cache hit — no hashing needed. `CachedLine` stays an internal type; only
+ * this opaque handle is public. Invalidated wholesale (see
+ * `layoutDocument`) whenever the font set or content width changes, since a
+ * cached `CachedLine[]` was shaped/wrapped against a specific font and
+ * width.
  */
 export interface LayoutCache {
-  paragraphs: WeakMap<PMNode, Line[]>;
+  paragraphs: WeakMap<PMNode, CachedLine[]>;
   generation: string;
 }
 
@@ -230,20 +301,25 @@ export function layoutDocument(
   doc.forEach((child) => {
     const contentStart = runningPos + 1; // entering the block node consumes 1 position
 
-    let lines = cache?.paragraphs.get(child);
-    if (!lines) {
+    let cachedLines = cache?.paragraphs.get(child);
+    if (!cachedLines) {
       const text = child.textContent;
       const styleRuns = splitIntoStyleRuns(child);
       const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
-      lines = layoutParagraphLines(text, paragraphGlyphs, contentWidth);
-      cache?.paragraphs.set(child, lines);
+      const lines = layoutParagraphLines(text, paragraphGlyphs, contentWidth);
+      cachedLines = buildCachedLines(lines);
+      cache?.paragraphs.set(child, cachedLines);
     }
 
-    for (const line of lines) {
+    for (const line of cachedLines) {
+      // Pagination bookkeeping is NOT part of the cache — a paragraph's own
+      // shape never changes, but which page its lines fall on can (earlier
+      // content may have grown/shrunk by whole lines), so this stays a
+      // per-render, per-line check even on a full cache hit.
       if (cursorY + style.lineHeightPt > contentHeight) flushPage();
       const originY = style.margin.top + cursorY + ascenderPt;
 
-      if (line.glyphs.length === 0) {
+      if (line.subRuns.length === 0) {
         // Empty line (empty paragraph) — still needs an anchor run so
         // hit-testing/caret placement has somewhere to land.
         items.push({
@@ -253,41 +329,26 @@ export function layoutDocument(
           fontId: fontSet.regular.id,
           fontSizePt: style.fontSizePt,
           color: style.color,
-          glyphs: [],
+          glyphs: EMPTY_GLYPHS as PositionedGlyph[],
           docPosStart: contentStart + line.charStart,
           docPosEnd: contentStart + line.charEnd,
         });
       } else {
-        // Split the line into sub-runs at style (fontId) boundaries — a
-        // single visual line can contain glyphs from more than one font.
-        let subStart = 0;
-        for (let i = 1; i <= line.glyphs.length; i++) {
-          const boundary = i === line.glyphs.length || line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId;
-          if (!boundary) continue;
-
-          const subGlyphs = line.glyphs.slice(subStart, i);
-          const first = subGlyphs[0]!;
-          const subCharStart = first.cluster;
-          const subCharEnd = i < line.glyphs.length ? line.glyphs[i]!.cluster : line.charEnd;
-
+        for (const subRun of line.subRuns) {
           items.push({
             type: "glyphs",
             originX: style.margin.left,
             originY,
-            fontId: first.fontId,
+            fontId: subRun.fontId,
             fontSizePt: style.fontSizePt,
             color: style.color,
-            glyphs: subGlyphs.map((g) => ({
-              glyphId: g.glyphId,
-              x: g.x,
-              y: 0,
-              advance: g.advance,
-              docPos: contentStart + g.cluster,
-            })),
-            docPosStart: contentStart + subCharStart,
-            docPosEnd: contentStart + subCharEnd,
+            // Reused by reference, unmodified — the entire point of caching
+            // clusterOffset instead of an absolute docPos. Zero per-glyph
+            // allocation on a shape-cache hit.
+            glyphs: subRun.glyphs,
+            docPosStart: contentStart + subRun.charStart,
+            docPosEnd: contentStart + subRun.charEnd,
           });
-          subStart = i;
         }
       }
       cursorY += style.lineHeightPt;

@@ -61,7 +61,7 @@ export function findRunContaining(displayList: DisplayList, pos: number): RunLoc
 
 function xForPosInRun(run: GlyphRunItem, pos: number): number {
   for (const glyph of run.glyphs) {
-    if (glyph.docPos === pos) return run.originX + glyph.x;
+    if (run.docPosStart + glyph.clusterOffset === pos) return run.originX + glyph.x;
   }
   const last = run.glyphs[run.glyphs.length - 1];
   if (last && pos >= run.docPosEnd) return run.originX + last.x + last.advance;
