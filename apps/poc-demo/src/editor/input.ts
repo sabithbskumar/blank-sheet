@@ -20,6 +20,14 @@ import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipb
 export interface EditorController {
   textarea: HTMLTextAreaElement;
   focus(): void;
+  /**
+   * Re-mirrors the current selection into the hidden textarea. Callers that
+   * dispatch transactions outside this module's own `dispatch` wrapper
+   * (e.g. main.ts's mouse-driven selection) need to call this themselves
+   * after each dispatch, or native copy/cut may not reliably fire — some
+   * browsers won't fire `copy` on a focused-but-unselected control.
+   */
+  syncSelection(): void;
 }
 
 /**
@@ -217,5 +225,6 @@ export function setupInput(
   return {
     textarea,
     focus: () => textarea.focus(),
+    syncSelection: syncTextareaSelection,
   };
 }

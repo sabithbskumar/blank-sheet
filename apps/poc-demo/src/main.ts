@@ -4,8 +4,8 @@ import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
 import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
 import { schema } from "./editor/schema.js";
-import { createInitialState, isMarkActive, setSelectionAt, toggleMark } from "./editor/state.js";
-import { setupInput } from "./editor/input.js";
+import { createInitialState, isMarkActive, paragraphRangeAt, setSelectionAt, toggleMark, wordRangeAt } from "./editor/state.js";
+import { setupInput, type EditorController } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { hitTestPoint } from "./editor/hitTest.js";
@@ -74,9 +74,20 @@ function setBusy(busy: boolean): void {
   cancelBtn.hidden = !busy;
 }
 
+// Assigned once setupInput() runs, in main(). Mouse-driven selection
+// (dragAnchor click/drag, and the double/triple-click word/paragraph
+// selection below) dispatches through this module's own dispatch(), which
+// is distinct from the dispatch wrapper closed over inside setupInput() —
+// only that inner wrapper mirrors the selection into the hidden textarea's
+// DOM selection, which is what makes native copy/cut reliably fire. So
+// this dispatch() needs to do the same sync itself for mouse-driven
+// selection changes to be copy-reliable.
+let editorController: EditorController | null = null;
+
 function dispatch(tr: Transaction): void {
   editorState = editorState.apply(tr);
   render();
+  editorController?.syncSelection();
 }
 
 function render(): void {
@@ -145,6 +156,7 @@ async function main(): Promise<void> {
     () => PAGE_STYLE.lineHeightPt,
     dispatch,
   );
+  editorController = controller;
 
   render();
 
@@ -163,6 +175,23 @@ async function main(): Promise<void> {
     if (pos === null) return;
     e.preventDefault();
     controller.focus();
+
+    // MouseEvent.detail is the browser's native multi-click counter
+    // (time/distance-threshold based) — 2 for double-click, 3+ for a real
+    // triple-or-more click within that threshold. >= 3 (not === 3) so a
+    // rapid 4th/5th+ click stays on paragraph-select instead of falling
+    // through to start a fresh drag-selection mid-sequence.
+    if (e.detail >= 3) {
+      const { from, to } = paragraphRangeAt(editorState, pos);
+      dispatch(setSelectionAt(editorState, from, to));
+      return;
+    }
+    if (e.detail === 2) {
+      const { from, to } = wordRangeAt(editorState, pos);
+      dispatch(setSelectionAt(editorState, from, to));
+      return;
+    }
+
     dragAnchor = pos;
     dispatch(setSelectionAt(editorState, pos, pos));
 

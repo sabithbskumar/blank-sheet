@@ -52,6 +52,53 @@ export function selectAll(state: EditorState): Transaction {
   return state.tr.setSelection(TextSelection.create(state.doc, 1, state.doc.content.size - 1));
 }
 
+/**
+ * The [from, to] range of the paragraph containing `pos`. Paragraph is
+ * always exactly depth 1 in this schema (doc: paragraph+), so `$pos.
+ * start(1)/end(1)` give its inline-content bounds directly. The depth === 0
+ * guard matters: `hitTestPoint` (editor/hitTest.ts) has pre-existing
+ * `return 0` fallbacks for cases that are unreachable in normal operation
+ * but real, and position 0 resolves to depth 0 — `$pos.end(1)` throws
+ * there, so without this guard a stray triple-click could crash instead of
+ * degrading to a harmless collapsed selection (matching how the existing
+ * single-click path already always resolves safely).
+ */
+export function paragraphRangeAt(state: EditorState, pos: number): { from: number; to: number } {
+  const $pos = state.doc.resolve(pos);
+  if ($pos.depth === 0) return { from: pos, to: pos };
+  return { from: $pos.start(1), to: $pos.end(1) };
+}
+
+const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
+
+/**
+ * The [from, to] range of the word at `pos`, via the browser's built-in
+ * Unicode word segmentation (no dependency needed). Clicking exactly on a
+ * whitespace/punctuation segment selects that segment literally rather
+ * than snapping to the nearest word — a deliberate simplification, not a
+ * bug, consistent with this being a single discrete click-to-select rather
+ * than full word-aware click-and-drag.
+ */
+export function wordRangeAt(state: EditorState, pos: number): { from: number; to: number } {
+  const $pos = state.doc.resolve(pos);
+  if ($pos.depth === 0) return { from: pos, to: pos };
+  const paraStart = $pos.start(1);
+  const paraEnd = $pos.end(1);
+  const text = state.doc.textBetween(paraStart, paraEnd, "\n");
+  if (text.length === 0) return { from: pos, to: pos };
+  // Clamped so clicking on/after the last character (a completely normal
+  // spot — it's where hitTestPoint lands for any click past the last
+  // glyph) still resolves onto the last word instead of landing one past
+  // the final segment's range and silently collapsing to a caret.
+  const offset = Math.min(pos - paraStart, text.length - 1);
+  for (const seg of wordSegmenter.segment(text)) {
+    if (offset >= seg.index && offset < seg.index + seg.segment.length) {
+      return { from: paraStart + seg.index, to: paraStart + seg.index + seg.segment.length };
+    }
+  }
+  return { from: pos, to: pos }; // unreachable given the clamp above; keeps the function total
+}
+
 /** Whether `mark` is active at the current selection/cursor — for toolbar button state. */
 export function isMarkActive(state: EditorState, mark: MarkType): boolean {
   const { from, to, empty } = state.selection;
