@@ -1,8 +1,69 @@
-import type { PageDisplayList, RGBA } from "@blank-sheet/doc-core";
-import { resolveGlyphOutline, type LoadedFont } from "@blank-sheet/doc-core";
+import type { GlyphRunItem, PageDisplayList, RGBA } from "@blank-sheet/doc-core";
+import { glyphPath, type LoadedFont } from "@blank-sheet/doc-core";
 
 function rgbaToCss(c: RGBA): string {
   return `rgba(${Math.round(c.r * 255)}, ${Math.round(c.g * 255)}, ${Math.round(c.b * 255)}, ${c.a})`;
+}
+
+// Each distinct glyph's shape, in local (unpositioned, unscaled) font-design
+// units, cached once and reused for every occurrence anywhere in the
+// document — never invalidated, since a glyph's shape is a pure function of
+// (font, glyphId), unlike layout output which depends on style/width. This
+// is the same pattern as the PDF renderer's Form XObject cache: without it,
+// repainting a page rebuilds every glyph's moveTo/lineTo/bezierCurveTo/
+// closePath calls from scratch on every occurrence, which was the dominant
+// cost of the typing-freeze bug (closePath alone was 2.5s of a ~6s stall,
+// profiled on a 198-page document).
+const glyphShapeCache = new Map<string, Path2D>();
+
+function getGlyphShape(font: LoadedFont, glyphId: number): Path2D {
+  const key = `${font.id}:${glyphId}`;
+  const cached = glyphShapeCache.get(key);
+  if (cached) return cached;
+
+  const path = new Path2D();
+  for (const cmd of glyphPath(font, glyphId)) {
+    switch (cmd.type) {
+      case "M":
+        path.moveTo(cmd.values[0], cmd.values[1]);
+        break;
+      case "L":
+        path.lineTo(cmd.values[0], cmd.values[1]);
+        break;
+      case "Q":
+        path.quadraticCurveTo(cmd.values[0], cmd.values[1], cmd.values[2], cmd.values[3]);
+        break;
+      case "C":
+        path.bezierCurveTo(cmd.values[0], cmd.values[1], cmd.values[2], cmd.values[3], cmd.values[4], cmd.values[5]);
+        break;
+      case "Z":
+        path.closePath();
+        break;
+    }
+  }
+  glyphShapeCache.set(key, path);
+  return path;
+}
+
+/**
+ * Composes one glyph occurrence's cached local shape into `runPath` at its
+ * absolute position, via `addPath` + transform rather than replaying path
+ * commands. `d` is negative (unlike the PDF renderer's equivalent
+ * transform) because canvas/DisplayList space is y-down while font space is
+ * y-up — the flip that used to happen per-point inside `resolveGlyphOutline`
+ * is folded into this transform instead.
+ */
+function addGlyphToPath(runPath: Path2D, font: LoadedFont, run: GlyphRunItem, glyph: GlyphRunItem["glyphs"][number]): void {
+  const scale = run.fontSizePt / font.unitsPerEm;
+  const shape = getGlyphShape(font, glyph.glyphId);
+  runPath.addPath(shape, {
+    a: scale,
+    b: 0,
+    c: 0,
+    d: -scale,
+    e: run.originX + glyph.x,
+    f: run.originY + glyph.y,
+  });
 }
 
 /** Paints one page's display list into a 2D context already scaled so 1 unit = 1pt. */
@@ -24,29 +85,11 @@ export function paintPageToContext(
     // renderer batches subpaths into a single path-painting operator —
     // safe because separate glyph outlines never overlap under nonzero
     // winding, and it keeps both renderers' painting structure identical.
-    const path = new Path2D();
+    const runPath = new Path2D();
     for (const glyph of item.glyphs) {
-      for (const cmd of resolveGlyphOutline(font, item, glyph)) {
-        switch (cmd.type) {
-          case "M":
-            path.moveTo(cmd.x, cmd.y);
-            break;
-          case "L":
-            path.lineTo(cmd.x, cmd.y);
-            break;
-          case "Q":
-            path.quadraticCurveTo(cmd.x1, cmd.y1, cmd.x, cmd.y);
-            break;
-          case "C":
-            path.bezierCurveTo(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.x, cmd.y);
-            break;
-          case "Z":
-            path.closePath();
-            break;
-        }
-      }
+      addGlyphToPath(runPath, font, item, glyph);
     }
-    ctx.fill(path);
+    ctx.fill(runPath);
   }
 }
 

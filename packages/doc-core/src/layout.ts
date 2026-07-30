@@ -48,6 +48,25 @@ interface Line {
   charEnd: number;
 }
 
+/**
+ * Caches each paragraph's shaped-and-line-broken result, keyed by the
+ * paragraph node's own object reference rather than a content hash.
+ * ProseMirror reuses node references for subtrees a transaction didn't
+ * touch, so an untouched paragraph is a free reference-equality cache hit —
+ * no hashing needed. `Line` stays an internal type; only this opaque handle
+ * is public. Invalidated wholesale (see `layoutDocument`) whenever the font
+ * set or content width changes, since a cached `Line[]` was shaped/wrapped
+ * against a specific font and width.
+ */
+export interface LayoutCache {
+  paragraphs: WeakMap<PMNode, Line[]>;
+  generation: string;
+}
+
+export function createLayoutCache(): LayoutCache {
+  return { paragraphs: new WeakMap(), generation: "" };
+}
+
 // Bold/italic detection is convention-based (matches mark type names, not a
 // specific schema object) so doc-core doesn't need to depend on the app's
 // schema module — any schema naming its marks "strong"/"em" works.
@@ -170,13 +189,28 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
   });
 }
 
-export function layoutDocument(doc: PMNode, fontSet: FontSet, style: PageStyle): DisplayList {
+export function layoutDocument(
+  doc: PMNode,
+  fontSet: FontSet,
+  style: PageStyle,
+  cache?: LayoutCache,
+): DisplayList {
   const contentWidth = style.pageWidthPt - style.margin.left - style.margin.right;
   const contentHeight = style.pageHeightPt - style.margin.top - style.margin.bottom;
   // Baseline is one value per line, from the regular variant's ascender —
   // mixed bold/regular text on a line shares a single baseline, matching
   // real typesetting, regardless of per-glyph font metrics.
   const ascenderPt = fontSet.regular.ascender * (style.fontSizePt / fontSet.regular.unitsPerEm);
+
+  if (cache) {
+    const generation =
+      `${fontSet.regular.id}:${fontSet.bold.id}:${fontSet.italic.id}:${fontSet.boldItalic.id}:` +
+      `${style.fontSizePt}:${contentWidth}`;
+    if (cache.generation !== generation) {
+      cache.paragraphs = new WeakMap();
+      cache.generation = generation;
+    }
+  }
 
   const pages: PageDisplayList[] = [];
   let items: GlyphRunItem[] = [];
@@ -195,10 +229,15 @@ export function layoutDocument(doc: PMNode, fontSet: FontSet, style: PageStyle):
   let runningPos = 0;
   doc.forEach((child) => {
     const contentStart = runningPos + 1; // entering the block node consumes 1 position
-    const text = child.textContent;
-    const styleRuns = splitIntoStyleRuns(child);
-    const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
-    const lines = layoutParagraphLines(text, paragraphGlyphs, contentWidth);
+
+    let lines = cache?.paragraphs.get(child);
+    if (!lines) {
+      const text = child.textContent;
+      const styleRuns = splitIntoStyleRuns(child);
+      const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
+      lines = layoutParagraphLines(text, paragraphGlyphs, contentWidth);
+      cache?.paragraphs.set(child, lines);
+    }
 
     for (const line of lines) {
       if (cursorY + style.lineHeightPt > contentHeight) flushPage();

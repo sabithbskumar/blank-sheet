@@ -1,4 +1,13 @@
-import { layoutDocument, loadFont, type DisplayList, type FontSet, type LoadedFont } from "@blank-sheet/doc-core";
+import {
+  createLayoutCache,
+  layoutDocument,
+  loadFont,
+  type DisplayList,
+  type FontSet,
+  type GlyphRunItem,
+  type LoadedFont,
+  type PageDisplayList,
+} from "@blank-sheet/doc-core";
 import type { EditorState, Transaction } from "prosemirror-state";
 import { createPageCanvas } from "./canvasRenderer.js";
 import { renderToPdf } from "./pdfRenderer.js";
@@ -26,6 +35,58 @@ const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
 
 const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
 const CSS_PX_PER_PT = 96 / 72;
+
+// Deliberately does NOT compare docPos/docPosStart/docPosEnd: those are
+// absolute document positions, and inserting or deleting a single character
+// anywhere shifts every trailing position by a constant amount, even when
+// the actually-painted pixels (glyph ids, their x/y within the run, font,
+// color) are pixel-for-pixel identical. canvasRenderer.ts's paint path
+// never reads those position fields at all — they only matter to
+// hit-testing/caret placement, which read straight from the fresh
+// DisplayList regardless of whether a page's canvas gets repainted.
+// Comparing them here would make almost every edit anywhere in the
+// document mark almost every later page dirty, defeating the point.
+function glyphRunsEqual(a: GlyphRunItem, b: GlyphRunItem): boolean {
+  if (
+    a.fontId !== b.fontId ||
+    a.fontSizePt !== b.fontSizePt ||
+    a.originX !== b.originX ||
+    a.originY !== b.originY ||
+    a.color.r !== b.color.r ||
+    a.color.g !== b.color.g ||
+    a.color.b !== b.color.b ||
+    a.color.a !== b.color.a ||
+    a.glyphs.length !== b.glyphs.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.glyphs.length; i++) {
+    const ga = a.glyphs[i]!;
+    const gb = b.glyphs[i]!;
+    if (ga.glyphId !== gb.glyphId || ga.x !== gb.x || ga.y !== gb.y || ga.advance !== gb.advance) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Full structural comparison, not a cheap-but-lossy fingerprint — deep
+ * comparing a page's worth of glyph numbers costs on the order of a
+ * millisecond, negligible next to the many-hundred-millisecond canvas
+ * repaint it lets us skip, so there's no reason to accept any correctness
+ * risk to save time here.
+ */
+function pagesEqual(a: PageDisplayList, b: PageDisplayList): boolean {
+  if (a.items.length !== b.items.length) return false;
+  for (let i = 0; i < a.items.length; i++) {
+    const x = a.items[i]!;
+    const y = b.items[i]!;
+    if (x.type !== y.type) return false;
+    if (x.type === "glyphs" && y.type === "glyphs" && !glyphRunsEqual(x, y)) return false;
+  }
+  return true;
+}
 
 function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
   return {
@@ -61,6 +122,9 @@ let currentFontOption: FontOption = firstFontOption;
 let currentFontSet: FontSet | null = null;
 let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
+let previousDisplayList: DisplayList | null = null;
+let previousWrappers: HTMLDivElement[] = [];
+const layoutCache = createLayoutCache();
 const overlay = new EditorOverlay();
 
 let activeAbortController: AbortController | null = null;
@@ -81,12 +145,23 @@ function render(): void {
   const fontSet = currentFontSet;
   if (!fontSet) return;
   const fonts = fontsRecord(fontSet);
-  const displayList = layoutDocument(editorState.doc, fontSet, PAGE_STYLE);
+  const displayList = layoutDocument(editorState.doc, fontSet, PAGE_STYLE, layoutCache);
   currentDisplayList = displayList;
 
-  pagesEl.innerHTML = "";
+  // Reuse each page's existing canvas/wrapper untouched when its content is
+  // byte-for-byte identical to last render — on a large document, a single
+  // keystroke only ever changes the glyphs on the page(s) actually edited,
+  // so repainting every page from scratch on every keystroke was the
+  // dominant cost of the typing freeze (confirmed via CPU profiling).
   const wrappers: HTMLDivElement[] = [];
   for (const page of displayList.pages) {
+    const prevPage = previousDisplayList?.pages[page.pageIndex];
+    const prevWrapper = previousWrappers[page.pageIndex];
+    if (prevPage && prevWrapper && pagesEqual(prevPage, page)) {
+      wrappers.push(prevWrapper);
+      continue;
+    }
+
     const canvas = createPageCanvas(page, fonts, ON_SCREEN_PX_PER_PT);
     canvas.classList.add("page");
     const cssWidth = page.size.width * CSS_PX_PER_PT;
@@ -100,9 +175,11 @@ function render(): void {
     wrapper.style.width = `${cssWidth}px`;
     wrapper.style.height = `${cssHeight}px`;
     wrapper.appendChild(canvas);
-    pagesEl.appendChild(wrapper);
     wrappers.push(wrapper);
   }
+  pagesEl.replaceChildren(...wrappers);
+  previousDisplayList = displayList;
+  previousWrappers = wrappers;
   overlay.setPageWrappers(wrappers);
 
   const { from, to, head } = editorState.selection;
