@@ -1,0 +1,24 @@
+{
+  "name": "poc-demo",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@blank-sheet/doc-core": "workspace:*",
+    "@cantoo/pdf-lib": "^2.8.1",
+    "pdfjs-dist": "^6.2.108",
+    "pixelmatch": "^7.2.0",
+    "prosemirror-history": "^1.5.0",
+    "prosemirror-model": "^1.25.11",
+    "prosemirror-state": "^1.4.4",
+    "prosemirror-transform": "^1.12.0"
+  },
+  "devDependencies": {
+    "vite": "^8.1.5"
+  }
+}

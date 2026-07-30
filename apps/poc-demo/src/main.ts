@@ -1,0 +1,227 @@
+import { layoutDocument, loadFont, type DisplayList, type FontSet, type LoadedFont } from "@blank-sheet/doc-core";
+import type { EditorState, Transaction } from "prosemirror-state";
+import { createPageCanvas } from "./canvasRenderer.js";
+import { renderToPdf } from "./pdfRenderer.js";
+import { diffAgainstPdf } from "./diff.js";
+import { FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
+import { schema } from "./editor/schema.js";
+import { createInitialState, isMarkActive, setSelectionAt, toggleMark } from "./editor/state.js";
+import { setupInput } from "./editor/input.js";
+import { EditorOverlay } from "./editor/overlay.js";
+import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { hitTestPoint } from "./editor/hitTest.js";
+
+const pagesEl = document.getElementById("pages") as HTMLDivElement;
+const resultEl = document.getElementById("result") as HTMLSpanElement;
+const diffOutputEl = document.getElementById("diffOutput") as HTMLDivElement;
+const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
+const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
+const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
+const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
+const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
+
+const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
+const CSS_PX_PER_PT = 96 / 72;
+
+function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
+  return {
+    [fontSet.regular.id]: fontSet.regular,
+    [fontSet.bold.id]: fontSet.bold,
+    [fontSet.italic.id]: fontSet.italic,
+    [fontSet.boldItalic.id]: fontSet.boldItalic,
+  };
+}
+
+const fontSetCache = new Map<string, Promise<FontSet>>();
+function getFontSet(option: FontOption): Promise<FontSet> {
+  let pending = fontSetCache.get(option.id);
+  if (!pending) {
+    pending = (async () => {
+      const [regular, bold, italic, boldItalic] = await Promise.all([
+        loadFont(`${option.id}-regular`, option.family, option.urls.regular),
+        loadFont(`${option.id}-bold`, option.family, option.urls.bold),
+        loadFont(`${option.id}-italic`, option.family, option.urls.italic),
+        loadFont(`${option.id}-bold-italic`, option.family, option.urls.boldItalic),
+      ]);
+      return { regular, bold, italic, boldItalic };
+    })();
+    fontSetCache.set(option.id, pending);
+  }
+  return pending;
+}
+
+const firstFontOption = FONT_OPTIONS[0];
+if (!firstFontOption) throw new Error("No font options configured");
+
+let currentFontOption: FontOption = firstFontOption;
+let currentFontSet: FontSet | null = null;
+let editorState: EditorState = createInitialState(PARAGRAPHS);
+let currentDisplayList: DisplayList | null = null;
+const overlay = new EditorOverlay();
+
+function dispatch(tr: Transaction): void {
+  editorState = editorState.apply(tr);
+  render();
+}
+
+function render(): void {
+  const fontSet = currentFontSet;
+  if (!fontSet) return;
+  const fonts = fontsRecord(fontSet);
+  const displayList = layoutDocument(editorState.doc, fontSet, PAGE_STYLE);
+  currentDisplayList = displayList;
+
+  pagesEl.innerHTML = "";
+  const wrappers: HTMLDivElement[] = [];
+  for (const page of displayList.pages) {
+    const canvas = createPageCanvas(page, fonts, ON_SCREEN_PX_PER_PT);
+    canvas.classList.add("page");
+    const cssWidth = page.size.width * CSS_PX_PER_PT;
+    const cssHeight = page.size.height * CSS_PX_PER_PT;
+    canvas.style.width = `${cssWidth}px`;
+    canvas.style.height = `${cssHeight}px`;
+
+    const wrapper = document.createElement("div");
+    wrapper.className = "page-wrapper";
+    wrapper.dataset.pageIndex = String(page.pageIndex);
+    wrapper.style.width = `${cssWidth}px`;
+    wrapper.style.height = `${cssHeight}px`;
+    wrapper.appendChild(canvas);
+    pagesEl.appendChild(wrapper);
+    wrappers.push(wrapper);
+  }
+  overlay.setPageWrappers(wrappers);
+
+  const { from, to, head } = editorState.selection;
+  const caret = caretRectFor(displayList, head, PAGE_STYLE.lineHeightPt);
+  const selections = selectionRectsFor(displayList, from, to, PAGE_STYLE.lineHeightPt);
+  overlay.render(caret, selections);
+
+  boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
+  italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
+
+  resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
+}
+
+function handlePointer(e: MouseEvent): number | null {
+  const el = (e.target as HTMLElement).closest(".page-wrapper") as HTMLDivElement | null;
+  if (!el || !currentDisplayList) return null;
+  const pageIndex = Number(el.dataset.pageIndex);
+  const rect = el.getBoundingClientRect();
+  const xPt = (e.clientX - rect.left) / CSS_PX_PER_PT;
+  const yPt = (e.clientY - rect.top) / CSS_PX_PER_PT;
+  return hitTestPoint(currentDisplayList, pageIndex, xPt, yPt);
+}
+
+async function main(): Promise<void> {
+  for (const option of FONT_OPTIONS) {
+    const el = document.createElement("option");
+    el.value = option.id;
+    el.textContent = `${option.family} — ${option.flavor}`;
+    fontSelectEl.appendChild(el);
+  }
+  fontSelectEl.value = currentFontOption.id;
+
+  fontSelectEl.onchange = async () => {
+    const option = FONT_OPTIONS.find((o) => o.id === fontSelectEl.value);
+    if (!option) return;
+    currentFontOption = option;
+    resultEl.textContent = `Loading "${option.family}"…`;
+    currentFontSet = await getFontSet(option);
+    render();
+  };
+
+  currentFontSet = await getFontSet(currentFontOption);
+
+  const controller = setupInput(
+    () => editorState,
+    () => {
+      if (!currentDisplayList) throw new Error("Display list not ready");
+      return currentDisplayList;
+    },
+    () => PAGE_STYLE.lineHeightPt,
+    dispatch,
+  );
+
+  render();
+
+  boldBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.strong));
+  };
+  italicBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.em));
+  };
+
+  let dragAnchor: number | null = null;
+  pagesEl.addEventListener("mousedown", (e) => {
+    const pos = handlePointer(e);
+    if (pos === null) return;
+    e.preventDefault();
+    controller.focus();
+    dragAnchor = pos;
+    dispatch(setSelectionAt(editorState, pos, pos));
+
+    const onMove = (ev: MouseEvent): void => {
+      if (dragAnchor === null) return;
+      const p = handlePointer(ev);
+      if (p !== null) dispatch(setSelectionAt(editorState, dragAnchor, p));
+    };
+    const onUp = (): void => {
+      dragAnchor = null;
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  });
+
+  exportBtn.onclick = async () => {
+    if (!currentDisplayList || !currentFontSet) return;
+    resultEl.textContent = "Exporting PDF…";
+    const fonts = fontsRecord(currentFontSet);
+    const pdfBytes = await renderToPdf(currentDisplayList, fonts);
+    const blob = new Blob([pdfBytes as BlobPart], { type: "application/pdf" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poc-export.pdf";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Exported PDF (${currentDisplayList.pages.length} pages, ${pdfBytes.byteLength} bytes).`;
+  };
+
+  diffBtn.onclick = async () => {
+    if (!currentDisplayList || !currentFontSet) return;
+    const displayList = currentDisplayList;
+    const fonts = fontsRecord(currentFontSet);
+    resultEl.textContent = "Exporting PDF and running diff check…";
+    diffOutputEl.innerHTML = "";
+    const pdfBytes = await renderToPdf(displayList, fonts);
+    const results = await diffAgainstPdf(displayList, fonts, pdfBytes);
+
+    let worst = 0;
+    for (const r of results) {
+      worst = Math.max(worst, r.mismatchRatio);
+      const wrap = document.createElement("div");
+      const label = document.createElement("div");
+      label.className = "diffLabel";
+      label.textContent = `page ${r.pageIndex + 1}: ${(r.mismatchRatio * 100).toFixed(3)}% mismatched pixels`;
+      r.diffCanvas.style.width = `${r.width / 2}px`;
+      r.diffCanvas.style.height = `${r.height / 2}px`;
+      wrap.appendChild(r.diffCanvas);
+      wrap.appendChild(label);
+      diffOutputEl.appendChild(wrap);
+    }
+
+    resultEl.textContent =
+      `Diff complete across ${results.length} page(s). Worst-page mismatch: ${(worst * 100).toFixed(3)}% ` +
+      `(expect a small nonzero value from antialiasing fuzz, not exactly 0%).`;
+  };
+}
+
+main().catch((err) => {
+  console.error(err);
+  resultEl.textContent = `Error: ${err instanceof Error ? err.message : String(err)}`;
+});
