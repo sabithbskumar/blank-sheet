@@ -1,10 +1,32 @@
 import fs from "node:fs";
 import type { Page } from "@playwright/test";
 
+/**
+ * Waits for two consecutive animation frames — the app's dispatch/render
+ * path (main.ts) is entirely synchronous (no debounce/setTimeout anywhere
+ * in the editing pipeline), so by the time an input/click action's own
+ * promise resolves, the resulting doc state, canvas paint, and caret/
+ * selection overlay are already up to date. The only genuinely async
+ * follow-on work is browser-scheduled: IntersectionObserver callbacks
+ * (pageScheduler.ts's promote-on-scroll) run as a microtask queued before
+ * the next paint, so two rAF ticks reliably lets that drain too, without
+ * hardcoding an arbitrary millisecond guess.
+ */
+export async function waitForIdle(page: Page): Promise<void> {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+      }),
+  );
+}
+
 /** Navigates to the editor and waits for the initial font/layout pass to settle. */
 export async function gotoEditor(page: Page): Promise<void> {
   await page.goto("/", { waitUntil: "networkidle" });
-  await page.waitForTimeout(600);
+  await page.waitForFunction(() => /^\d+ page\(s\)/.test(document.getElementById("result")?.textContent ?? ""), undefined, {
+    timeout: 15_000,
+  });
 }
 
 /** Swaps in the ~200-page stress-test fixture, used by suites that need a long document (multi-page navigation, large selections). */
@@ -66,7 +88,7 @@ export async function clickAt(
   const box = await wrapper.boundingBox();
   if (!box) throw new Error(`page-wrapper[${pageIndex}] has no bounding box`);
   await page.mouse.click(box.x + xOffset, box.y + yOffset, opts);
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
 }
 
 /** Splits right at the very start of the doc, then steps back into the resulting genuinely-empty first paragraph. */
@@ -75,7 +97,7 @@ export async function goToEmptyParagraph(page: Page): Promise<void> {
   await page.keyboard.press("Home");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowLeft");
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
 }
 
 /**
@@ -86,7 +108,7 @@ export async function goToEmptyParagraph(page: Page): Promise<void> {
  * substring checks where adjacency doesn't matter.
  */
 export async function getPdfText(page: Page, sep = ""): Promise<string> {
-  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#exportBtn").click()]);
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 60_000 }), page.locator("#exportBtn").click()]);
   const pdfPath = await download.path();
   if (!pdfPath) throw new Error("PDF download produced no path");
   const base64 = fs.readFileSync(pdfPath).toString("base64");

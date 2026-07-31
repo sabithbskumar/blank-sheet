@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, dispatchClipboard, getPdfText, gotoEditor } from "./helpers.js";
+import { clickAt, dispatchClipboard, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * All scenarios run as steps of ONE test, against one page, in order,
@@ -37,7 +37,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
 
     await clickAt(page, 0, 96, 150);
     await dispatchClipboard(page, "paste", copyResult);
-    await page.waitForTimeout(200);
+    await waitForIdle(page);
 
     const textAfterA = await getPdfText(page);
     expect(textAfterA, "pasted text appears in exported PDF").toContain(copyResult["text/plain"]);
@@ -106,7 +106,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
       <ul><li>ListItemText</li></ul>
     </div>`;
     await dispatchClipboard(page, "paste", { "text/html": messyHtml });
-    await page.waitForTimeout(200);
+    await waitForIdle(page);
     const xssTriggered = await page.evaluate(() => (window as unknown as { __xss_triggered?: boolean }).__xss_triggered === true);
     const afterF = await getPdfText(page);
     expect(xssTriggered, "script never executed").toBe(false);

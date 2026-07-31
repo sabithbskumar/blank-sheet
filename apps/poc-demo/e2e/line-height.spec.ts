@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { caretHeight, clickAt, getPdfText, goToEmptyParagraph, gotoEditor } from "./helpers.js";
+import { caretHeight, clickAt, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Each scenario gets its own fresh page (the default per-`test()`
@@ -12,12 +12,12 @@ test.beforeEach(async ({ page }) => {
 test("LH1: toolbar sets line spacing on the current paragraph, caret height increases", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("SpacingTest");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const heightBefore = await caretHeight(page);
   expect(heightBefore).not.toBeNull();
 
   await page.locator("#lineHeightSelect").selectOption("2");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const heightAfter = await caretHeight(page);
   expect(heightAfter, "Double spacing visibly increases the caret height").toBeGreaterThan(heightBefore!);
 });
@@ -32,14 +32,14 @@ test("LH2: two paragraphs at the identical font size can have independently diff
   await page.keyboard.type("ParaOne");
   await page.keyboard.press("Enter");
   await page.keyboard.type("ParaTwo");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   await page.locator("#lineHeightSelect").selectOption("2"); // applies to ParaTwo, where the cursor is
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const heightParaTwo = await caretHeight(page);
 
   await clickAt(page, 0, 96, 110); // back into ParaOne, left at Single
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   const heightParaOne = await caretHeight(page);
 
   expect(heightParaTwo).not.toBeNull();
@@ -54,14 +54,14 @@ test("LH3: applies to a list item's leading paragraph (schema attr shared with p
 }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("- ListItemText");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await expect(page.locator("#bulletListBtn"), "sanity check: really a bullet item").toHaveClass(/active/);
   const heightBefore = await caretHeight(page);
 
   await page.keyboard.press("Home");
   await page.keyboard.press("Shift+End");
   await page.locator("#lineHeightSelect").selectOption("1.5");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const heightAfter = await caretHeight(page);
 
   expect(heightAfter, "line height applies inside a list item's own text").toBeGreaterThan(heightBefore!);
@@ -70,9 +70,9 @@ test("LH3: applies to a list item's leading paragraph (schema attr shared with p
 test("LH4: changing line spacing reflows but never loses or alters text content", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("SpacingPreservesText");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await page.locator("#lineHeightSelect").selectOption("1.5");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const text = await getPdfText(page);
   expect(text).toContain("SpacingPreservesText");
 });
@@ -80,9 +80,9 @@ test("LH4: changing line spacing reflows but never loses or alters text content"
 test("LH5: setting line spacing via the toolbar is recorded as a replayable 'select' entry", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("RecorderTest");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await page.locator("#lineHeightSelect").selectOption("1.5");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
   const path = await download.path();

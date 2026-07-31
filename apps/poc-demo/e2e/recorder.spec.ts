@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, gotoEditor } from "./helpers.js";
+import { clickAt, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Covers the recorder mechanism itself (index.html's "Dump Last Actions" —
@@ -20,7 +20,7 @@ test("dumping produces a well-formed recording after a mix of actions", async ({
   await page.keyboard.type("SecondItem");
   await page.keyboard.press("Control+b");
   await page.keyboard.type("Bold");
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
   const path = await download.path();
@@ -53,13 +53,13 @@ test("loading the stress-test doc mid-session force-refreshes the checkpoint (do
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowLeft");
   await page.keyboard.type("BeforeReset");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   await page.locator("#stressTestBtn").click();
   await page.waitForFunction(() => /^\d+ page\(s\)/.test(document.getElementById("result")?.textContent ?? ""), undefined, {
     timeout: 30_000,
   });
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
 
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
   const path = await download.path();

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { gotoEditor, keyEntryToPlaywrightCombo, pointEntryToViewport } from "./helpers.js";
+import { gotoEditor, keyEntryToPlaywrightCombo, pointEntryToViewport, waitForIdle } from "./helpers.js";
 
 /**
  * Faithful visual replay of a recorder dump (index.html's "Dump Last
@@ -29,7 +29,7 @@ test("replays a recorded session against a live browser", async ({ page }) => {
     ({ doc, selection }) => window.__blankSheetLoadDebugState(doc, selection),
     { doc: dump.checkpointDoc, selection: dump.checkpointSelection },
   );
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
 
   let mouseDown = false;
   const releaseIfDown = async (): Promise<void> => {
@@ -103,7 +103,7 @@ test("replays a recorded session against a live browser", async ({ page }) => {
     }
   }
   await releaseIfDown();
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
 
   expect(logs, "no page errors during replay").toHaveLength(0);
 

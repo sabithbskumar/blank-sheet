@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, getPdfText, gotoEditor, loadStressTest } from "./helpers.js";
+import { clickAt, getPdfText, gotoEditor, loadStressTest, waitForIdle } from "./helpers.js";
 
 test("keyboard navigation scrolls the caret into view on a long document", async ({ page }) => {
   await gotoEditor(page);
@@ -10,7 +10,7 @@ test("keyboard navigation scrolls the caret into view on a long document", async
   // Jumping to the very end of a ~200-page doc must bring the caret's page
   // on screen — nothing else moves the viewport in this app.
   await page.keyboard.press("Control+End");
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
   const scrollYAfterEnd = await page.evaluate(() => window.scrollY);
   expect(scrollYAfterEnd, "scrolled far down to reach the doc end").toBeGreaterThan(scrollYAtStart + 10_000);
   const caretRect = await page.evaluate(() => document.querySelector(".editor-caret")?.getBoundingClientRect());
@@ -21,10 +21,10 @@ test("keyboard navigation scrolls the caret into view on a long document", async
   // Scroll away manually (as if the user were just reading, not editing),
   // then a small keyboard nudge should still bring the caret back.
   await page.evaluate(() => window.scrollTo(0, 5000));
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   expect(await page.evaluate(() => window.scrollY)).toBe(5000);
   await page.keyboard.press("ArrowLeft");
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
   const scrollYAfterNudge = await page.evaluate(() => window.scrollY);
   expect(scrollYAfterNudge, "small keyboard move still restores caret visibility").not.toBe(5000);
   const caretVisibleAfterNudge = await page.evaluate(() => {
@@ -52,7 +52,7 @@ test("a mouse click after a large keyboard-driven scroll still focuses the edito
   await loadStressTest(page);
   await clickAt(page, 0, 96, 110);
   await page.keyboard.press("Control+End"); // scroll far away from page 0
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
   expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(10_000);
 
   await clickAt(page, 0, 96, 110); // click back on page 0
@@ -62,7 +62,7 @@ test("a mouse click after a large keyboard-driven scroll still focuses the edito
   // Confirm keyboard input actually reaches the editor after this click —
   // the real symptom of the bug was silently-dropped input, not a crash.
   await page.keyboard.type("PostClickTypingWorks");
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   const text = await getPdfText(page);
   expect(text, "typed text actually reached the document, not silently dropped").toContain("PostClickTypingWorks");
 });

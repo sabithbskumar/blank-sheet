@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor } from "./helpers.js";
+import { dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Like lists.spec.ts, each scenario gets its own fresh page — table
@@ -41,7 +41,7 @@ async function clickCell(page: import("@playwright/test").Page, row: number, col
   if (!box) throw new Error("page-wrapper[0] has no bounding box");
   const { x, y } = cellCenterPx(row, col);
   await page.mouse.click(box.x + x, box.y + y);
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
 }
 
 async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDoc: { content: unknown[] }; warning?: string }> {
@@ -59,7 +59,7 @@ test("T1: Insert Table toolbar button creates a 3x3 table that renders identical
 
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   expect(logs).toHaveLength(0);
 
   // The table is all-empty cells, so it contributes no extractable PDF
@@ -80,13 +80,13 @@ test("T1: Insert Table toolbar button creates a 3x3 table that renders identical
 test("T2: clicking a specific cell and typing places the text in that cell, not elsewhere", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   await clickCell(page, 0, 0);
   await page.keyboard.type("R0C0");
   await clickCell(page, 1, 1);
   await page.keyboard.type("R1C1");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const text = await getPdfText(page, "|");
   const firstLine = text.split("\n")[0]!;
@@ -97,7 +97,7 @@ test("T2: clicking a specific cell and typing places the text in that cell, not 
 test("T3: Tab/Shift+Tab move through cells in row-major order, wrapping to the next row", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   await clickCell(page, 0, 0);
   await page.keyboard.type("A");
@@ -107,7 +107,7 @@ test("T3: Tab/Shift+Tab move through cells in row-major order, wrapping to the n
   await page.keyboard.type("C");
   await page.keyboard.press("Tab"); // wraps from (0,2) to (1,0)
   await page.keyboard.type("D");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const text = await getPdfText(page);
   expect(text.indexOf("A")).toBeGreaterThanOrEqual(0);
@@ -119,7 +119,7 @@ test("T3: Tab/Shift+Tab move through cells in row-major order, wrapping to the n
   // the start of "C" (cursor lands at the target cell's text start).
   await page.keyboard.press("Shift+Tab");
   await page.keyboard.type("X");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   const text2 = await getPdfText(page);
   expect(text2, "Shift+Tab moved back into the (0,2) cell").toContain("XC");
 });
@@ -127,13 +127,13 @@ test("T3: Tab/Shift+Tab move through cells in row-major order, wrapping to the n
 test("T4: Enter inside a cell adds a paragraph within that cell, not a new table row", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   await clickCell(page, 0, 0);
   await page.keyboard.type("LINE1");
   await page.keyboard.press("Enter");
   await page.keyboard.type("LINE2");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const text = await getPdfText(page, "|");
   expect(text).toContain("LINE1");
@@ -161,18 +161,18 @@ test("T5: Add/Delete Row and Column change the table shape, and the selection st
   // the rebuilt table (state.ts's posInCell helper).
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
 
   await expect(page.locator("#addRowBtn")).toBeEnabled();
   await page.locator("#addRowBtn").click();
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await expect(page.locator("#addRowBtn"), "still enabled after Add Row — selection stayed inside the table").toBeEnabled();
   await expect(page.locator("#addColumnBtn")).toBeEnabled();
 
   await page.locator("#addColumnBtn").click();
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await expect(page.locator("#deleteColumnBtn"), "still enabled after Add Column").toBeEnabled();
 
   let dump = await dumpDoc(page);
@@ -181,10 +181,10 @@ test("T5: Add/Delete Row and Column change the table shape, and the selection st
   expect(table.content[0]!.content, "4 columns after Add Column").toHaveLength(4);
 
   await page.locator("#deleteColumnBtn").click();
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await expect(page.locator("#deleteRowBtn"), "still enabled after Delete Column").toBeEnabled();
   await page.locator("#deleteRowBtn").click();
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
   await expect(page.locator("#deleteRowBtn"), "still enabled after Delete Row").toBeEnabled();
 
   dump = await dumpDoc(page);
@@ -199,15 +199,15 @@ test("T6: a table taller than one page moves whole rows to the next page, with n
 
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
   await page.keyboard.type("SENTINEL");
-  await page.waitForTimeout(80);
+  await waitForIdle(page);
 
   // 28 rows * 33pt/row ≈ 924pt, comfortably more than one page's ~698pt
   // content height — the table alone must span at least two pages.
   for (let i = 0; i < 25; i++) await page.locator("#addRowBtn").click();
-  await page.waitForTimeout(300);
+  await waitForIdle(page);
 
   expect(logs, "no crash while laying out/pagination-splitting a multi-page table").toHaveLength(0);
 
@@ -225,23 +225,23 @@ test("T6: a table taller than one page moves whole rows to the next page, with n
 test("T7: copying a table and pasting it elsewhere round-trips via clipboard HTML", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
   await page.keyboard.type("CELLTEXT");
-  await page.waitForTimeout(80);
+  await waitForIdle(page);
 
   await page.keyboard.press("Control+Home");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowDown");
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
 
   const copy = await dispatchClipboard(page, "copy");
   expect(copy["text/html"], "the table serializes to real <table> markup, not flattened text").toContain("<table>");
   expect(copy["text/html"]).toContain("CELLTEXT");
 
   await page.keyboard.press("Control+End");
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   await dispatchClipboard(page, "paste", { "text/html": copy["text/html"], "text/plain": copy["text/plain"] });
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const text = await getPdfText(page);
   const occurrences = (text.match(/CELLTEXT/g) || []).length;
@@ -265,12 +265,12 @@ test("T8: a single row taller than a full page is split line-by-line across page
 
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
 
   const longText = Array.from({ length: 60 }, (_, i) => `line ${i} of some reasonably long filler text to force wrapping`).join(" ");
   await dispatchClipboard(page, "paste", { "text/plain": longText });
-  await page.waitForTimeout(400);
+  await waitForIdle(page);
 
   expect(logs, "no crash while laying out an oversized row").toHaveLength(0);
 
@@ -303,19 +303,19 @@ test("T9: Backspace merging an empty paragraph in a table cell keeps the cursor 
   // selection with a backward bias after the delete.
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
 
   await page.keyboard.type("hello");
   await page.keyboard.press("Enter");
   await page.keyboard.type("world");
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   for (let i = 0; i < 5; i++) await page.keyboard.press("Backspace"); // delete "world", back to an empty 2nd paragraph
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   await page.keyboard.press("Backspace"); // merge the empty 2nd paragraph back into "hello"
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   await page.keyboard.type("X");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const dump = await dumpDoc(page);
   const table = dump.finalDoc.content[0] as { content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
@@ -343,14 +343,14 @@ test("T10: Add Column re-wraps existing cell content at the new (narrower) colum
   // the cache key.
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
 
   await page.keyboard.type("supercalifragilisticexpialidocious another reasonably long word here too");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   await page.locator("#addColumnBtn").click();
-  await page.waitForTimeout(200);
+  await waitForIdle(page);
 
   // Re-derive the (now 4-column) table's geometry directly rather than
   // reusing cellCenterPx, which assumes 3 equal columns.
@@ -364,9 +364,9 @@ test("T10: Add Column re-wraps existing cell content at the new (narrower) colum
   const xPt = 72 + 1.5 * colWidthPt; // center of the 2nd column (index 1)
   const yPt = 72 + 40; // comfortably inside the row, whatever its now-taller height is
   await page.mouse.click(box.x + xPt * PT_TO_PX, box.y + yPt * PT_TO_PX);
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   await page.keyboard.type("SENTINEL");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const dump = await dumpDoc(page);
   const table = dump.finalDoc.content[0] as { content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
@@ -395,10 +395,10 @@ test("T11: right after Insert Table, the cursor is already in the first cell —
   // the selection into its (0, 0) cell.
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   await page.keyboard.type("HELLO"); // no click into any cell first
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const dump = await dumpDoc(page);
   const table = dump.finalDoc.content[0] as { type: string; content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
@@ -430,7 +430,7 @@ async function boundaryPoint(page: import("@playwright/test").Page): Promise<{ x
 test("T12: dragging a column boundary resizes the two adjacent columns and keeps the table's total width fixed", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const { x, y } = await boundaryPoint(page);
   const PT_TO_PX = 96 / 72;
@@ -438,14 +438,14 @@ test("T12: dragging a column boundary resizes the two adjacent columns and keeps
   // Hovering near the boundary shows a resize cursor — the only
   // discoverability affordance for this feature (no drag handle is drawn).
   await page.mouse.move(x, y);
-  await page.waitForTimeout(80);
+  await waitForIdle(page);
   const cursor = await page.evaluate(() => (document.querySelector("canvas.page") as HTMLElement | null)?.style.cursor);
   expect(cursor, "hovering a column boundary shows a col-resize cursor").toBe("col-resize");
 
   await page.mouse.down();
   await page.mouse.move(x + 40 * PT_TO_PX, y, { steps: 5 });
   await page.mouse.up();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const dump = await dumpDoc(page);
   const table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
@@ -464,7 +464,7 @@ test("T13: dragging a column boundary far past the limit clamps both sides at MI
 }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const { x, y } = await boundaryPoint(page);
   const PT_TO_PX = 96 / 72;
@@ -475,7 +475,7 @@ test("T13: dragging a column boundary far past the limit clamps both sides at MI
   // produce a negative/zero column width.
   await page.mouse.move(x + 500 * PT_TO_PX, y, { steps: 8 });
   await page.mouse.up();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const dump = await dumpDoc(page);
   const table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
@@ -492,7 +492,7 @@ test("T13: dragging a column boundary far past the limit clamps both sides at MI
 test("T14: Add Column / Delete Column keep colWidths in sync with an already-resized table", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   const { x, y } = await boundaryPoint(page);
   const PT_TO_PX = 96 / 72;
@@ -500,7 +500,7 @@ test("T14: Add Column / Delete Column keep colWidths in sync with an already-res
   await page.mouse.down();
   await page.mouse.move(x + 40 * PT_TO_PX, y, { steps: 5 });
   await page.mouse.up();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   let dump = await dumpDoc(page);
   let table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
@@ -509,7 +509,7 @@ test("T14: Add Column / Delete Column keep colWidths in sync with an already-res
 
   await clickCell(page, 0, 0);
   await page.locator("#addColumnBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   dump = await dumpDoc(page);
   table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
@@ -521,7 +521,7 @@ test("T14: Add Column / Delete Column keep colWidths in sync with an already-res
   expect(afterAdd[3], "the original col2 shifted right but kept its width").toBe(resizedWidths[2]);
 
   await page.locator("#deleteColumnBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   dump = await dumpDoc(page);
   table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
@@ -540,12 +540,12 @@ test("T15: hovering a column boundary inside an oversized row's overflow page st
   // (after it finishes packing lines).
   await goToEmptyParagraph(page);
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
   await clickCell(page, 0, 0);
 
   const longText = Array.from({ length: 60 }, (_, i) => `line ${i} of some reasonably long filler text to force wrapping`).join(" ");
   await dispatchClipboard(page, "paste", { "text/plain": longText });
-  await page.waitForTimeout(400);
+  await waitForIdle(page);
 
   const wrapper2 = page.locator(".page-wrapper").nth(1);
   await wrapper2.evaluate((el) => el.scrollIntoView({ block: "start" }));
@@ -558,7 +558,7 @@ test("T15: hovering a column boundary inside an oversized row's overflow page st
   const boundaryXPt = 72 + colWidthPt;
   const yPt = 72 + 16;
   await page.mouse.move(box2.x + boundaryXPt * PT_TO_PX, box2.y + yPt * PT_TO_PX);
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   const cursor = await page.evaluate(() => (document.querySelectorAll("canvas.page")[1] as HTMLElement | undefined)?.style.cursor);
   expect(cursor, "a resize cursor shows on page 2, inside the oversized row's own continuation").toBe("col-resize");
@@ -576,7 +576,7 @@ test("T16: a table left as the doc's last block always gets an auto-appended par
   await page.locator("textarea").focus();
   await page.keyboard.press("Control+a");
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   let dump = await dumpDoc(page);
   expect(dump.finalDoc.content.map((n) => (n as { type: string }).type), "table is followed by an auto-inserted paragraph").toEqual([
@@ -590,9 +590,9 @@ test("T16: a table left as the doc's last block always gets an auto-appended par
   const box = await wrapper.boundingBox();
   if (!box) throw new Error("page-wrapper[0] has no bounding box");
   await page.mouse.click(box.x + 300, box.y + 280);
-  await page.waitForTimeout(60);
+  await waitForIdle(page);
   await page.keyboard.type("after-table");
-  await page.waitForTimeout(100);
+  await waitForIdle(page);
 
   dump = await dumpDoc(page);
   const last = dump.finalDoc.content.at(-1) as { type: string; content?: [{ text?: string }] };
@@ -623,7 +623,7 @@ test("T17: an oversized row that ISN'T the table's first row reuses the remainin
   await page.locator("textarea").focus();
   await page.keyboard.press("Control+a");
   await page.locator("#insertTableBtn").click();
-  await page.waitForTimeout(150);
+  await waitForIdle(page);
 
   // Row 0 stays a single short empty row (33pt); grow row 1 (the SECOND
   // row, not the first) past a full page's height by pasting just enough
@@ -632,7 +632,7 @@ test("T17: an oversized row that ISN'T the table's first row reuses the remainin
   await clickCell(page, 1, 0);
   const filler = "This is a line of filler text to grow the row height gradually. ".repeat(21);
   await dispatchClipboard(page, "paste", { "text/plain": filler });
-  await page.waitForTimeout(400);
+  await waitForIdle(page);
 
   // With the bug, the oversized row's split always starts on a fresh page
   // regardless of how much room row 0 left behind, needing 3 pages total
