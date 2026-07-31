@@ -599,3 +599,48 @@ test("T16: a table left as the doc's last block always gets an auto-appended par
   expect(last.type).toBe("paragraph");
   expect(last.content?.[0]?.text).toBe("after-table");
 });
+
+test("T17: an oversized row that ISN'T the table's first row reuses the remaining room on its current page instead of jumping straight to a fresh one (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: emitOversizedRow (layout.ts)
+  // unconditionally flushed to a fresh page before splitting an oversized
+  // row line-by-line, discarding whatever room was left on the CURRENT
+  // page even when there was plenty (e.g. after a short first row) —
+  // visually the whole row appeared to "teleport" to the next page. Fixed
+  // by only flushing first when there isn't room for even the row's own
+  // first line on the current page; otherwise the split starts wherever
+  // the row already is. A second, related bug surfaced while fixing this:
+  // the lockstep line-packer's shared step size incorrectly folded in a
+  // finished neighboring cell's trailing paragraph-spacing (meant for
+  // separating that CELL's own next paragraph, which doesn't exist),
+  // inflating the gap after the growing cell's very first line only.
+  // Select-all + Insert Table (rather than goToEmptyParagraph) so the
+  // table is the doc's ONLY content — otherwise the fixture's own trailing
+  // paragraphs (still present after just navigating to an empty leading
+  // paragraph) would add pages of their own, unrelated to the row-1
+  // overflow this test is actually pinning down.
+  await page.locator("textarea").focus();
+  await page.keyboard.press("Control+a");
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  // Row 0 stays a single short empty row (33pt); grow row 1 (the SECOND
+  // row, not the first) past a full page's height by pasting just enough
+  // repeated filler that it becomes oversized without needing more total
+  // content than a leftover-space reuse can save a whole page on.
+  await clickCell(page, 1, 0);
+  const filler = "This is a line of filler text to grow the row height gradually. ".repeat(21);
+  await dispatchClipboard(page, "paste", { "text/plain": filler });
+  await page.waitForTimeout(400);
+
+  // With the bug, the oversized row's split always starts on a fresh page
+  // regardless of how much room row 0 left behind, needing 3 pages total
+  // for this much content; the fix reuses that leftover room, needing 2.
+  const pageCount = await page.locator(".page-wrapper").count();
+  expect(pageCount, "row 1's split reuses page 1's leftover room instead of wasting it on a forced fresh page").toBe(2);
+
+  // No content lost or duplicated across the page-break split.
+  const text = await getPdfText(page, " ");
+  expect(text.match(/gradually/g)?.length).toBe(21);
+});

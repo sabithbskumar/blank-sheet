@@ -714,8 +714,6 @@ export function layoutDocument(
     isLastTableRow: boolean,
     nextRowHeight: number | null,
   ): void {
-    if (cursorY > 0) flushPage();
-
     interface FlatLine {
       contentStart: number;
       line: CachedLine;
@@ -752,6 +750,22 @@ export function layoutDocument(
     const cursors: number[] = cellStreams.map(() => 0);
     const allExhausted = () => cellStreams.every((stream, i) => cursors[i]! >= stream.length);
 
+    // Reuse whatever room remains on the CURRENT page for the row's first
+    // page-segment, instead of always starting the split on a fresh page —
+    // an oversized row midway down a page (e.g. the table's second row)
+    // would otherwise waste all the remaining space on that page and jump
+    // straight to the top of the next one. Only forces a flush first when
+    // there isn't even room for the row's own first line here, so the
+    // "always place >=1 line per segment" progress guarantee below still
+    // holds on this very first segment too.
+    if (cursorY > 0) {
+      const firstStepPt = Math.max(
+        0,
+        ...cellStreams.filter((stream) => stream.length > 0).map((stream) => stream[0]!.metrics.lineHeightPt + stream[0]!.gapAfterPt),
+      );
+      if (cursorY + CELL_PADDING_PT * 2 + firstStepPt > contentHeight) flushPage();
+    }
+
     while (!allExhausted()) {
       const rowTopY = cursorY;
       let segY = CELL_PADDING_PT;
@@ -784,7 +798,16 @@ export function layoutDocument(
           const idx = cursors[c]!;
           if (idx >= stream.length) continue;
           anyRemaining = true;
-          const step = stream[idx]!.metrics.lineHeightPt + stream[idx]!.gapAfterPt;
+          // gapAfterPt (space before this cell's OWN next paragraph) only
+          // belongs in the shared step when that next line actually exists
+          // in this cell's stream. On a cell's absolute last line — e.g. a
+          // short/empty neighboring cell finishing early while another
+          // cell's paragraph keeps going — there's nothing after it in this
+          // cell to justify the extra space, so folding it in here would
+          // inflate the row's shared advance for every cell, not just this
+          // one, even though this cell contributes no more lines at all.
+          const hasMoreInThisCell = idx + 1 < stream.length;
+          const step = stream[idx]!.metrics.lineHeightPt + (hasMoreInThisCell ? stream[idx]!.gapAfterPt : 0);
           if (step > maxStep) maxStep = step;
         }
         if (!anyRemaining) break;
