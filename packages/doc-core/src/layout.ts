@@ -141,6 +141,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
  */
 interface CachedParagraph {
   depth: number;
+  width: number;
   lines: CachedLine[];
 }
 
@@ -154,6 +155,16 @@ interface CachedParagraph {
  * (see `layoutDocument`) whenever the font set or content width changes,
  * since a cached `CachedLine[]` was shaped/wrapped against a specific font
  * and width.
+ *
+ * `width` (not just `depth`) is part of the per-node key: a table cell's
+ * column width is a function of the table's column COUNT, which can change
+ * (Add/Delete Column) without the depth, font, or page content width
+ * changing, and — since only the added/removed column's own cells are new
+ * nodes — an untouched cell's paragraph keeps its exact object identity
+ * across that mutation. Without tracking width here too, that untouched
+ * cell would keep serving lines wrapped at the OLD column width, visually
+ * overlapping into the neighboring cell until some unrelated edit finally
+ * replaced its node reference.
  */
 export interface LayoutCache {
   paragraphs: WeakMap<PMNode, CachedParagraph>;
@@ -352,14 +363,14 @@ export function layoutDocument(
 
   function getCachedLines(node: PMNode, depth: number, widthAtDepth: number, fontSizePt: number, forceBold: boolean): CachedLine[] {
     const existing = cache?.paragraphs.get(node);
-    if (existing && existing.depth === depth) return existing.lines;
+    if (existing && existing.depth === depth && existing.width === widthAtDepth) return existing.lines;
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
     const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, fontSizePt);
     const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth);
     const built = buildCachedLines(lines);
-    cache?.paragraphs.set(node, { depth, lines: built });
+    cache?.paragraphs.set(node, { depth, width: widthAtDepth, lines: built });
     return built;
   }
 

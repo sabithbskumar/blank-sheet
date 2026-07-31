@@ -325,3 +325,84 @@ test("T9: Backspace merging an empty paragraph in a table cell keeps the cursor 
   const secondCellParas = table.content[0]!.content[1]!.content;
   expect(secondCellParas[0]!.content ?? [], "the next cell over stayed untouched").toHaveLength(0);
 });
+
+test("T10: Add Column re-wraps existing cell content at the new (narrower) column width instead of serving stale cached lines (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: the shape/line-break cache
+  // (getCachedLines) was keyed only by list-nesting depth, not by the
+  // actual width a node was wrapped at. Add/Delete Column changes every
+  // cell's column width without changing depth, font, or page content
+  // width, and an untouched cell keeps its exact paragraph node reference
+  // across the table rebuild — so the cache kept serving lines wrapped at
+  // the OLD (wider) column width, visually overlapping into the next
+  // column, until some unrelated edit happened to replace that paragraph's
+  // node reference. Also broke hit-testing: clicking into the visually
+  // overlapped area of the next cell resolved to the end of the stale,
+  // overflowing line in the FIRST cell instead. Fixed by adding width to
+  // the cache key.
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+
+  await page.keyboard.type("supercalifragilisticexpialidocious another reasonably long word here too");
+  await page.waitForTimeout(100);
+
+  await page.locator("#addColumnBtn").click();
+  await page.waitForTimeout(200);
+
+  // Re-derive the (now 4-column) table's geometry directly rather than
+  // reusing cellCenterPx, which assumes 3 equal columns.
+  const wrapper = page.locator(".page-wrapper").nth(0);
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper[0] has no bounding box");
+  const PT_TO_PX = 96 / 72;
+  const contentWidthPt = 595.28 - 72 * 2;
+  const colWidthPt = contentWidthPt / 4;
+  const xPt = 72 + 1.5 * colWidthPt; // center of the 2nd column (index 1)
+  const yPt = 72 + 40; // comfortably inside the row, whatever its now-taller height is
+  await page.mouse.click(box.x + xPt * PT_TO_PX, box.y + yPt * PT_TO_PX);
+  await page.waitForTimeout(60);
+  await page.keyboard.type("SENTINEL");
+  await page.waitForTimeout(100);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
+  const firstCellText = table.content[0]!.content[0]!.content[0]!.content?.[0]?.text;
+  expect(firstCellText, "the long word's own cell is untouched by the click+type").toBe(
+    "supercalifragilisticexpialidocious another reasonably long word here too",
+  );
+  const secondCellText = table.content[0]!.content[1]!.content[0]!.content?.[0]?.text;
+  expect(secondCellText, "clicking into the 2nd column typed into the 2nd column's cell, not the 1st").toBe("SENTINEL");
+  // Content integrity is already verified structurally above (exact string
+  // match) — not re-checked via getPdfText here, since the long word is
+  // wide enough to force a legal-break-free forced mid-word split at the
+  // narrower post-Add-Column width, and PDF text extraction joins across
+  // that split with a separator, breaking substring matching for reasons
+  // unrelated to this regression.
+});
+
+test("T11: right after Insert Table, the cursor is already in the first cell — no click needed before typing (regression)", async ({ page }) => {
+  // Regression test for a real bug: insertTable used a plain
+  // tr.replaceSelectionWith with no follow-up setSelection, so
+  // ProseMirror's default selection mapping left the cursor wherever
+  // "near" the old (now-replaced) selection resolved — typically right
+  // after the table, not inside its first cell. Fixed by locating the
+  // newly-inserted table node (by reference, since replaceSelectionWith
+  // can expand the replaced range unpredictably) and explicitly setting
+  // the selection into its (0, 0) cell.
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  await page.keyboard.type("HELLO"); // no click into any cell first
+  await page.waitForTimeout(100);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { type: string; content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
+  expect(table.type, "typing landed inside the table, not in a paragraph after it").toBe("table");
+  const firstCellParas = table.content[0]!.content[0]!.content;
+  expect(firstCellParas[0]!.content?.[0]?.text, "typed text landed in the (0, 0) cell").toBe("HELLO");
+});

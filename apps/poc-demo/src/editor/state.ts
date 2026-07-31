@@ -374,7 +374,27 @@ export function insertTable(state: EditorState, dispatch: (tr: Transaction) => v
   // inheritMarks: false — a table isn't inline content and doesn't allow
   // marks (no `marks` spec given for a non-inline node defaults to none),
   // so there's nothing meaningful to inherit from the cursor's stored marks.
-  dispatch(state.tr.replaceSelectionWith(table, false));
+  const tr = state.tr.replaceSelectionWith(table, false);
+  // Like the row/column mutation commands below, ProseMirror's default
+  // selection mapping doesn't land inside a just-inserted block node — here
+  // it leaves the cursor wherever "near" the old (now-replaced) selection
+  // resolves, typically right after the table rather than inside its first
+  // cell. `replaceSelectionWith` can also expand the replaced range to the
+  // nearest valid block boundary (see its own doc comment), so the table's
+  // resulting position can't be assumed from the old selection's offset —
+  // found instead via reference equality against the exact node we just
+  // built and inserted.
+  let tablePos = -1;
+  tr.doc.descendants((node, pos) => {
+    if (tablePos !== -1) return false;
+    if (node === table) {
+      tablePos = pos;
+      return false;
+    }
+    return true;
+  });
+  if (tablePos !== -1) tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(tablePos, table, 0, 0))));
+  dispatch(tr);
 }
 
 export function addRowAfter(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
