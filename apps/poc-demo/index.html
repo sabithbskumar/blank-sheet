@@ -40,12 +40,16 @@
         color: #b91c1c;
       }
       #boldBtn,
-      #italicBtn {
+      #italicBtn,
+      #bulletListBtn,
+      #orderedListBtn {
         padding: 6px 10px;
         min-width: 32px;
       }
       #boldBtn.active,
-      #italicBtn.active {
+      #italicBtn.active,
+      #bulletListBtn.active,
+      #orderedListBtn.active {
         background: #1a56db;
         color: white;
         border-color: #1a56db;
@@ -117,6 +121,8 @@
       <select id="fontSelect"></select>
       <button id="boldBtn"><b>B</b></button>
       <button id="italicBtn"><i>I</i></button>
+      <button id="bulletListBtn" title="Bullet list">&bull; List</button>
+      <button id="orderedListBtn" title="Numbered list">1. List</button>
       <button id="exportBtn">Export PDF</button>
       <button id="diffBtn">Run Diff Check</button>
       <button id="cancelBtn" hidden>Cancel</button>

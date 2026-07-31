@@ -119,18 +119,35 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
 }
 
 /**
+ * A paragraph's cached layout, tagged with the list-nesting depth it was
+ * wrapped at. Depth matters here in a way font/width generation doesn't:
+ * `sinkListItem`/`liftListItem` (Tab/Shift+Tab) re-parent a list_item via a
+ * ReplaceAroundStep whose "gap" is the original content spliced in BY
+ * REFERENCE — the paragraph leaf keeps its exact same object identity
+ * across an indent/outdent, just at a new depth, with no font/width change
+ * to trigger the wholesale generation-based invalidation below. Without
+ * this depth tag, an indent/outdent would silently keep serving lines
+ * wrapped at the OLD width until some unrelated edit happened to replace
+ * this paragraph's reference.
+ */
+interface CachedParagraph {
+  depth: number;
+  lines: CachedLine[];
+}
+
+/**
  * Caches each paragraph's shaped-and-line-broken-and-sub-run-split result,
  * keyed by the paragraph node's own object reference rather than a content
  * hash. ProseMirror reuses node references for subtrees a transaction
  * didn't touch, so an untouched paragraph is a free reference-equality
- * cache hit — no hashing needed. `CachedLine` stays an internal type; only
- * this opaque handle is public. Invalidated wholesale (see
- * `layoutDocument`) whenever the font set or content width changes, since a
- * cached `CachedLine[]` was shaped/wrapped against a specific font and
- * width.
+ * cache hit — no hashing needed. `CachedLine`/`CachedParagraph` stay
+ * internal types; only this opaque handle is public. Invalidated wholesale
+ * (see `layoutDocument`) whenever the font set or content width changes,
+ * since a cached `CachedLine[]` was shaped/wrapped against a specific font
+ * and width.
  */
 export interface LayoutCache {
-  paragraphs: WeakMap<PMNode, CachedLine[]>;
+  paragraphs: WeakMap<PMNode, CachedParagraph>;
   generation: string;
 }
 
@@ -202,6 +219,25 @@ function shapeParagraph(runs: StyleRun[], fontSet: FontSet, fontSizePt: number):
 }
 
 /**
+ * Shapes a list marker ("•" / "3.") through the same shapeText/scale
+ * pipeline as body text, but every glyph gets clusterOffset 0 — a marker
+ * isn't real document content, so every glyph in it must resolve back to
+ * the exact same single anchor position (its list item's paragraph
+ * contentStart) rather than to distinct positions of its own.
+ */
+function shapeMarkerGlyphs(text: string, font: LoadedFont, fontSizePt: number): PositionedGlyph[] {
+  const scale = fontSizePt / font.unitsPerEm;
+  const out: PositionedGlyph[] = [];
+  let x = 0;
+  for (const g of shapeText(font, text)) {
+    const advance = g.xAdvance * scale;
+    out.push({ glyphId: g.glyphId, x, y: 0, advance, clusterOffset: 0 });
+    x += advance;
+  }
+  return out;
+}
+
+/**
  * Greedy line breaking over an already-shaped, paragraph-relative glyph
  * stream (see shapeParagraph): walk the glyphs against UAX #14 break
  * opportunities, cutting at the last legal break whenever the next glyph
@@ -260,6 +296,11 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
   });
 }
 
+/** Indentation per list-nesting level. Not a PageStyle field — a fixed layout constant, like pageScheduler.ts's CHUNK_BUDGET_MS. */
+const INDENT_PT = 18;
+/** Gap between a list marker's own left edge and the indent stop it sits in front of. */
+const MARKER_GAP_PT = 4;
+
 export function layoutDocument(
   doc: PMNode,
   fontSet: FontSet,
@@ -297,21 +338,30 @@ export function layoutDocument(
     cursorY = 0;
   };
 
-  let runningPos = 0;
-  doc.forEach((child) => {
-    const contentStart = runningPos + 1; // entering the block node consumes 1 position
+  function getCachedLines(node: PMNode, depth: number, widthAtDepth: number): CachedLine[] {
+    const existing = cache?.paragraphs.get(node);
+    if (existing && existing.depth === depth) return existing.lines;
 
-    let cachedLines = cache?.paragraphs.get(child);
-    if (!cachedLines) {
-      const text = child.textContent;
-      const styleRuns = splitIntoStyleRuns(child);
-      const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
-      const lines = layoutParagraphLines(text, paragraphGlyphs, contentWidth);
-      cachedLines = buildCachedLines(lines);
-      cache?.paragraphs.set(child, cachedLines);
-    }
+    const text = node.textContent;
+    const styleRuns = splitIntoStyleRuns(node);
+    const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
+    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth);
+    const built = buildCachedLines(lines);
+    cache?.paragraphs.set(node, { depth, lines: built });
+    return built;
+  }
 
-    for (const line of cachedLines) {
+  /**
+   * Lays out one paragraph's lines at `depth`, optionally attaching a list
+   * marker (bullet/number) to its first line. `marker` is non-null only
+   * when this paragraph is a list_item's own leading paragraph.
+   */
+  function emitParagraph(node: PMNode, contentStart: number, depth: number, marker: string | null): void {
+    const widthAtDepth = contentWidth - INDENT_PT * depth;
+    const originXAtDepth = style.margin.left + INDENT_PT * depth;
+    const cachedLines = getCachedLines(node, depth, widthAtDepth);
+
+    cachedLines.forEach((line, lineIndex) => {
       // Pagination bookkeeping is NOT part of the cache — a paragraph's own
       // shape never changes, but which page its lines fall on can (earlier
       // content may have grown/shrunk by whole lines), so this stays a
@@ -324,7 +374,7 @@ export function layoutDocument(
         // hit-testing/caret placement has somewhere to land.
         items.push({
           type: "glyphs",
-          originX: style.margin.left,
+          originX: originXAtDepth,
           originY,
           fontId: fontSet.regular.id,
           fontSizePt: style.fontSizePt,
@@ -337,7 +387,7 @@ export function layoutDocument(
         for (const subRun of line.subRuns) {
           items.push({
             type: "glyphs",
-            originX: style.margin.left,
+            originX: originXAtDepth,
             originY,
             fontId: subRun.fontId,
             fontSizePt: style.fontSizePt,
@@ -351,11 +401,75 @@ export function layoutDocument(
           });
         }
       }
+
+      // Pushed AFTER this line's own item(s), deliberately: on an EMPTY
+      // list item, this marker and the empty-line anchor run above share
+      // the identical zero-width [contentStart, contentStart) doc range.
+      // findRunContaining's exact-docPosEnd fallback pass is first-match-
+      // wins, so emitting the marker second lets the real per-line item
+      // (with the correct, indented originX) win that tie — the caret on
+      // an empty list item lands after the bullet, not on top of it. When
+      // the line is non-empty, order doesn't matter: its non-empty range
+      // always wins outright in findRunContaining's first (half-open) pass.
+      if (marker !== null && lineIndex === 0) {
+        const font = pickFont(fontSet, false, false);
+        items.push({
+          type: "glyphs",
+          originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
+          originY,
+          fontId: font.id,
+          fontSizePt: style.fontSizePt,
+          color: style.color,
+          glyphs: shapeMarkerGlyphs(marker, font, style.fontSizePt),
+          docPosStart: contentStart,
+          docPosEnd: contentStart,
+        });
+      }
+
       cursorY += style.lineHeightPt;
-    }
-    cursorY += style.paragraphSpacingPt;
-    runningPos += child.nodeSize;
-  });
+    });
+  }
+
+  /** Walks any block-group parent's children (the doc itself, or a list_item's post-paragraph tail). */
+  function layoutBlockChildren(parent: PMNode, parentContentStart: number, depth: number): void {
+    parent.forEach((child, offsetInParent) => {
+      const childContentStart = parentContentStart + offsetInParent + 1;
+      if (child.type.name === "paragraph") {
+        emitParagraph(child, childContentStart, depth, null);
+        cursorY += style.paragraphSpacingPt;
+      } else if (child.type.name === "bullet_list" || child.type.name === "ordered_list") {
+        layoutList(child, childContentStart, depth + 1);
+      }
+    });
+  }
+
+  /** Walks a bullet_list/ordered_list's list_items, tracking a counter local to this list instance (nested lists never share or compound it). */
+  function layoutList(listNode: PMNode, listContentStart: number, itemDepth: number): void {
+    const ordered = listNode.type.name === "ordered_list";
+    let counter = ordered ? (listNode.attrs["order"] as number) : 1;
+
+    listNode.forEach((item, offsetInList) => {
+      const itemContentStart = listContentStart + offsetInList + 1;
+      const markerText = ordered ? `${counter}.` : "•";
+      counter += 1;
+
+      // Schema guarantees list_item content is "paragraph block*".
+      const leadingParagraph = item.firstChild;
+      if (leadingParagraph) {
+        emitParagraph(leadingParagraph, itemContentStart, itemDepth, markerText);
+        cursorY += style.paragraphSpacingPt;
+      }
+
+      item.forEach((grandchild, offsetInItem, index) => {
+        if (index === 0) return; // the leading paragraph, already laid out above
+        if (grandchild.type.name === "bullet_list" || grandchild.type.name === "ordered_list") {
+          layoutList(grandchild, itemContentStart + offsetInItem + 1, itemDepth + 1);
+        }
+      });
+    });
+  }
+
+  layoutBlockChildren(doc, 0, 0);
   flushPage();
 
   const fonts: Record<string, FontRef> = {};

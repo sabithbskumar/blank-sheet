@@ -1,6 +1,7 @@
-import type { EditorState, Transaction } from "prosemirror-state";
+import { Selection, type EditorState, type Transaction } from "prosemirror-state";
 import { undo, redo } from "prosemirror-history";
 import { ReplaceError } from "prosemirror-model";
+import { liftListItem, sinkListItem, splitListItem, wrapRangeInList } from "prosemirror-schema-list";
 import type { DisplayList } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import {
@@ -141,6 +142,13 @@ export function setupInput(
       }
       case "Backspace": {
         e.preventDefault();
+        // At the very start of a list item's own text, Backspace lifts the
+        // item out one level (standard list-editing convention) instead of
+        // merging with whatever precedes the list — only when the dry-run
+        // (no dispatch) confirms it's actually applicable there.
+        const { $from, empty } = state.selection;
+        const atListItemStart = empty && $from.parentOffset === 0 && $from.node(-1)?.type === schema.nodes["list_item"];
+        if (atListItemStart && liftListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
         const tr = deleteBackward(state);
         if (tr) dispatch(tr);
         return;
@@ -153,11 +161,25 @@ export function setupInput(
       }
       case "Enter":
         e.preventDefault();
+        if (splitListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
         dispatch(splitParagraph(state));
         return;
+      case "Tab": {
+        // Dry-run first (dispatch omitted) so Tab's native behavior (move
+        // focus, e.g. to a toolbar button) stays intact outside of any
+        // list — only hijack the key when sinking/lifting would actually
+        // do something.
+        const itemType = schema.nodes["list_item"]!;
+        const cmd = e.shiftKey ? liftListItem(itemType) : sinkListItem(itemType);
+        if (cmd(state)) {
+          e.preventDefault();
+          cmd(state, dispatch);
+        }
+        return;
+      }
       case "Home": {
         e.preventDefault();
-        const target = mod ? 1 : lineBoundsFor(getDisplayList(), state.selection.head)?.start;
+        const target = mod ? Selection.atStart(state.doc).from : lineBoundsFor(getDisplayList(), state.selection.head)?.start;
         if (target !== undefined) moveCaretTo(target, e.shiftKey);
         return;
       }
@@ -181,10 +203,43 @@ export function setupInput(
     clearBuffer();
   });
 
+  /**
+   * Markdown-style list autoformat: typing "- "/"* " or "1. " at the start
+   * of an otherwise-empty paragraph converts it into a list item. Only
+   * checked right after a single typed space (the trigger character), and
+   * only matches when the paragraph's FULL text is exactly the trigger —
+   * i.e. genuinely the start of an empty block, not text typed mid-
+   * paragraph. Deletes the trigger text and wraps in one transaction (via
+   * wrapRangeInList on the same tr, not a second dispatch) so a single
+   * Ctrl+Z fully undoes the autoformat, matching how real editors treat it
+   * as one atomic action rather than two.
+   */
+  function maybeAutoformatList(): void {
+    const state = getState();
+    const { $from, empty } = state.selection;
+    if (!empty || $from.parent.type !== schema.nodes["paragraph"] || $from.parentOffset !== $from.parent.content.size) {
+      return;
+    }
+    const text = $from.parent.textContent;
+    const bulletMatch = /^[-*]\s$/.test(text);
+    const orderedMatch = /^\d+\.\s$/.test(text);
+    if (!bulletMatch && !orderedMatch) return;
+
+    const paraStart = $from.start();
+    const tr = state.tr.delete(paraStart, paraStart + text.length);
+    const $mapped = tr.doc.resolve(tr.mapping.map(paraStart));
+    const range = $mapped.blockRange($mapped);
+    const listType = bulletMatch ? schema.nodes["bullet_list"]! : schema.nodes["ordered_list"]!;
+    if (range && wrapRangeInList(tr, range, listType)) dispatch(tr.scrollIntoView());
+  }
+
   textarea.addEventListener("input", () => {
     if (composing) return; // compositionend handles IME-committed text
     const text = textarea.value;
-    if (text) dispatch(insertText(getState(), text));
+    if (text) {
+      dispatch(insertText(getState(), text));
+      if (text === " ") maybeAutoformatList();
+    }
     clearBuffer();
   });
 

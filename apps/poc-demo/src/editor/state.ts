@@ -1,6 +1,7 @@
 import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
-import type { MarkType } from "prosemirror-model";
+import type { MarkType, NodeType } from "prosemirror-model";
+import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { schema } from "./schema.js";
 
 export function createInitialState(paragraphs: string[]): EditorState {
@@ -53,20 +54,22 @@ export function selectAll(state: EditorState): Transaction {
 }
 
 /**
- * The [from, to] range of the paragraph containing `pos`. Paragraph is
- * always exactly depth 1 in this schema (doc: paragraph+), so `$pos.
- * start(1)/end(1)` give its inline-content bounds directly. The depth === 0
- * guard matters: `hitTestPoint` (editor/hitTest.ts) has pre-existing
- * `return 0` fallbacks for cases that are unreachable in normal operation
- * but real, and position 0 resolves to depth 0 — `$pos.end(1)` throws
- * there, so without this guard a stray triple-click could crash instead of
+ * The [from, to] range of the paragraph containing `pos`. Resolves the
+ * paragraph via `$pos.parent`/`$pos.depth` directly (not a hardcoded
+ * depth): a paragraph's depth is 1 at the top level but grows with list
+ * nesting, so `$pos.start()`/`end()` — which default to `$pos.depth` —
+ * give the right bounds at any depth. The depth === 0 / wrong-parent guard
+ * matters: `hitTestPoint` (editor/hitTest.ts) has pre-existing `return 0`
+ * fallbacks for cases that are unreachable in normal operation but real,
+ * and position 0 resolves to depth 0 with no paragraph parent at all —
+ * without this guard a stray triple-click could crash instead of
  * degrading to a harmless collapsed selection (matching how the existing
  * single-click path already always resolves safely).
  */
 export function paragraphRangeAt(state: EditorState, pos: number): { from: number; to: number } {
   const $pos = state.doc.resolve(pos);
-  if ($pos.depth === 0) return { from: pos, to: pos };
-  return { from: $pos.start(1), to: $pos.end(1) };
+  if ($pos.depth === 0 || $pos.parent.type !== schema.nodes["paragraph"]) return { from: pos, to: pos };
+  return { from: $pos.start(), to: $pos.end() };
 }
 
 const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
@@ -81,9 +84,9 @@ const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
  */
 export function wordRangeAt(state: EditorState, pos: number): { from: number; to: number } {
   const $pos = state.doc.resolve(pos);
-  if ($pos.depth === 0) return { from: pos, to: pos };
-  const paraStart = $pos.start(1);
-  const paraEnd = $pos.end(1);
+  if ($pos.depth === 0 || $pos.parent.type !== schema.nodes["paragraph"]) return { from: pos, to: pos };
+  const paraStart = $pos.start();
+  const paraEnd = $pos.end();
   const text = state.doc.textBetween(paraStart, paraEnd, "\n");
   if (text.length === 0) return { from: pos, to: pos };
   // Clamped so clicking on/after the last character (a completely normal
@@ -126,6 +129,41 @@ export function toggleMark(state: EditorState, mark: MarkType): Transaction {
   if (active) tr.removeMark(from, to, mark);
   else tr.addMark(from, to, mark.create());
   return tr;
+}
+
+/**
+ * Whether the selection is currently inside `listType` at any ancestor
+ * depth — for toolbar button state, mirroring `isMarkActive`'s pattern.
+ */
+export function isListActive(state: EditorState, listType: NodeType): boolean {
+  const { $from } = state.selection;
+  for (let d = $from.depth; d > 0; d--) {
+    if ($from.node(d).type === listType) return true;
+  }
+  return false;
+}
+
+/**
+ * Toggle behavior for the list toolbar buttons, mirroring `toggleMark`:
+ * already inside `listType` → lift back out to plain paragraphs; not
+ * inside it → wrap the selection in a new list. Both `wrapInList`/
+ * `liftListItem` (prosemirror-schema-list) are dispatch-optional Commands
+ * — called here with `dispatch` always provided, so they apply
+ * immediately and their boolean return (whether it was applicable) is the
+ * only thing not surfaced, matching how undo/redo are already dispatched
+ * unconditionally elsewhere in input.ts.
+ */
+export function toggleList(
+  state: EditorState,
+  dispatch: (tr: Transaction) => void,
+  listType: NodeType,
+  itemType: NodeType,
+): void {
+  if (isListActive(state, listType)) {
+    liftListItem(itemType)(state, dispatch);
+  } else {
+    wrapInList(listType)(state, dispatch);
+  }
 }
 
 /**

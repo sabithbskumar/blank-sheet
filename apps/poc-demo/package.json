@@ -16,6 +16,7 @@
     "pixelmatch": "^7.2.0",
     "prosemirror-history": "^1.5.0",
     "prosemirror-model": "^1.25.11",
+    "prosemirror-schema-list": "^1.5.1",
     "prosemirror-state": "^1.4.4",
     "prosemirror-transform": "^1.12.0"
   },

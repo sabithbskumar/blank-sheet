@@ -4,7 +4,16 @@ import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
 import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
 import { schema } from "./editor/schema.js";
-import { createInitialState, isMarkActive, paragraphRangeAt, setSelectionAt, toggleMark, wordRangeAt } from "./editor/state.js";
+import {
+  createInitialState,
+  isListActive,
+  isMarkActive,
+  paragraphRangeAt,
+  setSelectionAt,
+  toggleList,
+  toggleMark,
+  wordRangeAt,
+} from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
@@ -23,6 +32,8 @@ const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElem
 const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
+const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
+const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
 
 const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
 const CSS_PX_PER_PT = 96 / 72;
@@ -113,6 +124,8 @@ function render(): void {
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
+  bulletListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.bullet_list));
+  orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
 
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
@@ -167,6 +180,14 @@ async function main(): Promise<void> {
   italicBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.em));
+  };
+  bulletListBtn.onclick = () => {
+    controller.focus();
+    toggleList(editorState, dispatch, schema.nodes.bullet_list, schema.nodes.list_item);
+  };
+  orderedListBtn.onclick = () => {
+    controller.focus();
+    toggleList(editorState, dispatch, schema.nodes.ordered_list, schema.nodes.list_item);
   };
 
   let dragAnchor: number | null = null;
