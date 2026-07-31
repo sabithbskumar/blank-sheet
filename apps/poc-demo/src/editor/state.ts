@@ -1,8 +1,26 @@
-import { EditorState, Selection, TextSelection, type Transaction } from "prosemirror-state";
+import { EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
 import { Node as PMNode, type MarkType, type NodeType, type ResolvedPos } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { schema } from "./schema.js";
+
+/**
+ * Enforces that a table is never the doc's very last block. `table` is a
+ * `block`-group node like any other, and `doc`'s content is `block+` — so a
+ * trailing table is a dead end: there's no textblock after it to click
+ * into, Down-arrow onto, or place a cursor in at all, leaving no way to add
+ * a paragraph below it. Implemented as an appendTransaction hook (rather
+ * than special-cased in insertTable alone) so the invariant holds no matter
+ * how the table ends up last — inserting one at the end of the doc, pasting
+ * one in, or deleting whatever used to follow it.
+ */
+const ensureTrailingParagraphAfterTable = new Plugin({
+  appendTransaction(transactions, _oldState, newState) {
+    if (!transactions.some((tr) => tr.docChanged)) return null;
+    if (newState.doc.lastChild?.type !== schema.nodes["table"]) return null;
+    return newState.tr.insert(newState.doc.content.size, schema.nodes["paragraph"]!.create());
+  },
+});
 
 export function createInitialState(paragraphs: string[]): EditorState {
   const doc = schema.node(
@@ -13,7 +31,7 @@ export function createInitialState(paragraphs: string[]): EditorState {
   return EditorState.create({
     doc,
     selection: TextSelection.create(doc, 1),
-    plugins: [history()],
+    plugins: [history(), ensureTrailingParagraphAfterTable],
   });
 }
 
@@ -26,7 +44,7 @@ export function createInitialState(paragraphs: string[]): EditorState {
 export function createStateFromJSON(docJSON: unknown, selectionJSON?: unknown): EditorState {
   const doc = PMNode.fromJSON(schema, docJSON);
   const selection = selectionJSON ? Selection.fromJSON(doc, selectionJSON) : TextSelection.create(doc, 1);
-  return EditorState.create({ doc, selection, plugins: [history()] });
+  return EditorState.create({ doc, selection, plugins: [history(), ensureTrailingParagraphAfterTable] });
 }
 
 // Editing operations are hand-written directly against `state.tr` rather than

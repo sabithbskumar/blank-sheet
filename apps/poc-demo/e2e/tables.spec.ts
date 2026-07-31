@@ -563,3 +563,39 @@ test("T15: hovering a column boundary inside an oversized row's overflow page st
   const cursor = await page.evaluate(() => (document.querySelectorAll("canvas.page")[1] as HTMLElement | undefined)?.style.cursor);
   expect(cursor, "a resize cursor shows on page 2, inside the oversized row's own continuation").toBe("col-resize");
 });
+
+test("T16: a table left as the doc's last block always gets an auto-appended paragraph after it, so there's somewhere to exit into (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: `doc` content is `block+` and `table`
+  // is a `block`-group node like any other, so a table left as the very
+  // last block was a dead end — no textblock after it to click into or
+  // arrow-down onto, so there was no way to add a paragraph below it.
+  // Fixed via an appendTransaction plugin (state.ts) that guarantees a
+  // trailing paragraph after a table whenever one would otherwise be last.
+  await page.locator("textarea").focus();
+  await page.keyboard.press("Control+a");
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  let dump = await dumpDoc(page);
+  expect(dump.finalDoc.content.map((n) => (n as { type: string }).type), "table is followed by an auto-inserted paragraph").toEqual([
+    "table",
+    "paragraph",
+  ]);
+
+  // Click in the empty space below the table — the realistic user path for
+  // "exiting" the table, not just Ctrl+End.
+  const wrapper = page.locator(".page-wrapper").nth(0);
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper[0] has no bounding box");
+  await page.mouse.click(box.x + 300, box.y + 280);
+  await page.waitForTimeout(60);
+  await page.keyboard.type("after-table");
+  await page.waitForTimeout(100);
+
+  dump = await dumpDoc(page);
+  const last = dump.finalDoc.content.at(-1) as { type: string; content?: [{ text?: string }] };
+  expect(last.type).toBe("paragraph");
+  expect(last.content?.[0]?.text).toBe("after-table");
+});
