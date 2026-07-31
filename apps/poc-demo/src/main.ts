@@ -10,7 +10,9 @@ import {
   headingLevelAt,
   isListActive,
   isMarkActive,
+  lineHeightAt,
   paragraphRangeAt,
+  setLineHeight,
   setSelectionAt,
   toggleHeading,
   toggleList,
@@ -35,6 +37,7 @@ const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
 const dumpActionsBtn = document.getElementById("dumpActionsBtn") as HTMLButtonElement;
 const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
+const lineHeightSelectEl = document.getElementById("lineHeightSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
@@ -152,8 +155,8 @@ function render(): void {
   overlay.setPageWrappers(wrappers);
 
   const { from, to, head } = editorState.selection;
-  const caret = caretRectFor(displayList, head, PAGE_STYLE);
-  const selections = selectionRectsFor(displayList, from, to, PAGE_STYLE);
+  const caret = caretRectFor(displayList, head);
+  const selections = selectionRectsFor(displayList, from, to);
   overlay.render(caret, selections);
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
@@ -162,6 +165,7 @@ function render(): void {
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
+  lineHeightSelectEl.value = String(lineHeightAt(editorState));
 
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
@@ -211,7 +215,6 @@ async function main(): Promise<void> {
       if (!currentDisplayList) throw new Error("Display list not ready");
       return currentDisplayList;
     },
-    () => PAGE_STYLE,
     dispatch,
   );
   editorController = controller;
@@ -233,6 +236,23 @@ async function main(): Promise<void> {
       const target = e.target as HTMLElement;
       if (target.closest("[data-recorder-skip]")) return;
       if (target.id) recorder.recordClick(target.id);
+    },
+    { capture: true },
+  );
+  // Companion to the click listener above, for <select> controls that are
+  // real document state (lineHeight) rather than app-only UI state (font).
+  // A <select> can't be replayed by clicking it in a browser-driven test
+  // (that just opens/closes the native dropdown) — it needs its chosen
+  // value, hence a distinct "select" entry/method rather than reusing
+  // recordClick. Same capture-phase-on-the-ancestor reasoning as the click
+  // listener: fires before the select's own onchange, so the recorded
+  // entry precedes the transaction it caused.
+  document.getElementById("toolbar")!.addEventListener(
+    "change",
+    (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest("[data-recorder-skip]")) return;
+      if (target instanceof HTMLSelectElement && target.id) recorder.recordSelect(target.id, target.value);
     },
     { capture: true },
   );
@@ -259,6 +279,10 @@ async function main(): Promise<void> {
       toggleHeading(editorState, dispatch, level);
     };
   }
+  lineHeightSelectEl.onchange = () => {
+    controller.focus();
+    setLineHeight(editorState, dispatch, Number(lineHeightSelectEl.value));
+  };
 
   let dragAnchor: number | null = null;
   pagesEl.addEventListener("mousedown", (e) => {

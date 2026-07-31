@@ -16,7 +16,7 @@ import {
   toggleMark,
 } from "./state.js";
 import { moveVertical } from "./hitTest.js";
-import { lineBoundsFor, type LineHeightStyle } from "./caretGeometry.js";
+import { lineBoundsFor } from "./caretGeometry.js";
 import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipboard.js";
 import { recorder } from "./recorder.js";
 
@@ -47,7 +47,6 @@ export interface EditorController {
 export function setupInput(
   getState: () => EditorState,
   getDisplayList: () => DisplayList,
-  getPageStyle: () => LineHeightStyle,
   rawDispatch: (tr: Transaction, opts?: { scrollCaret?: boolean }) => void,
 ): EditorController {
   const textarea = document.createElement("textarea");
@@ -135,13 +134,13 @@ export function setupInput(
         return;
       case "ArrowUp": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, -1, getPageStyle());
+        const pos = moveVertical(getDisplayList(), state.selection.head, -1);
         moveCaretTo(pos, e.shiftKey);
         return;
       }
       case "ArrowDown": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, 1, getPageStyle());
+        const pos = moveVertical(getDisplayList(), state.selection.head, 1);
         moveCaretTo(pos, e.shiftKey);
         return;
       }

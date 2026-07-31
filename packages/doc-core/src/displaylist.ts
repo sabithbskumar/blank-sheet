@@ -51,6 +51,8 @@ export interface GlyphRunItem {
   originY: number;
   fontId: string;
   fontSizePt: number;
+  /** Final line height for this run's line, multiplier already applied — the single source of truth for its vertical extent; consumers must never re-derive it from fontSizePt. */
+  lineHeightPt: number;
   color: RGBA;
   glyphs: PositionedGlyph[];
   /** PM position at the start of this line. */

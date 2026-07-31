@@ -11,7 +11,13 @@ import { Schema } from "prosemirror-model";
 export const schema = new Schema({
   nodes: {
     doc: { content: "block+" },
-    paragraph: { content: "text*", group: "block" },
+    // lineHeight is a spacing multiplier (1 = single, matching today's
+    // exact geometry) — present on both paragraph and heading with
+    // identical meaning, which is what lets list items (whose leading
+    // child is literally this same paragraph type) and the layout engine
+    // (layout.ts's emitParagraph) both support it for free, with no
+    // list- or heading-specific code.
+    paragraph: { content: "text*", group: "block", attrs: { lineHeight: { default: 1, validate: "number" } } },
     bullet_list: { content: "list_item+", group: "block" },
     ordered_list: { content: "list_item+", group: "block", attrs: { order: { default: 1, validate: "number" } } },
     list_item: { content: "paragraph block*", defining: true },
@@ -20,7 +26,11 @@ export const schema = new Schema({
     // block* tail slot (the same slot a nested list occupies) — unreachable
     // today since only sinkListItem produces that shape, but worth knowing
     // if a future command ever touches that slot.
-    heading: { content: "text*", group: "block", attrs: { level: { default: 1, validate: "number" } } },
+    heading: {
+      content: "text*",
+      group: "block",
+      attrs: { level: { default: 1, validate: "number" }, lineHeight: { default: 1, validate: "number" } },
+    },
     text: {},
   },
   marks: {

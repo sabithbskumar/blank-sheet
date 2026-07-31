@@ -91,6 +91,11 @@ test("replays a recorded session against a live browser", async ({ page }) => {
         await page.locator(`#${entry["elementId"] as string}`).click();
         break;
       }
+      case "select": {
+        await releaseIfDown();
+        await page.locator(`#${entry["elementId"] as string}`).selectOption(entry["value"] as string);
+        break;
+      }
       // "transaction"/"docReset"/"focus" entries are context only — the
       // input entries above are what actually drive the replay.
       default:

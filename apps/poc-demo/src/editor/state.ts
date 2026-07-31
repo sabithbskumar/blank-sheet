@@ -225,6 +225,31 @@ export function toggleHeading(state: EditorState, dispatch: (tr: Transaction) =>
   }
 }
 
+/** The line-height multiplier at the selection's anchor (1 = default/single) — for toolbar control state, mirrors headingLevelAt. */
+export function lineHeightAt(state: EditorState): number {
+  const { $from } = state.selection;
+  return ($from.parent.attrs["lineHeight"] as number | undefined) ?? 1;
+}
+
+/**
+ * Sets lineHeight on every textblock touching [from, to] — always sets
+ * directly (no toggle-back-to-default), matching a spacing dropdown rather
+ * than toggleHeading/toggleMark's toggle semantics. Verified against the
+ * real prosemirror-transform source: AttrStep.getMap() returns
+ * StepMap.empty and apply() only swaps the node in place — content/marks/
+ * size unchanged, so it never shifts any position. Positions collected
+ * from the pre-transaction state.doc stay valid across every
+ * setNodeAttribute call in the same walk, no remapping needed between them.
+ */
+export function setLineHeight(state: EditorState, dispatch: (tr: Transaction) => void, multiplier: number): void {
+  const { from, to } = state.selection;
+  const tr = state.tr;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.isTextblock) tr.setNodeAttribute(pos, "lineHeight", multiplier);
+  });
+  dispatch(tr);
+}
+
 /**
  * Character-wise Left/Right movement. A naive `pos ± 1` can land inside the
  * gap between paragraphs (the node's open/close tokens aren't valid inline

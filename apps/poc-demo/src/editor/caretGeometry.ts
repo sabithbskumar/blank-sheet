@@ -1,11 +1,4 @@
-import type { DisplayList, GlyphRunItem, PageStyle } from "@blank-sheet/doc-core";
-
-export type LineHeightStyle = Pick<PageStyle, "fontSizePt" | "lineHeightPt">;
-
-/** Exact for a run at the body font size; ratio-derived (same formula layout.ts uses per heading level) only when the run's own size actually differs. */
-function effectiveLineHeightPt(runFontSizePt: number, style: LineHeightStyle): number {
-  return runFontSizePt === style.fontSizePt ? style.lineHeightPt : runFontSizePt * (style.lineHeightPt / style.fontSizePt);
-}
+import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
 
 export interface RunLocation {
   pageIndex: number;
@@ -76,21 +69,21 @@ function xForPosInRun(run: GlyphRunItem, pos: number): number {
 }
 
 /**
- * Approximate caret box height/top from the resolved run's own effective
- * line height rather than exact font ascent metrics — caret geometry is
+ * Approximate caret box height/top from the resolved run's own line height
+ * (already the final, multiplier-applied value — see GlyphRunItem.
+ * lineHeightPt) rather than exact font ascent metrics — caret geometry is
  * editor UI chrome, not part of the document's rendering contract, so an
  * approximation here is acceptable.
  */
-export function caretRectFor(displayList: DisplayList, pos: number, style: LineHeightStyle): CaretRect | null {
+export function caretRectFor(displayList: DisplayList, pos: number): CaretRect | null {
   const loc = findRunContaining(displayList, pos);
   if (!loc) return null;
   const x = xForPosInRun(loc.run, pos);
-  const lineHeightPt = effectiveLineHeightPt(loc.run.fontSizePt, style);
   return {
     pageIndex: loc.pageIndex,
     x,
-    top: loc.run.originY - lineHeightPt * 0.82,
-    height: lineHeightPt,
+    top: loc.run.originY - loc.run.lineHeightPt * 0.82,
+    height: loc.run.lineHeightPt,
   };
 }
 
@@ -123,7 +116,7 @@ export function lineBoundsFor(displayList: DisplayList, pos: number): { start: n
   return { start, end };
 }
 
-export function selectionRectsFor(displayList: DisplayList, from: number, to: number, style: LineHeightStyle): SelectionRect[] {
+export function selectionRectsFor(displayList: DisplayList, from: number, to: number): SelectionRect[] {
   if (from === to) return [];
   const lo = Math.min(from, to);
   const hi = Math.max(from, to);
@@ -136,15 +129,15 @@ export function selectionRectsFor(displayList: DisplayList, from: number, to: nu
     const x1 = xForPosInRun(run, startPos);
     const x2 = xForPosInRun(run, endPos);
     if (x2 <= x1) continue;
-    // Computed per-run, not once up front — a single selection can span a
-    // heading and body text (or two different heading levels).
-    const lineHeightPt = effectiveLineHeightPt(run.fontSizePt, style);
+    // Read per-run, not once up front — a single selection can span a
+    // heading and body text (or blocks with different line-height
+    // multipliers), each with its own already-final lineHeightPt.
     rects.push({
       pageIndex,
       x: x1,
-      top: run.originY - lineHeightPt * 0.82,
+      top: run.originY - run.lineHeightPt * 0.82,
       width: x2 - x1,
-      height: lineHeightPt,
+      height: run.lineHeightPt,
     });
   }
   return rects;

@@ -360,10 +360,30 @@ export function layoutDocument(
   function emitParagraph(node: PMNode, contentStart: number, depth: number, marker: string | null, level: number): void {
     const isHeading = level > 0;
     const fontSizePt = isHeading ? (HEADING_FONT_SIZES[level] ?? style.fontSizePt) : style.fontSizePt;
-    // Exact for ordinary text — 11 * (15/11) !== 15 in IEEE754 doubles, so
-    // only take the ratio-derived path when a heading is actually involved.
-    const lineHeightPt = isHeading ? fontSizePt * (style.lineHeightPt / style.fontSizePt) : style.lineHeightPt;
     const forceBold = isHeading;
+    // Read directly off the node rather than threaded as a parameter like
+    // `level`: unlike level (where the caller must decide "is this even a
+    // heading", since a plain paragraph has no level attr at all),
+    // lineHeight exists with identical meaning on every node type this
+    // function ever receives, so there's nothing for a caller to decide.
+    // Clamped defensively — unreachable through the toolbar (which only
+    // ever offers 1/1.15/1.5/2), only relevant to a hand-crafted debug doc
+    // (main.ts's window.__blankSheetLoadDebugState) — so a stray
+    // NaN/0/negative value can't propagate into pagination math.
+    const lineHeightMultiplier = Math.max(0.1, (node.attrs["lineHeight"] as number | undefined) ?? 1);
+    // Exact for ordinary text at multiplier 1 — 11 * (15/11) !== 15 in
+    // IEEE754 doubles, so only take the ratio-derived path when a heading
+    // is actually involved.
+    const baseLineHeightPt = isHeading ? fontSizePt * (style.lineHeightPt / style.fontSizePt) : style.lineHeightPt;
+    const lineHeightPt = baseLineHeightPt * lineHeightMultiplier;
+    // Split evenly above/below rather than added entirely below: keeps
+    // multi-line text from looking top-heavy within its own taller line
+    // slot at a large multiplier, and makes a line's own originY a direct
+    // function of its own multiplier — which is what keeps pageScheduler's
+    // glyphRunsEqual repaint-skip comparison correct by construction for a
+    // single-line paragraph with nothing after it on its page, not just by
+    // coincidence.
+    const extraLeadingPt = lineHeightPt - baseLineHeightPt;
     // Baseline is one value per line, from the regular variant's ascender at
     // this block's own font size — mixed bold/regular text on a line shares
     // a single baseline, matching real typesetting, regardless of per-glyph
@@ -379,7 +399,7 @@ export function layoutDocument(
       // content may have grown/shrunk by whole lines), so this stays a
       // per-render, per-line check even on a full cache hit.
       if (cursorY + lineHeightPt > contentHeight) flushPage();
-      const originY = style.margin.top + cursorY + ascenderPt;
+      const originY = style.margin.top + cursorY + extraLeadingPt / 2 + ascenderPt;
 
       if (line.subRuns.length === 0) {
         // Empty line (empty paragraph) — still needs an anchor run so
@@ -391,6 +411,7 @@ export function layoutDocument(
           originY,
           fontId: font.id,
           fontSizePt,
+          lineHeightPt,
           color: style.color,
           glyphs: EMPTY_GLYPHS as PositionedGlyph[],
           docPosStart: contentStart + line.charStart,
@@ -404,6 +425,7 @@ export function layoutDocument(
             originY,
             fontId: subRun.fontId,
             fontSizePt,
+            lineHeightPt,
             color: style.color,
             // Reused by reference, unmodified — the entire point of caching
             // clusterOffset instead of an absolute docPos. Zero per-glyph
@@ -432,6 +454,7 @@ export function layoutDocument(
           originY,
           fontId: font.id,
           fontSizePt,
+          lineHeightPt,
           color: style.color,
           glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
           docPosStart: contentStart,
