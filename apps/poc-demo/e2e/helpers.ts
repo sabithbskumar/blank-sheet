@@ -114,3 +114,11 @@ export async function caretX(page: Page): Promise<number | null> {
     return parseFloat(el.style.left);
   });
 }
+
+export async function caretHeight(page: Page): Promise<number | null> {
+  return page.evaluate(() => {
+    const el = document.querySelector(".editor-caret") as HTMLElement | null;
+    if (!el || el.style.display === "none") return null;
+    return parseFloat(el.style.height);
+  });
+}

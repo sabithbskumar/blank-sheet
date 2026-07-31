@@ -11,11 +11,12 @@ import {
   moveHorizontal,
   selectAll,
   setSelectionAt,
+  splitHeadingToParagraph,
   splitParagraph,
   toggleMark,
 } from "./state.js";
 import { moveVertical } from "./hitTest.js";
-import { lineBoundsFor } from "./caretGeometry.js";
+import { lineBoundsFor, type LineHeightStyle } from "./caretGeometry.js";
 import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipboard.js";
 
 export interface EditorController {
@@ -45,7 +46,7 @@ export interface EditorController {
 export function setupInput(
   getState: () => EditorState,
   getDisplayList: () => DisplayList,
-  getLineHeightPt: () => number,
+  getPageStyle: () => LineHeightStyle,
   rawDispatch: (tr: Transaction) => void,
 ): EditorController {
   const textarea = document.createElement("textarea");
@@ -130,13 +131,13 @@ export function setupInput(
         return;
       case "ArrowUp": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, -1, getLineHeightPt());
+        const pos = moveVertical(getDisplayList(), state.selection.head, -1, getPageStyle());
         moveCaretTo(pos, e.shiftKey);
         return;
       }
       case "ArrowDown": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, 1, getLineHeightPt());
+        const pos = moveVertical(getDisplayList(), state.selection.head, 1, getPageStyle());
         moveCaretTo(pos, e.shiftKey);
         return;
       }
@@ -149,6 +150,17 @@ export function setupInput(
         const { $from, empty } = state.selection;
         const atListItemStart = empty && $from.parentOffset === 0 && $from.node(-1)?.type === schema.nodes["list_item"];
         if (atListItemStart && liftListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
+        // At the very start of a heading's own text, Backspace demotes it
+        // to a plain paragraph (mirrors the list-lift convention above).
+        // Mutually exclusive with atListItemStart — a heading is never
+        // inside a list_item — so branch order between the two never
+        // matters. Unlike the list case, setBlockType is unconditionally
+        // applicable here, no dry-run needed.
+        const atHeadingStart = empty && $from.parentOffset === 0 && $from.parent.type === schema.nodes["heading"];
+        if (atHeadingStart) {
+          dispatch(state.tr.setBlockType($from.pos, $from.pos, schema.nodes["paragraph"]!));
+          return;
+        }
         const tr = deleteBackward(state);
         if (tr) dispatch(tr);
         return;
@@ -162,6 +174,10 @@ export function setupInput(
       case "Enter":
         e.preventDefault();
         if (splitListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
+        if (state.selection.$from.parent.type === schema.nodes["heading"]) {
+          dispatch(splitHeadingToParagraph(state));
+          return;
+        }
         dispatch(splitParagraph(state));
         return;
       case "Tab": {
@@ -233,12 +249,42 @@ export function setupInput(
     if (range && wrapRangeInList(tr, range, listType)) dispatch(tr.scrollIntoView());
   }
 
+  /**
+   * Markdown-style heading autoformat: typing "# " through "###### " at the
+   * start of an otherwise-empty paragraph converts it into a heading at the
+   * matching level. Same guard shape and same delete+convert-in-one-
+   * transaction atomicity as `maybeAutoformatList`. Both autoformat checks
+   * run unconditionally after every typed space (see the `input` listener
+   * below) — their trigger regexes never overlap on the same text, so at
+   * most one ever actually converts, and each re-reads state independently
+   * so a conversion by one correctly makes the other's guard no-op.
+   */
+  function maybeAutoformatHeading(): void {
+    const state = getState();
+    const { $from, empty } = state.selection;
+    if (!empty || $from.parent.type !== schema.nodes["paragraph"] || $from.parentOffset !== $from.parent.content.size) {
+      return;
+    }
+    const text = $from.parent.textContent;
+    const match = /^(#{1,6})\s$/.exec(text);
+    if (!match) return;
+    const level = match[1]!.length;
+
+    const paraStart = $from.start();
+    const tr = state.tr.delete(paraStart, paraStart + text.length);
+    const mappedStart = tr.mapping.map(paraStart);
+    dispatch(tr.setBlockType(mappedStart, mappedStart, schema.nodes["heading"]!, { level }).scrollIntoView());
+  }
+
   textarea.addEventListener("input", () => {
     if (composing) return; // compositionend handles IME-committed text
     const text = textarea.value;
     if (text) {
       dispatch(insertText(getState(), text));
-      if (text === " ") maybeAutoformatList();
+      if (text === " ") {
+        maybeAutoformatList();
+        maybeAutoformatHeading();
+      }
     }
     clearBuffer();
   });

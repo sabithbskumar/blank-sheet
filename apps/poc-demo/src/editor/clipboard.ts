@@ -53,6 +53,14 @@ export function serializeSliceToHtml(slice: Slice): string {
         if (child.isText) inner += renderTextNode(child);
       });
       paragraphs.push(`<p>${inner}</p>`);
+    } else if (node.type === schema.nodes["heading"]) {
+      flushInline();
+      let inner = "";
+      node.content.forEach((child) => {
+        if (child.isText) inner += renderTextNode(child);
+      });
+      const level = node.attrs["level"] as number;
+      paragraphs.push(`<h${level}>${inner}</h${level}>`);
     }
   });
   flushInline();

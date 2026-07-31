@@ -39,17 +39,11 @@
       #cancelBtn {
         color: #b91c1c;
       }
-      #boldBtn,
-      #italicBtn,
-      #bulletListBtn,
-      #orderedListBtn {
+      .toolbar-toggle {
         padding: 6px 10px;
         min-width: 32px;
       }
-      #boldBtn.active,
-      #italicBtn.active,
-      #bulletListBtn.active,
-      #orderedListBtn.active {
+      .toolbar-toggle.active {
         background: #1a56db;
         color: white;
         border-color: #1a56db;
@@ -119,10 +113,16 @@
     <div id="toolbar">
       <label for="fontSelect" style="font-size: 13px">Font:</label>
       <select id="fontSelect"></select>
-      <button id="boldBtn"><b>B</b></button>
-      <button id="italicBtn"><i>I</i></button>
-      <button id="bulletListBtn" title="Bullet list">&bull; List</button>
-      <button id="orderedListBtn" title="Numbered list">1. List</button>
+      <button id="boldBtn" class="toolbar-toggle"><b>B</b></button>
+      <button id="italicBtn" class="toolbar-toggle"><i>I</i></button>
+      <button id="bulletListBtn" class="toolbar-toggle" title="Bullet list">&bull; List</button>
+      <button id="orderedListBtn" class="toolbar-toggle" title="Numbered list">1. List</button>
+      <button id="h1Btn" class="toolbar-toggle" title="Heading 1">H1</button>
+      <button id="h2Btn" class="toolbar-toggle" title="Heading 2">H2</button>
+      <button id="h3Btn" class="toolbar-toggle" title="Heading 3">H3</button>
+      <button id="h4Btn" class="toolbar-toggle" title="Heading 4">H4</button>
+      <button id="h5Btn" class="toolbar-toggle" title="Heading 5">H5</button>
+      <button id="h6Btn" class="toolbar-toggle" title="Heading 6">H6</button>
       <button id="exportBtn">Export PDF</button>
       <button id="diffBtn">Run Diff Check</button>
       <button id="cancelBtn" hidden>Cancel</button>

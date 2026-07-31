@@ -45,6 +45,18 @@ export function splitParagraph(state: EditorState): Transaction {
   return tr.split(tr.selection.from);
 }
 
+/**
+ * Enter inside a heading produces (heading, unchanged, with the text before
+ * the cursor) + (a new plain paragraph, with the text after) — headings
+ * don't chain via Enter, the standard editor convention. `split`'s
+ * `typesAfter` only overrides the type of the "after" half; the "before"
+ * half always keeps the original node's type with no extra step needed.
+ */
+export function splitHeadingToParagraph(state: EditorState): Transaction {
+  const tr = state.tr.deleteSelection();
+  return tr.split(tr.selection.from, 1, [{ type: schema.nodes["paragraph"]! }]);
+}
+
 export function setSelectionAt(state: EditorState, anchor: number, head: number = anchor): Transaction {
   return state.tr.setSelection(TextSelection.create(state.doc, anchor, head));
 }
@@ -54,21 +66,24 @@ export function selectAll(state: EditorState): Transaction {
 }
 
 /**
- * The [from, to] range of the paragraph containing `pos`. Resolves the
- * paragraph via `$pos.parent`/`$pos.depth` directly (not a hardcoded
+ * The [from, to] range of the textblock (paragraph or heading) containing
+ * `pos`. Resolves via `$pos.parent`/`$pos.depth` directly (not a hardcoded
  * depth): a paragraph's depth is 1 at the top level but grows with list
  * nesting, so `$pos.start()`/`end()` — which default to `$pos.depth` —
- * give the right bounds at any depth. The depth === 0 / wrong-parent guard
- * matters: `hitTestPoint` (editor/hitTest.ts) has pre-existing `return 0`
- * fallbacks for cases that are unreachable in normal operation but real,
- * and position 0 resolves to depth 0 with no paragraph parent at all —
- * without this guard a stray triple-click could crash instead of
- * degrading to a harmless collapsed selection (matching how the existing
- * single-click path already always resolves safely).
+ * give the right bounds at any depth. `isTextblock` (rather than a specific
+ * node-type check) is what makes this work inside a heading too, with no
+ * further changes needed if another textblock type is ever added. The
+ * depth === 0 / non-textblock guard matters: `hitTestPoint` (editor/
+ * hitTest.ts) has pre-existing `return 0` fallbacks for cases that are
+ * unreachable in normal operation but real, and position 0 resolves to
+ * depth 0 with no textblock parent at all — without this guard a stray
+ * triple-click could crash instead of degrading to a harmless collapsed
+ * selection (matching how the existing single-click path already always
+ * resolves safely).
  */
 export function paragraphRangeAt(state: EditorState, pos: number): { from: number; to: number } {
   const $pos = state.doc.resolve(pos);
-  if ($pos.depth === 0 || $pos.parent.type !== schema.nodes["paragraph"]) return { from: pos, to: pos };
+  if ($pos.depth === 0 || !$pos.parent.isTextblock) return { from: pos, to: pos };
   return { from: $pos.start(), to: $pos.end() };
 }
 
@@ -84,7 +99,7 @@ const wordSegmenter = new Intl.Segmenter(undefined, { granularity: "word" });
  */
 export function wordRangeAt(state: EditorState, pos: number): { from: number; to: number } {
   const $pos = state.doc.resolve(pos);
-  if ($pos.depth === 0 || $pos.parent.type !== schema.nodes["paragraph"]) return { from: pos, to: pos };
+  if ($pos.depth === 0 || !$pos.parent.isTextblock) return { from: pos, to: pos };
   const paraStart = $pos.start();
   const paraEnd = $pos.end();
   const text = state.doc.textBetween(paraStart, paraEnd, "\n");
@@ -163,6 +178,38 @@ export function toggleList(
     liftListItem(itemType)(state, dispatch);
   } else {
     wrapInList(listType)(state, dispatch);
+  }
+}
+
+/**
+ * The heading level at the selection's anchor (0 = not a heading) — for
+ * toolbar button state. A direct-parent check, unlike `isListActive`'s
+ * ancestor walk: a heading is always the immediate textblock parent, never
+ * nested inside anything but `doc`.
+ */
+export function headingLevelAt(state: EditorState): number {
+  const { $from } = state.selection;
+  return $from.parent.type === schema.nodes["heading"] ? ($from.parent.attrs["level"] as number) : 0;
+}
+
+/**
+ * Toggle behavior for the H1..H6 toolbar buttons, mirroring `toggleList`:
+ * already at `level` → convert back to a plain paragraph; anything else
+ * (a plain paragraph, or a heading at a DIFFERENT level) → convert directly
+ * to `level`. `setBlockType` converts every textblock touching the
+ * selection independently based on its own current type/attrs, so
+ * switching between levels or converting a multi-block selection falls out
+ * for free with no special-casing. If the selection spans into a list, its
+ * items' leading paragraphs are visited too but fail list_item's content
+ * check for `heading` (which requires the literal `paragraph` type there)
+ * and are silently skipped — verified safe, not a crash risk.
+ */
+export function toggleHeading(state: EditorState, dispatch: (tr: Transaction) => void, level: number): void {
+  const { from, to } = state.selection;
+  if (headingLevelAt(state) === level) {
+    dispatch(state.tr.setBlockType(from, to, schema.nodes["paragraph"]!));
+  } else {
+    dispatch(state.tr.setBlockType(from, to, schema.nodes["heading"]!, { level }));
   }
 }
 

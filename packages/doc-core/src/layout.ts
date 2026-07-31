@@ -171,13 +171,13 @@ function isItalic(node: PMNode): boolean {
  * (ProseMirror doesn't guarantee same-mark text nodes stay joined across
  * edits), so typing doesn't fragment shaping into many tiny runs.
  */
-function splitIntoStyleRuns(paragraph: PMNode): StyleRun[] {
+function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
   const runs: StyleRun[] = [];
   let offset = 0;
   paragraph.forEach((child) => {
     const text = child.isText ? (child.text ?? "") : "";
     if (text.length > 0) {
-      const bold = isBold(child);
+      const bold = forceBold || isBold(child);
       const italic = isItalic(child);
       const last = runs[runs.length - 1];
       if (last && last.bold === bold && last.italic === italic) {
@@ -300,6 +300,8 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
 const INDENT_PT = 18;
 /** Gap between a list marker's own left edge and the indent stop it sits in front of. */
 const MARKER_GAP_PT = 4;
+/** Per-heading-level font size, fixed layout constants like INDENT_PT — line height is derived from these via the body style's own ratio, not a second hardcoded table. */
+const HEADING_FONT_SIZES: Record<number, number> = { 1: 24, 2: 20, 3: 17, 4: 14, 5: 12, 6: 11 };
 
 export function layoutDocument(
   doc: PMNode,
@@ -309,10 +311,6 @@ export function layoutDocument(
 ): DisplayList {
   const contentWidth = style.pageWidthPt - style.margin.left - style.margin.right;
   const contentHeight = style.pageHeightPt - style.margin.top - style.margin.bottom;
-  // Baseline is one value per line, from the regular variant's ascender —
-  // mixed bold/regular text on a line shares a single baseline, matching
-  // real typesetting, regardless of per-glyph font metrics.
-  const ascenderPt = fontSet.regular.ascender * (style.fontSizePt / fontSet.regular.unitsPerEm);
 
   if (cache) {
     const generation =
@@ -338,13 +336,13 @@ export function layoutDocument(
     cursorY = 0;
   };
 
-  function getCachedLines(node: PMNode, depth: number, widthAtDepth: number): CachedLine[] {
+  function getCachedLines(node: PMNode, depth: number, widthAtDepth: number, fontSizePt: number, forceBold: boolean): CachedLine[] {
     const existing = cache?.paragraphs.get(node);
     if (existing && existing.depth === depth) return existing.lines;
 
     const text = node.textContent;
-    const styleRuns = splitIntoStyleRuns(node);
-    const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, style.fontSizePt);
+    const styleRuns = splitIntoStyleRuns(node, forceBold);
+    const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, fontSizePt);
     const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth);
     const built = buildCachedLines(lines);
     cache?.paragraphs.set(node, { depth, lines: built });
@@ -354,30 +352,45 @@ export function layoutDocument(
   /**
    * Lays out one paragraph's lines at `depth`, optionally attaching a list
    * marker (bullet/number) to its first line. `marker` is non-null only
-   * when this paragraph is a list_item's own leading paragraph.
+   * when this paragraph is a list_item's own leading paragraph. `level`
+   * (0 = plain paragraph, 1-6 = heading) selects per-block font metrics —
+   * headings are top-level only, so `level` and `marker` are never both
+   * non-default at once.
    */
-  function emitParagraph(node: PMNode, contentStart: number, depth: number, marker: string | null): void {
+  function emitParagraph(node: PMNode, contentStart: number, depth: number, marker: string | null, level: number): void {
+    const isHeading = level > 0;
+    const fontSizePt = isHeading ? (HEADING_FONT_SIZES[level] ?? style.fontSizePt) : style.fontSizePt;
+    // Exact for ordinary text — 11 * (15/11) !== 15 in IEEE754 doubles, so
+    // only take the ratio-derived path when a heading is actually involved.
+    const lineHeightPt = isHeading ? fontSizePt * (style.lineHeightPt / style.fontSizePt) : style.lineHeightPt;
+    const forceBold = isHeading;
+    // Baseline is one value per line, from the regular variant's ascender at
+    // this block's own font size — mixed bold/regular text on a line shares
+    // a single baseline, matching real typesetting, regardless of per-glyph
+    // font metrics.
+    const ascenderPt = fontSet.regular.ascender * (fontSizePt / fontSet.regular.unitsPerEm);
     const widthAtDepth = contentWidth - INDENT_PT * depth;
     const originXAtDepth = style.margin.left + INDENT_PT * depth;
-    const cachedLines = getCachedLines(node, depth, widthAtDepth);
+    const cachedLines = getCachedLines(node, depth, widthAtDepth, fontSizePt, forceBold);
 
     cachedLines.forEach((line, lineIndex) => {
       // Pagination bookkeeping is NOT part of the cache — a paragraph's own
       // shape never changes, but which page its lines fall on can (earlier
       // content may have grown/shrunk by whole lines), so this stays a
       // per-render, per-line check even on a full cache hit.
-      if (cursorY + style.lineHeightPt > contentHeight) flushPage();
+      if (cursorY + lineHeightPt > contentHeight) flushPage();
       const originY = style.margin.top + cursorY + ascenderPt;
 
       if (line.subRuns.length === 0) {
         // Empty line (empty paragraph) — still needs an anchor run so
         // hit-testing/caret placement has somewhere to land.
+        const font = forceBold ? pickFont(fontSet, true, false) : fontSet.regular;
         items.push({
           type: "glyphs",
           originX: originXAtDepth,
           originY,
-          fontId: fontSet.regular.id,
-          fontSizePt: style.fontSizePt,
+          fontId: font.id,
+          fontSizePt,
           color: style.color,
           glyphs: EMPTY_GLYPHS as PositionedGlyph[],
           docPosStart: contentStart + line.charStart,
@@ -390,7 +403,7 @@ export function layoutDocument(
             originX: originXAtDepth,
             originY,
             fontId: subRun.fontId,
-            fontSizePt: style.fontSizePt,
+            fontSizePt,
             color: style.color,
             // Reused by reference, unmodified — the entire point of caching
             // clusterOffset instead of an absolute docPos. Zero per-glyph
@@ -418,15 +431,15 @@ export function layoutDocument(
           originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
           originY,
           fontId: font.id,
-          fontSizePt: style.fontSizePt,
+          fontSizePt,
           color: style.color,
-          glyphs: shapeMarkerGlyphs(marker, font, style.fontSizePt),
+          glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
           docPosStart: contentStart,
           docPosEnd: contentStart,
         });
       }
 
-      cursorY += style.lineHeightPt;
+      cursorY += lineHeightPt;
     });
   }
 
@@ -435,7 +448,10 @@ export function layoutDocument(
     parent.forEach((child, offsetInParent) => {
       const childContentStart = parentContentStart + offsetInParent + 1;
       if (child.type.name === "paragraph") {
-        emitParagraph(child, childContentStart, depth, null);
+        emitParagraph(child, childContentStart, depth, null, 0);
+        cursorY += style.paragraphSpacingPt;
+      } else if (child.type.name === "heading") {
+        emitParagraph(child, childContentStart, depth, null, child.attrs["level"] as number);
         cursorY += style.paragraphSpacingPt;
       } else if (child.type.name === "bullet_list" || child.type.name === "ordered_list") {
         layoutList(child, childContentStart, depth + 1);
@@ -460,7 +476,7 @@ export function layoutDocument(
       // elsewhere in this file (parentContentStart + offset + 1).
       const leadingParagraph = item.firstChild;
       if (leadingParagraph) {
-        emitParagraph(leadingParagraph, itemContentStart + 1, itemDepth, markerText);
+        emitParagraph(leadingParagraph, itemContentStart + 1, itemDepth, markerText, 0);
         cursorY += style.paragraphSpacingPt;
       }
 

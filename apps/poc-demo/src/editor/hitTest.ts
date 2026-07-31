@@ -1,5 +1,5 @@
 import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
-import { allRunsInOrder, caretRectFor, findRunContaining } from "./caretGeometry.js";
+import { allRunsInOrder, caretRectFor, findRunContaining, type LineHeightStyle } from "./caretGeometry.js";
 
 /**
  * Maps a point on one page (in points, page-local) to the nearest doc
@@ -47,7 +47,7 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
  * boundary) would otherwise land on the next sub-run of the *same* line
  * instead of the next visual line.
  */
-export function moveVertical(displayList: DisplayList, pos: number, direction: 1 | -1, lineHeightPt: number): number {
+export function moveVertical(displayList: DisplayList, pos: number, direction: 1 | -1, style: LineHeightStyle): number {
   const runs = allRunsInOrder(displayList);
   const current = findRunContaining(displayList, pos);
   if (!current) return pos;
@@ -66,7 +66,7 @@ export function moveVertical(displayList: DisplayList, pos: number, direction: 1
   }
   if (!target) return pos; // already at the first/last line
 
-  const caret = caretRectFor(displayList, pos, lineHeightPt);
+  const caret = caretRectFor(displayList, pos, style);
   const x = caret ? caret.x : target.run.originX;
   return hitTestPoint(displayList, target.pageIndex, x, target.run.originY);
 }

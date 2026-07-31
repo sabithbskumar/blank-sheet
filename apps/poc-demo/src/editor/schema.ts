@@ -15,6 +15,12 @@ export const schema = new Schema({
     bullet_list: { content: "list_item+", group: "block" },
     ordered_list: { content: "list_item+", group: "block", attrs: { order: { default: 1, validate: "number" } } },
     list_item: { content: "paragraph block*", defining: true },
+    // Top-level only, by convention (no command ever creates one anywhere
+    // else). `group: "block"` also technically matches list_item's own
+    // block* tail slot (the same slot a nested list occupies) — unreachable
+    // today since only sinkListItem produces that shape, but worth knowing
+    // if a future command ever touches that slot.
+    heading: { content: "text*", group: "block", attrs: { level: { default: 1, validate: "number" } } },
     text: {},
   },
   marks: {

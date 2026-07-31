@@ -6,10 +6,12 @@ import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type F
 import { schema } from "./editor/schema.js";
 import {
   createInitialState,
+  headingLevelAt,
   isListActive,
   isMarkActive,
   paragraphRangeAt,
   setSelectionAt,
+  toggleHeading,
   toggleList,
   toggleMark,
   wordRangeAt,
@@ -34,6 +36,10 @@ const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
 const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
+const headingBtns: [number, HTMLButtonElement][] = [1, 2, 3, 4, 5, 6].map((level) => [
+  level,
+  document.getElementById(`h${level}Btn`) as HTMLButtonElement,
+]);
 
 const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
 const CSS_PX_PER_PT = 96 / 72;
@@ -118,14 +124,16 @@ function render(): void {
   overlay.setPageWrappers(wrappers);
 
   const { from, to, head } = editorState.selection;
-  const caret = caretRectFor(displayList, head, PAGE_STYLE.lineHeightPt);
-  const selections = selectionRectsFor(displayList, from, to, PAGE_STYLE.lineHeightPt);
+  const caret = caretRectFor(displayList, head, PAGE_STYLE);
+  const selections = selectionRectsFor(displayList, from, to, PAGE_STYLE);
   overlay.render(caret, selections);
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
   bulletListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.bullet_list));
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
+  const activeHeadingLevel = headingLevelAt(editorState);
+  for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
 
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
@@ -166,7 +174,7 @@ async function main(): Promise<void> {
       if (!currentDisplayList) throw new Error("Display list not ready");
       return currentDisplayList;
     },
-    () => PAGE_STYLE.lineHeightPt,
+    () => PAGE_STYLE,
     dispatch,
   );
   editorController = controller;
@@ -189,6 +197,12 @@ async function main(): Promise<void> {
     controller.focus();
     toggleList(editorState, dispatch, schema.nodes.ordered_list, schema.nodes.list_item);
   };
+  for (const [level, btn] of headingBtns) {
+    btn.onclick = () => {
+      controller.focus();
+      toggleHeading(editorState, dispatch, level);
+    };
+  }
 
   let dragAnchor: number | null = null;
   pagesEl.addEventListener("mousedown", (e) => {
