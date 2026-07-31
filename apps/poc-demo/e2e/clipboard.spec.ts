@@ -1,0 +1,141 @@
+import { expect, test } from "@playwright/test";
+import { clickAt, dispatchClipboard, getPdfText, gotoEditor } from "./helpers.js";
+
+/**
+ * All scenarios run as steps of ONE test, against one page, in order,
+ * deliberately — later scenarios rely on text/paragraphs earlier scenarios
+ * inserted (e.g. scenario G reuses scenario A's click spot specifically
+ * because the doc has grown/reflowed by then). Splitting these into
+ * independent `test()`s with isolated pages would silently invalidate that
+ * coordinate reasoning.
+ */
+test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ page }) => {
+  const logs: string[] = [];
+  page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
+  page.on("console", (msg) => {
+    if (msg.type() === "error") logs.push("[console.error] " + msg.text());
+  });
+  await gotoEditor(page);
+
+  await test.step("A: bold/italic round-trip through copy -> paste", async () => {
+    await clickAt(page, 0, 96, 110);
+    await dispatchClipboard(page, "paste", { "text/plain": "BOLDITAL" }); // cursor now right after "BOLDITAL"
+    for (let i = 0; i < 8; i++) await page.keyboard.press("ArrowLeft"); // back to just before "BOLDITAL"
+    for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight"); // select "BOLD"
+    await page.keyboard.press("Control+b");
+    await page.keyboard.press("ArrowRight"); // collapse to end of "BOLD"
+    for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight"); // select "ITAL"
+    await page.keyboard.press("Control+i");
+    await page.keyboard.press("ArrowLeft"); // collapse to left edge of "ITAL" selection (P0+4)
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowLeft"); // move back 4 more to start of "BOLDITAL" (P0)
+    for (let i = 0; i < 8; i++) await page.keyboard.press("Shift+ArrowRight"); // select all of "BOLDITAL"
+
+    const copyResult = await dispatchClipboard(page, "copy");
+    expect(copyResult["text/html"], "html output includes <strong> and <em>").toMatch(/<strong>/);
+    expect(copyResult["text/html"]).toMatch(/<em>/);
+    expect(copyResult["text/plain"]).toBe("BOLDITAL");
+
+    await clickAt(page, 0, 96, 150);
+    await dispatchClipboard(page, "paste", copyResult);
+    await page.waitForTimeout(200);
+
+    const textAfterA = await getPdfText(page);
+    expect(textAfterA, "pasted text appears in exported PDF").toContain(copyResult["text/plain"]);
+  });
+
+  await test.step("B: cut removes content and can be pasted back", async () => {
+    await clickAt(page, 0, 96, 190);
+    await page.keyboard.press("Home");
+    for (let i = 0; i < 8; i++) await page.keyboard.press("Shift+ArrowRight");
+    const beforeCutText = await getPdfText(page);
+    const cutResult = await dispatchClipboard(page, "cut");
+    const afterCutText = await getPdfText(page);
+    expect(beforeCutText, "cut text was actually present before cutting").toContain(cutResult["text/plain"]);
+    expect(afterCutText.length, "doc shrank after cut").toBeLessThan(beforeCutText.length);
+
+    await dispatchClipboard(page, "paste", cutResult);
+    const afterPasteBackText = await getPdfText(page);
+    expect(afterPasteBackText, "cut content pastes back").toContain(cutResult["text/plain"]);
+  });
+
+  await test.step("C: multi-line plain text paste creates multiple paragraphs", async () => {
+    await clickAt(page, 0, 96, 230);
+    await page.keyboard.press("Home");
+    const beforeC = await getPdfText(page);
+    await dispatchClipboard(page, "paste", { "text/plain": "AlphaLineOne\nAlphaLineTwo\nAlphaLineThree" });
+    const afterC = await getPdfText(page);
+    expect(afterC).toContain("AlphaLineOne");
+    expect(afterC).toContain("AlphaLineTwo");
+    expect(afterC).toContain("AlphaLineThree");
+    expect(afterC.length, "doc actually grew").toBeGreaterThan(beforeC.length);
+  });
+
+  await test.step("D: paste with active (non-collapsed) selection replaces it", async () => {
+    await clickAt(page, 0, 96, 270);
+    await page.keyboard.press("Home");
+    for (let i = 0; i < 6; i++) await page.keyboard.press("Shift+ArrowRight");
+    const selectedBeforeD = await page.evaluate(() => (document.querySelector("textarea") as HTMLTextAreaElement).value);
+    await dispatchClipboard(page, "paste", { "text/plain": "ZZREPLACEDZZ" });
+    const afterD = await getPdfText(page);
+    expect(afterD).toContain("ZZREPLACEDZZ");
+    expect(selectedBeforeD.length, "had a real selection to replace").toBeGreaterThan(0);
+    expect(afterD, "original selected text gone, not just appended").not.toContain(selectedBeforeD + "ZZREPLACEDZZ");
+  });
+
+  await test.step("E: multi-paragraph HTML paste into the middle of a paragraph", async () => {
+    await clickAt(page, 1, 96, 110);
+    await page.keyboard.press("Home");
+    for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
+    const beforeE = await getPdfText(page);
+    await dispatchClipboard(page, "paste", { "text/html": "<p>MIDPARAONE</p><p>MIDPARATWO</p>" });
+    const afterE = await getPdfText(page);
+    expect(afterE).toContain("MIDPARAONE");
+    expect(afterE).toContain("MIDPARATWO");
+    expect(afterE.length, "new paragraph break inserted").toBeGreaterThan(beforeE.length);
+  });
+
+  await test.step("F: messy external HTML degrades gracefully", async () => {
+    await clickAt(page, 1, 96, 150);
+    await page.keyboard.press("Home");
+    const messyHtml = `<div>
+      <script>window.__xss_triggered = true;</script>
+      <style>.evil { color: red; }</style>
+      <table><tr><td>TableCellText</td></tr></table>
+      <a href="https://example.com">LinkText</a>
+      <img src="https://example.com/x.png" alt="alt text ignored">
+      <ul><li>ListItemText</li></ul>
+    </div>`;
+    await dispatchClipboard(page, "paste", { "text/html": messyHtml });
+    await page.waitForTimeout(200);
+    const xssTriggered = await page.evaluate(() => (window as unknown as { __xss_triggered?: boolean }).__xss_triggered === true);
+    const afterF = await getPdfText(page);
+    expect(xssTriggered, "script never executed").toBe(false);
+    expect(afterF).toContain("TableCellText");
+    expect(afterF).toContain("LinkText");
+    expect(afterF).toContain("ListItemText");
+    expect(afterF, "script/style source not leaked as text").not.toContain("__xss_triggered");
+    expect(afterF).not.toContain("color: red");
+    expect(logs.filter((l) => l.includes("pageerror")), "no page errors from messy paste").toHaveLength(0);
+  });
+
+  await test.step("G: literal <, >, & round-trip via copy/paste", async () => {
+    // Reuse the click spot already proven reliable in scenario A rather than
+    // a fresh coordinate — by this point the doc has grown/reflowed from
+    // prior scenarios, so untested coordinates risk landing outside content.
+    await clickAt(page, 0, 96, 110);
+    const literalText = "XY a < b && c > d YX";
+    await dispatchClipboard(page, "paste", { "text/plain": literalText }); // cursor now right after literalText
+    for (let i = 0; i < literalText.length; i++) await page.keyboard.press("ArrowLeft");
+    for (let i = 0; i < literalText.length; i++) await page.keyboard.press("Shift+ArrowRight");
+    const gCopy = await dispatchClipboard(page, "copy");
+    expect(gCopy["text/html"]).toContain("&lt;");
+    expect(gCopy["text/html"]).toContain("&amp;&amp;");
+    expect(gCopy["text/html"]).toContain("&gt;");
+
+    await page.keyboard.press("ArrowRight"); // collapse selection to its end (no shift) before pasting
+    await dispatchClipboard(page, "paste", gCopy);
+    const afterG = await getPdfText(page);
+    const occurrences = (afterG.match(/XY a < b && c > d YX/g) || []).length;
+    expect(occurrences, "round-tripped text present at least twice, uncorrupted").toBeGreaterThanOrEqual(2);
+  });
+});

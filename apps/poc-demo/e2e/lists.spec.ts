@@ -1,0 +1,202 @@
+import { expect, test } from "@playwright/test";
+import { caretX, clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor } from "./helpers.js";
+
+/**
+ * Unlike the other suites, each scenario here gets its own fresh page (the
+ * default per-`test()` isolation Playwright Test already provides) — list
+ * scenarios mutate the document shape enough (new block types, nesting)
+ * that hardcoded pixel offsets from an earlier scenario aren't reliable
+ * once later content has reflowed around them.
+ */
+test.beforeEach(async ({ page }) => {
+  await gotoEditor(page);
+});
+
+test("L1: toolbar creates and toggles a bullet list", async ({ page }) => {
+  await clickAt(page, 0, 96, 110);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#bulletListBtn").click();
+  await page.waitForTimeout(80);
+  await expect(page.locator("#bulletListBtn"), "active after wrapping selection").toHaveClass(/active/);
+  const text1 = await getPdfText(page);
+  expect(text1, "a bullet marker appears in the exported PDF").toContain("•");
+
+  await page.locator("#bulletListBtn").click(); // toggle back off
+  await page.waitForTimeout(80);
+  await expect(page.locator("#bulletListBtn"), "inactive after toggling off").not.toHaveClass(/active/);
+});
+
+test("L2: Enter inside a list creates a new sibling item", async ({ page }) => {
+  await clickAt(page, 0, 96, 110);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#bulletListBtn").click();
+  await page.waitForTimeout(80);
+  await page.keyboard.press("End");
+  await page.keyboard.type("ITEMONE");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("ITEMTWO");
+  await page.waitForTimeout(80);
+  const text = await getPdfText(page);
+  const bulletCount = (text.match(/•/g) || []).length;
+  expect(text).toContain("ITEMONE");
+  expect(text).toContain("ITEMTWO");
+  expect(bulletCount, "Enter created a real second item").toBeGreaterThanOrEqual(2);
+});
+
+test("L3: markdown autoformat '- ' creates a bullet item", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- AUTOBULLET");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn")).toHaveClass(/active/);
+  const text = await getPdfText(page);
+  expect(text).toContain("•");
+  expect(text).toContain("AUTOBULLET");
+  expect(text, "trigger text consumed").not.toContain("- AUTOBULLET");
+});
+
+test("L4: markdown autoformat '1. ' creates a numbered item", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("1. AUTONUMBER");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#orderedListBtn")).toHaveClass(/active/);
+  const text = await getPdfText(page);
+  // Marker is deliberately emitted AFTER its item's body text in PDF stream
+  // order (see layout.ts's emitParagraph comment: required so an EMPTY list
+  // item's caret resolves to the correct position, not on top of the
+  // marker) — so extracted text reads "AUTONUMBER1." not "1.AUTONUMBER".
+  expect(text).toContain("1.");
+  expect(text).toContain("AUTONUMBER");
+  expect(text, "trigger text consumed, no literal '1. AUTONUMBER' leftover").not.toContain("1. AUTONUMBER");
+});
+
+test("L5: single Ctrl+Z fully undoes the autoformat itself (one atomic action)", async ({ page }) => {
+  // Typing "- " alone (the trigger only, nothing after) isolates the
+  // autoformat's own delete+wrap transaction so a single Ctrl+Z tests its
+  // atomicity directly, without conflating it with prosemirror-history's
+  // separate (and expected) grouping of any further typing that follows.
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- ");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn"), "'- ' alone triggers the bullet-list autoformat").toHaveClass(/active/);
+
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn"), "one Ctrl+Z reverts the autoformat atomically").not.toHaveClass(/active/);
+});
+
+test("L6: Tab indents into a nested list with an independent restarting counter; Shift+Tab outdents", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("1. NUMONE");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("NUMTWO");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("NUMTHREE");
+  await page.waitForTimeout(100);
+
+  // Markers are emitted AFTER their item's body text in PDF stream order (a
+  // deliberate design — see layout.ts's emitParagraph comment), so reading
+  // order is "NUMONE1." not "1.NUMONE".
+  const before = await getPdfText(page, "|");
+  expect(before).toMatch(/NUMONE\|?1\./);
+  expect(before).toMatch(/NUMTWO\|?2\./);
+  expect(before).toMatch(/NUMTHREE\|?3\./);
+
+  // getPdfText() clicks the export button, stealing focus from the hidden
+  // textarea — it refocuses it before returning, but do it again
+  // defensively since this Tab is the assertion this test cares about.
+  await page.evaluate(() => document.querySelector("textarea")?.focus());
+  await page.keyboard.press("Tab"); // indent item 3 (cursor is there) under item 2
+  await page.waitForTimeout(100);
+  const afterIndent = await getPdfText(page, "|");
+  expect(afterIndent, "indented item's nested counter restarts at 1 independently").toMatch(/NUMTHREE\|?1\./);
+
+  await page.evaluate(() => document.querySelector("textarea")?.focus());
+  await page.keyboard.press("Shift+Tab"); // outdent back
+  await page.waitForTimeout(100);
+  const afterOutdent = await getPdfText(page, "|");
+  expect(afterOutdent, "outdented item renumbers back to '3.' in the parent list").toMatch(/NUMTHREE\|?3\./);
+});
+
+test("L7: Backspace at the very start of a list item's text lifts it out", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- LIFTME");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn"), "item is a real bullet item before backspace").toHaveClass(/active/);
+
+  await page.keyboard.press("Home"); // start of the item's own text
+  await page.keyboard.press("Backspace");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn"), "no longer inside a bullet list").not.toHaveClass(/active/);
+  const text = await getPdfText(page);
+  expect(text, "text survives the lift").toContain("LIFTME");
+});
+
+test("L8: Ctrl+Home doesn't throw when the document's first block is a list", async ({ page }) => {
+  const logs: string[] = [];
+  page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
+  await clickAt(page, 0, 96, 110);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#bulletListBtn").click();
+  await page.waitForTimeout(80);
+  await page.keyboard.press("Control+Home");
+  await page.waitForTimeout(100);
+  expect(logs).toHaveLength(0);
+});
+
+test("L9: double-click / triple-click work correctly on text inside a NESTED (depth>1) list item", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- OUTERITEM");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("NestedWordHere plus more text");
+  await page.keyboard.press("Tab"); // indent into a nested sub-list
+  await page.waitForTimeout(100);
+
+  const text = await getPdfText(page);
+  expect(text).toContain("NestedWordHere");
+  expect((text.match(/•/g) || []).length, "two bullet levels present").toBeGreaterThanOrEqual(2);
+
+  // Re-locate the nested line by clicking near where the nested (indented)
+  // line should be (second bullet line, ~1 line below the first).
+  const box = await page.locator(".page-wrapper").nth(0).boundingBox();
+  if (!box) throw new Error("page-wrapper has no bounding box");
+  await page.mouse.click(box.x + 160, box.y + 128, { clickCount: 3 });
+  await page.waitForTimeout(80);
+  const tripleCopy = await dispatchClipboard(page, "copy");
+  expect(tripleCopy["text/plain"], "triple-click selects the nested item's full paragraph text").toContain("NestedWordHere");
+
+  await page.mouse.click(box.x + 160, box.y + 128, { clickCount: 2 });
+  await page.waitForTimeout(80);
+  const dblCopy = await dispatchClipboard(page, "copy");
+  expect(dblCopy["text/plain"], "double-click selects a single word (no crash, no depth-1 bug)").toMatch(/^\S+$/);
+});
+
+test("L10: caret x-position advances correctly while typing, including right after autoformat and when nested", async ({ page }) => {
+  // Regression test for a real bug: layoutList() fed emitParagraph() the
+  // list_item's own content start (the paragraph's opening boundary)
+  // instead of the paragraph's own content start, one position too early —
+  // invisible to every content-only check above (PDF text, selected-text
+  // copy), only observable via the caret's actual on-screen pixel position.
+  await goToEmptyParagraph(page);
+  const xEmpty = await caretX(page);
+  await page.keyboard.type("1. ");
+  await page.waitForTimeout(100);
+  const xAfterFormat = await caretX(page);
+  expect(xAfterFormat, "caret indents past the unwrapped-paragraph start the instant autoformat fires").not.toBeNull();
+  expect(xAfterFormat!).toBeGreaterThan(xEmpty!);
+
+  await page.keyboard.type("hi");
+  await page.waitForTimeout(100);
+  const xAfterType = await caretX(page);
+  expect(xAfterType, "caret keeps advancing as more text is typed").toBeGreaterThan(xAfterFormat!);
+
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Tab"); // indent into a nested sub-list, empty item
+  await page.waitForTimeout(100);
+  const xNestedEmpty = await caretX(page);
+  await page.keyboard.type("abc");
+  await page.waitForTimeout(100);
+  const xNestedTyped = await caretX(page);
+  expect(xNestedTyped, "caret advances correctly while typing inside a nested (depth>1) empty list item").toBeGreaterThan(
+    xNestedEmpty!,
+  );
+});

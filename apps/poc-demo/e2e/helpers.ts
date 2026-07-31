@@ -1,0 +1,116 @@
+import fs from "node:fs";
+import type { Page } from "@playwright/test";
+
+/** Navigates to the editor and waits for the initial font/layout pass to settle. */
+export async function gotoEditor(page: Page): Promise<void> {
+  await page.goto("/", { waitUntil: "networkidle" });
+  await page.waitForTimeout(600);
+}
+
+/** Swaps in the ~200-page stress-test fixture, used by suites that need a long document (multi-page navigation, large selections). */
+export async function loadStressTest(page: Page): Promise<void> {
+  await page.locator("#stressTestBtn").click();
+  await page.waitForFunction(() => /^\d+ page\(s\)/.test(document.getElementById("result")?.textContent ?? ""), undefined, {
+    timeout: 30_000,
+  });
+}
+
+export interface ClipboardResult {
+  "text/plain": string;
+  "text/html": string;
+  [key: string]: string;
+}
+
+/** Dispatches a synthetic ClipboardEvent at the hidden textarea, bypassing the OS clipboard entirely for deterministic copy/cut/paste testing. */
+export async function dispatchClipboard(page: Page, type: string, dataMap: Record<string, string> = {}): Promise<ClipboardResult> {
+  return page.evaluate(
+    ({ type, dataMap }) => {
+      const el = document.querySelector("textarea")!;
+      const dt = new DataTransfer();
+      for (const [k, v] of Object.entries(dataMap)) dt.setData(k, v);
+      const ev = new ClipboardEvent(type, { clipboardData: dt, bubbles: true, cancelable: true });
+      el.dispatchEvent(ev);
+      return { "text/plain": dt.getData("text/plain"), "text/html": dt.getData("text/html") };
+    },
+    { type, dataMap },
+  );
+}
+
+export async function textareaHasSelection(page: Page): Promise<boolean> {
+  return page.evaluate(() => {
+    const el = document.querySelector("textarea") as HTMLTextAreaElement;
+    return el.selectionStart !== el.selectionEnd;
+  });
+}
+
+/** Page margins are 72pt = 96 CSS px; body text starts around y=96-110 within a page wrapper. */
+export async function clickAt(
+  page: Page,
+  pageIndex: number,
+  xOffset: number,
+  yOffset: number,
+  opts?: Parameters<Page["mouse"]["click"]>[2],
+): Promise<void> {
+  const wrapper = page.locator(".page-wrapper").nth(pageIndex);
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error(`page-wrapper[${pageIndex}] has no bounding box`);
+  await page.mouse.click(box.x + xOffset, box.y + yOffset, opts);
+  await page.waitForTimeout(60);
+}
+
+/** Splits right at the very start of the doc, then steps back into the resulting genuinely-empty first paragraph. */
+export async function goToEmptyParagraph(page: Page): Promise<void> {
+  await clickAt(page, 0, 96, 110);
+  await page.keyboard.press("Home");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(60);
+}
+
+/**
+ * Exports to PDF and extracts its text via pdf.js, run inside the page so it
+ * can reuse the app's own already-bundled pdfjs-dist Vite dep chunk. `sep`
+ * joins each page's extracted text items — pass "|" to distinguish adjacent
+ * items (e.g. list marker vs. body text reading order), "" for plain
+ * substring checks where adjacency doesn't matter.
+ */
+export async function getPdfText(page: Page, sep = ""): Promise<string> {
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#exportBtn").click()]);
+  const pdfPath = await download.path();
+  if (!pdfPath) throw new Error("PDF download produced no path");
+  const base64 = fs.readFileSync(pdfPath).toString("base64");
+  const text = await page.evaluate(
+    async ({ b64, sep }) => {
+      // Path only resolves inside the browser page (Vite's dev dep chunk),
+      // not statically by our own tsconfig.
+      // @ts-expect-error -- runtime-only browser-side import path
+      const lib = await import("/node_modules/.vite/deps/pdfjs-dist.js");
+      lib.GlobalWorkerOptions.workerSrc = "/node_modules/pdfjs-dist/build/pdf.worker.mjs";
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+      const pdf = await lib.getDocument({ data: bytes }).promise;
+      let fullText = "";
+      for (let i = 1; i <= pdf.numPages; i++) {
+        const p = await pdf.getPage(i);
+        const content = await p.getTextContent();
+        fullText += content.items.map((it: { str: string }) => it.str).join(sep) + "\n";
+      }
+      return fullText;
+    },
+    { b64: base64, sep },
+  );
+  // Exporting steals focus (clicking #exportBtn) — refocus the hidden
+  // textarea so a subsequent keydown (e.g. Tab to indent a list item)
+  // reaches the app's handler instead of just tabbing native DOM focus.
+  await page.evaluate(() => document.querySelector("textarea")?.focus());
+  return text;
+}
+
+export async function caretX(page: Page): Promise<number | null> {
+  return page.evaluate(() => {
+    const el = document.querySelector(".editor-caret") as HTMLElement | null;
+    if (!el || el.style.display === "none") return null;
+    return parseFloat(el.style.left);
+  });
+}
