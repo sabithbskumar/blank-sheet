@@ -466,9 +466,15 @@ export function layoutDocument(
     });
   }
 
-  /** Walks any block-group parent's children (the doc itself, or a list_item's post-paragraph tail). */
-  function layoutBlockChildren(parent: PMNode, parentContentStart: number, depth: number): void {
-    parent.forEach((child, offsetInParent) => {
+  /**
+   * Walks any block-group parent's children (the doc itself, or a
+   * list_item's post-paragraph tail, via `startIndex: 1` — the schema
+   * allows "paragraph block*", so a list_item can have further paragraphs/
+   * headings/nested lists after its leading paragraph, not just lists).
+   */
+  function layoutBlockChildren(parent: PMNode, parentContentStart: number, depth: number, startIndex = 0): void {
+    parent.forEach((child, offsetInParent, index) => {
+      if (index < startIndex) return;
       const childContentStart = parentContentStart + offsetInParent + 1;
       if (child.type.name === "paragraph") {
         emitParagraph(child, childContentStart, depth, null, 0);
@@ -503,12 +509,11 @@ export function layoutDocument(
         cursorY += style.paragraphSpacingPt;
       }
 
-      item.forEach((grandchild, offsetInItem, index) => {
-        if (index === 0) return; // the leading paragraph, already laid out above
-        if (grandchild.type.name === "bullet_list" || grandchild.type.name === "ordered_list") {
-          layoutList(grandchild, itemContentStart + offsetInItem + 1, itemDepth + 1);
-        }
-      });
+      // Everything after the leading paragraph (further paragraphs/
+      // headings/nested lists — the schema's "paragraph block*" allows all
+      // of it, e.g. via Shift+Enter inside a list item), not just nested
+      // lists.
+      layoutBlockChildren(item, itemContentStart, itemDepth, 1);
     });
   }
 

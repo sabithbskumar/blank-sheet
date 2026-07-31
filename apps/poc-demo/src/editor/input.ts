@@ -177,6 +177,17 @@ export function setupInput(
       case "Enter":
         e.preventDefault();
         if (splitListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
+        // splitListItem deliberately returns false (without dispatching)
+        // when the cursor is in an empty, last-in-its-list item — its own
+        // source comment says so: "bail out and let next command handle
+        // lifting." liftListItem is that next command: it outdents the
+        // empty item (out of the list entirely if top-level, one level up
+        // if nested), the standard "Enter twice exits the list" editing
+        // convention. Without this, falling straight through to
+        // splitParagraph below instead produces a list_item with two
+        // sibling paragraphs — schema-valid ("paragraph block*") but a
+        // structure the rest of the app was never built to expect.
+        if (liftListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
         if (state.selection.$from.parent.type === schema.nodes["heading"]) {
           dispatch(splitHeadingToParagraph(state));
           return;

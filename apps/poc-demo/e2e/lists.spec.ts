@@ -43,6 +43,32 @@ test("L2: Enter inside a list creates a new sibling item", async ({ page }) => {
   expect(bulletCount, "Enter created a real second item").toBeGreaterThanOrEqual(2);
 });
 
+test("L2b: Enter on an empty last list item exits the list instead of leaving a dead, invisible paragraph (regression)", async ({ page }) => {
+  // Regression test for a real bug: splitListItem (prosemirror-schema-list)
+  // deliberately returns false without dispatching when the cursor is in
+  // an empty, last-in-its-list item — its own source comment says "bail
+  // out and let next command handle lifting." The Enter handler didn't try
+  // liftListItem next, so it fell through to splitParagraph, which created
+  // a list_item with two sibling paragraphs — schema-valid but a shape
+  // layoutList (packages/doc-core/src/layout.ts) silently dropped, so
+  // every further keystroke kept editing the document correctly while the
+  // canvas/PDF showed nothing — exactly "cursor stuck, no input works."
+  await clickAt(page, 0, 96, 110);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#orderedListBtn").click();
+  await page.waitForTimeout(80);
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter"); // new, empty second item
+  await page.keyboard.press("Enter"); // pressed again on the now-empty item: should exit the list
+  await page.keyboard.type("AFTERLIST");
+  await page.waitForTimeout(80);
+
+  const text = await getPdfText(page);
+  expect(text, "typed text after the double-Enter is actually visible, not silently dropped").toContain("AFTERLIST");
+  const numberedItemCount = (text.match(/\b\d+\./g) || []).length;
+  expect(numberedItemCount, "the empty second item was lifted out, not left as a numbered item").toBe(1);
+});
+
 test("L3: markdown autoformat '- ' creates a bullet item", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("- AUTOBULLET");
