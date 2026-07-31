@@ -320,9 +320,18 @@ export function setupInput(
       ? parseHtmlToSlice(html)
       : parsePlainTextToSlice(e.clipboardData.getData("text/plain"), state.storedMarks || state.selection.$from.marks());
     if (!slice) return;
-    const { from, to } = state.selection;
     try {
-      dispatch(state.tr.replace(from, to, slice));
+      // `replaceSelection` (Transaction-level), not the raw Transform-level
+      // `replace(from, to, slice)` — the latter only does generic position
+      // mapping for the old selection, which for a same-position replace
+      // leaves the NEWLY PASTED content selected instead of collapsing the
+      // caret after it (confirmed against prosemirror-state's own source:
+      // Selection.prototype.replace's whole job, which replaceSelection
+      // calls internally, is "put the new selection at the position after
+      // the inserted content" — raw Transform.replace knows nothing about
+      // that). Without this, pasting repeatedly just re-replaced the same
+      // freshly-pasted selection with itself, appearing to do nothing.
+      dispatch(state.tr.replaceSelection(slice));
     } catch (err) {
       if (!(err instanceof ReplaceError)) throw err;
       // malformed/unsupported clipboard payload — drop silently rather than crash

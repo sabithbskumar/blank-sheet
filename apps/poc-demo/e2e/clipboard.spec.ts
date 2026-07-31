@@ -138,4 +138,24 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
     const occurrences = (afterG.match(/XY a < b && c > d YX/g) || []).length;
     expect(occurrences, "round-tripped text present at least twice, uncorrupted").toBeGreaterThanOrEqual(2);
   });
+
+  await test.step("H: pasting twice in a row inserts sequentially, not on top of the same spot (regression)", async () => {
+    // Regression test for a real bug: the paste handler used the raw
+    // Transform-level `tr.replace(from, to, slice)`, which only does
+    // generic position-mapping for the old selection — for a replace, that
+    // leaves the NEWLY PASTED content selected instead of collapsing the
+    // caret after it (confirmed against prosemirror-state's own source:
+    // Selection.prototype.replace, which the correct `replaceSelection`
+    // API calls internally, exists specifically to "put the new selection
+    // at the position after the inserted content"; raw Transform.replace
+    // doesn't know about that). Symptom: every subsequent paste just
+    // re-replaced the freshly-pasted selection with itself, appearing to
+    // do nothing.
+    await clickAt(page, 0, 96, 110);
+    for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight"); // any real selection to paste over
+    await dispatchClipboard(page, "paste", { "text/plain": "AAA" });
+    await dispatchClipboard(page, "paste", { "text/plain": "BBB" });
+    const afterH = await getPdfText(page);
+    expect(afterH, "second paste inserted after the first, not replacing it again").toContain("AAABBB");
+  });
 });
