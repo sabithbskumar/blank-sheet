@@ -26,11 +26,22 @@
         gap: 8px;
         align-items: center;
         margin-bottom: 16px;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+      }
+      /* Nothing in the toolbar row shrinks or wraps its text — if it
+         doesn't all fit, the row scrolls horizontally within itself
+         (above) rather than reflowing/growing taller, which would shift
+         every page below it and break every test that clicks a page by a
+         hardcoded pixel offset from its (once-measured) bounding box. */
+      #toolbar > * {
+        flex-shrink: 0;
       }
       button {
         font: inherit;
         padding: 6px 12px;
         cursor: pointer;
+        white-space: nowrap;
       }
       button:disabled {
         opacity: 0.5;
@@ -133,6 +144,12 @@
       <button id="h4Btn" class="toolbar-toggle" title="Heading 4">H4</button>
       <button id="h5Btn" class="toolbar-toggle" title="Heading 5">H5</button>
       <button id="h6Btn" class="toolbar-toggle" title="Heading 6">H6</button>
+      <button id="insertTableBtn" title="Insert a 3×3 table">Insert Table</button>
+      <button id="addRowBtn" title="Add row below">+Row</button>
+      <button id="addColumnBtn" title="Add column right">+Col</button>
+      <button id="deleteRowBtn" title="Delete current row">-Row</button>
+      <button id="deleteColumnBtn" title="Delete current column">-Col</button>
+      <button id="deleteTableBtn" title="Delete table">Delete Table</button>
       <button id="exportBtn" data-recorder-skip>Export PDF</button>
       <button id="diffBtn" data-recorder-skip>Run Diff Check</button>
       <button id="cancelBtn" data-recorder-skip hidden>Cancel</button>

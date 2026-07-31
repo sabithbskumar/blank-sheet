@@ -5,9 +5,16 @@ import { diffAgainstPdf } from "./diff.js";
 import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
 import { schema } from "./editor/schema.js";
 import {
+  addColumnAfter,
+  addRowAfter,
   createInitialState,
   createStateFromJSON,
+  deleteColumn,
+  deleteRow,
+  deleteTable,
   headingLevelAt,
+  insertTable,
+  isInTable,
   isListActive,
   isMarkActive,
   lineHeightAt,
@@ -46,6 +53,12 @@ const headingBtns: [number, HTMLButtonElement][] = [1, 2, 3, 4, 5, 6].map((level
   level,
   document.getElementById(`h${level}Btn`) as HTMLButtonElement,
 ]);
+const insertTableBtn = document.getElementById("insertTableBtn") as HTMLButtonElement;
+const addRowBtn = document.getElementById("addRowBtn") as HTMLButtonElement;
+const addColumnBtn = document.getElementById("addColumnBtn") as HTMLButtonElement;
+const deleteRowBtn = document.getElementById("deleteRowBtn") as HTMLButtonElement;
+const deleteColumnBtn = document.getElementById("deleteColumnBtn") as HTMLButtonElement;
+const deleteTableBtn = document.getElementById("deleteTableBtn") as HTMLButtonElement;
 
 const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
 const CSS_PX_PER_PT = 96 / 72;
@@ -166,6 +179,12 @@ function render(): void {
   const activeHeadingLevel = headingLevelAt(editorState);
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
   lineHeightSelectEl.value = String(lineHeightAt(editorState));
+  const inTable = isInTable(editorState);
+  addRowBtn.disabled = !inTable;
+  addColumnBtn.disabled = !inTable;
+  deleteRowBtn.disabled = !inTable;
+  deleteColumnBtn.disabled = !inTable;
+  deleteTableBtn.disabled = !inTable;
 
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
@@ -282,6 +301,30 @@ async function main(): Promise<void> {
   lineHeightSelectEl.onchange = () => {
     controller.focus();
     setLineHeight(editorState, dispatch, Number(lineHeightSelectEl.value));
+  };
+  insertTableBtn.onclick = () => {
+    controller.focus();
+    insertTable(editorState, dispatch);
+  };
+  addRowBtn.onclick = () => {
+    controller.focus();
+    addRowAfter(editorState, dispatch);
+  };
+  addColumnBtn.onclick = () => {
+    controller.focus();
+    addColumnAfter(editorState, dispatch);
+  };
+  deleteRowBtn.onclick = () => {
+    controller.focus();
+    deleteRow(editorState, dispatch);
+  };
+  deleteColumnBtn.onclick = () => {
+    controller.focus();
+    deleteColumn(editorState, dispatch);
+  };
+  deleteTableBtn.onclick = () => {
+    controller.focus();
+    deleteTable(editorState, dispatch);
   };
 
   let dragAnchor: number | null = null;

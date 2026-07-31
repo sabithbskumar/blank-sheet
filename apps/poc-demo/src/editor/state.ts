@@ -258,6 +258,226 @@ export function setLineHeight(state: EditorState, dispatch: (tr: Transaction) =>
  * the standard ProseMirror idiom for this, and what prosemirror-view's own
  * cursor motion relies on internally.
  */
+// --- Tables ---------------------------------------------------------------
+// Minimal MVP: fixed equal-width columns (no width stored/persisted), no
+// rectangular multi-cell selection. Row/column add/delete rebuild the whole
+// table node and replace it in one transaction, rather than incremental
+// step-based cell surgery — consistent with this file's preference for
+// simple, direct Transform calls over generic/incremental machinery.
+
+function buildEmptyCell(): PMNode {
+  return schema.nodes["table_cell"]!.create(null, schema.nodes["paragraph"]!.create());
+}
+
+/** Whether the selection is inside a table_cell at any ancestor depth — for toolbar button enabled state, mirrors `isListActive`. */
+export function isInTable(state: EditorState): boolean {
+  const { $from } = state.selection;
+  for (let d = $from.depth; d > 0; d--) {
+    if ($from.node(d).type === schema.nodes["table_cell"]) return true;
+  }
+  return false;
+}
+
+interface TableLocation {
+  /** Absolute position immediately before the table node (doc.nodeAt(tablePos) === table). */
+  tablePos: number;
+  table: PMNode;
+  rowIndex: number;
+  colIndex: number;
+}
+
+/**
+ * Locates the table/row/cell containing the selection's anchor, via
+ * `$from`'s ancestor depths — `$from.index(depth)` gives the index of the
+ * child (at depth+1) containing this position within the node at `depth`,
+ * so `index(tableDepth)` is the row index and `index(rowDepth)` is the
+ * column index.
+ */
+function findTableLocation(state: EditorState): TableLocation | null {
+  const { $from } = state.selection;
+  let cellDepth = -1;
+  let rowDepth = -1;
+  let tableDepth = -1;
+  for (let d = $from.depth; d > 0; d--) {
+    const node = $from.node(d);
+    if (node.type === schema.nodes["table_cell"] && cellDepth === -1) cellDepth = d;
+    else if (node.type === schema.nodes["table_row"] && rowDepth === -1) rowDepth = d;
+    else if (node.type === schema.nodes["table"] && tableDepth === -1) {
+      tableDepth = d;
+      break;
+    }
+  }
+  if (tableDepth === -1 || rowDepth === -1 || cellDepth === -1) return null;
+
+  return {
+    tablePos: $from.before(tableDepth),
+    table: $from.node(tableDepth),
+    rowIndex: $from.index(tableDepth),
+    colIndex: $from.index(rowDepth),
+  };
+}
+
+/**
+ * Absolute position right after the (rowIndex, colIndex) cell's own opening
+ * token in `table` (a node known to sit at `tablePos`) — i.e. right before
+ * its first paragraph's opening token. `TextSelection.near` on this snaps
+ * into the paragraph's actual text, the same idiom `moveHorizontal` uses
+ * below. Shared by every command that needs to land the selection inside a
+ * specific cell, including after a structural rebuild (add/delete row or
+ * column): `tr.replaceWith` doesn't preserve where inside the OLD table the
+ * selection was, since ProseMirror's default position-mapping for a whole-
+ * node replace just resolves the old selection to the nearest position
+ * outside the replaced range — silently kicking the cursor out of the table
+ * (and disabling the row/col toolbar buttons right after using them) unless
+ * every mutating command explicitly re-anchors the selection like this.
+ */
+function posInCell(tablePos: number, table: PMNode, rowIndex: number, colIndex: number): number {
+  const tableContentStart = tablePos + 1;
+  let rowStart = tableContentStart;
+  table.forEach((row, offset, i) => {
+    if (i === rowIndex) rowStart = tableContentStart + offset;
+  });
+  const row = table.child(rowIndex);
+  const rowContentStart = rowStart + 1;
+  let cellStart = rowContentStart;
+  row.forEach((cell, offset, i) => {
+    if (i === colIndex) cellStart = rowContentStart + offset;
+  });
+  return cellStart + 1;
+}
+
+/** Inserts a fresh rows×cols table at the cursor, replacing the current selection. Every cell starts as one empty paragraph. */
+export function insertTable(state: EditorState, dispatch: (tr: Transaction) => void, rows = 3, cols = 3): void {
+  const rowNodes: PMNode[] = [];
+  for (let r = 0; r < rows; r++) {
+    const cells: PMNode[] = [];
+    for (let c = 0; c < cols; c++) cells.push(buildEmptyCell());
+    rowNodes.push(schema.nodes["table_row"]!.create(null, cells));
+  }
+  const table = schema.nodes["table"]!.create(null, rowNodes);
+  // inheritMarks: false — a table isn't inline content and doesn't allow
+  // marks (no `marks` spec given for a non-inline node defaults to none),
+  // so there's nothing meaningful to inherit from the cursor's stored marks.
+  dispatch(state.tr.replaceSelectionWith(table, false));
+}
+
+export function addRowAfter(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  const colCount = loc.table.firstChild?.childCount ?? 0;
+  const cells: PMNode[] = [];
+  for (let c = 0; c < colCount; c++) cells.push(buildEmptyCell());
+  const rows: PMNode[] = [];
+  loc.table.forEach((row, _offset, i) => {
+    rows.push(row);
+    if (i === loc.rowIndex) rows.push(schema.nodes["table_row"]!.create(null, cells));
+  });
+  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
+  // Re-anchor in the SAME cell (its own row/col index is unchanged — the
+  // new row was inserted after it).
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, loc.colIndex))));
+  dispatch(tr);
+  return true;
+}
+
+export function addColumnAfter(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  const rows: PMNode[] = [];
+  loc.table.forEach((row) => {
+    const cells: PMNode[] = [];
+    row.forEach((cell, _offset, i) => {
+      cells.push(cell);
+      if (i === loc.colIndex) cells.push(buildEmptyCell());
+    });
+    rows.push(schema.nodes["table_row"]!.create(null, cells));
+  });
+  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, loc.colIndex))));
+  dispatch(tr);
+  return true;
+}
+
+export function deleteTable(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  dispatch(state.tr.delete(loc.tablePos, loc.tablePos + loc.table.nodeSize));
+  return true;
+}
+
+/** Deletes the table entirely if it's down to its last row. */
+export function deleteRow(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  if (loc.table.childCount <= 1) return deleteTable(state, dispatch);
+  const rows: PMNode[] = [];
+  loc.table.forEach((row, _offset, i) => {
+    if (i !== loc.rowIndex) rows.push(row);
+  });
+  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
+  // The deleted row's own index no longer exists — land in whichever row
+  // now occupies that slot, or the new last row if it was the last one.
+  const targetRow = Math.min(loc.rowIndex, newTable.childCount - 1);
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, targetRow, loc.colIndex))));
+  dispatch(tr);
+  return true;
+}
+
+/** Deletes the table entirely if it's down to its last column. */
+export function deleteColumn(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  const colCount = loc.table.firstChild?.childCount ?? 0;
+  if (colCount <= 1) return deleteTable(state, dispatch);
+  const rows: PMNode[] = [];
+  loc.table.forEach((row) => {
+    const cells: PMNode[] = [];
+    row.forEach((cell, _offset, i) => {
+      if (i !== loc.colIndex) cells.push(cell);
+    });
+    rows.push(schema.nodes["table_row"]!.create(null, cells));
+  });
+  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
+  const targetCol = Math.min(loc.colIndex, colCount - 2);
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, targetCol))));
+  dispatch(tr);
+  return true;
+}
+
+/** { rows, cols } of the table at the selection, or null outside a table — toolbar-state reader, mirrors `headingLevelAt`. */
+export function tableSizeAt(state: EditorState): { rows: number; cols: number } | null {
+  const loc = findTableLocation(state);
+  if (!loc) return null;
+  return { rows: loc.table.childCount, cols: loc.table.firstChild?.childCount ?? 0 };
+}
+
+/**
+ * Moves the selection to the next/previous cell in row-major order — Tab
+ * inside a table. Returns false at the very first/last cell for the given
+ * direction (no wraparound). `dispatch` is optional, matching
+ * prosemirror-commands' own `Command` convention (as used by
+ * sinkListItem/liftListItem) — omitting it makes this a pure dry-run query,
+ * which is what lets input.ts's Tab handling check "is this applicable
+ * here" before deciding to preventDefault, without a real dispatch as a
+ * side effect of just checking.
+ */
+export function moveToNextCell(state: EditorState, dispatch: ((tr: Transaction) => void) | undefined, dir: 1 | -1): boolean {
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  const colCount = loc.table.firstChild?.childCount ?? 0;
+  const flatIndex = loc.rowIndex * colCount + loc.colIndex + dir;
+  if (flatIndex < 0 || flatIndex >= loc.table.childCount * colCount) return false;
+  if (!dispatch) return true;
+  const targetRow = Math.floor(flatIndex / colCount);
+  const targetCol = flatIndex % colCount;
+  dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(posInCell(loc.tablePos, loc.table, targetRow, targetCol)))));
+  return true;
+}
+
 export function moveHorizontal(state: EditorState, dir: 1 | -1, extend: boolean): Transaction {
   const { selection } = state;
   let raw: number;

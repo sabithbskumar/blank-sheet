@@ -31,6 +31,17 @@ export const schema = new Schema({
       group: "block",
       attrs: { level: { default: 1, validate: "number" }, lineHeight: { default: 1, validate: "number" } },
     },
+    // Minimal table support: fixed equal-width columns (no per-column width
+    // attr — nothing stores/resizes them yet), no rectangular multi-cell
+    // selection. table_cell's content is "paragraph+" (not just
+    // "paragraph") so Enter inside a cell can add a line within it via the
+    // ordinary generic splitParagraph fallback in input.ts, the same way
+    // list_item's tail allows further block content — just narrowed to
+    // paragraphs only, since nested lists/headings/tables inside a cell are
+    // out of scope for this pass.
+    table: { content: "table_row+", group: "block" },
+    table_row: { content: "table_cell+" },
+    table_cell: { content: "paragraph+", defining: true },
     text: {},
   },
   marks: {

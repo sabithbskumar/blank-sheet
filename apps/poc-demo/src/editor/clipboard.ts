@@ -61,10 +61,37 @@ export function serializeSliceToHtml(slice: Slice): string {
       });
       const level = node.attrs["level"] as number;
       paragraphs.push(`<h${level}>${inner}</h${level}>`);
+    } else if (node.type === schema.nodes["table"]) {
+      flushInline();
+      paragraphs.push(serializeTable(node));
     }
   });
   flushInline();
   return paragraphs.join("");
+}
+
+function serializeTableCell(cell: PMNode): string {
+  let inner = "";
+  cell.forEach((para) => {
+    let paraInner = "";
+    para.forEach((child) => {
+      if (child.isText) paraInner += renderTextNode(child);
+    });
+    inner += `<p>${paraInner}</p>`;
+  });
+  return `<td>${inner}</td>`;
+}
+
+function serializeTable(table: PMNode): string {
+  let rows = "";
+  table.forEach((row) => {
+    let cells = "";
+    row.forEach((cell) => {
+      cells += serializeTableCell(cell);
+    });
+    rows += `<tr>${cells}</tr>`;
+  });
+  return `<table>${rows}</table>`;
 }
 
 export function writeClipboard(clipboardData: DataTransfer, state: EditorState): void {
@@ -80,26 +107,37 @@ interface HtmlRun {
   em: boolean;
 }
 
+type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: Element };
+
 /**
- * Walks a detached (never-attached-to-the-page) parsed HTML document into
- * paragraphs of styled text runs. Block tags and <br> mark paragraph
- * breaks; strong/em-ish tags mark inline style, inherited down the subtree.
- * Anything else (a, span, table, ul, img, ...) is dropped as a tag but its
- * text content is kept by default recursion — no special-casing needed and
- * nothing ever throws on unrecognized markup.
+ * Walks a detached (never-attached-to-the-page) parsed HTML document into a
+ * top-level sequence of paragraphs (styled text runs) and tables. Block tags
+ * and <br> mark paragraph breaks; strong/em-ish tags mark inline style,
+ * inherited down the subtree. A <table> is captured whole (not recursed
+ * into by the generic text walk — its rows/cells get their own dedicated
+ * parse in `parseTableElement`, keeping cell boundaries intact instead of
+ * flattening all its text into one paragraph). Anything else (a, span, ul,
+ * img, ...) is dropped as a tag but its text content is kept by default
+ * recursion — no special-casing needed and nothing ever throws on
+ * unrecognized markup.
  */
-function walkHtml(root: Node): HtmlRun[][] {
-  const paragraphs: HtmlRun[][] = [[]];
-  const current = (): HtmlRun[] => paragraphs[paragraphs.length - 1]!;
+function walkHtml(root: Node): HtmlBlock[] {
+  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [] }];
+  const currentRuns = (): HtmlRun[] | null => {
+    const last = blocks[blocks.length - 1]!;
+    return last.kind === "paragraph" ? last.runs : null;
+  };
   const breakParagraph = (): void => {
-    if (current().length) paragraphs.push([]);
+    const last = blocks[blocks.length - 1];
+    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [] });
   };
 
   function visit(node: Node, strong: boolean, em: boolean, depth: number): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
-      if (text) current().push({ text, strong, em });
+      const runs = currentRuns();
+      if (text && runs) runs.push({ text, strong, em });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -107,6 +145,12 @@ function walkHtml(root: Node): HtmlRun[][] {
     if (HTML_SKIP_TAGS.has(el.tagName)) return;
     if (el.tagName === "BR") {
       breakParagraph();
+      return;
+    }
+    if (el.tagName === "TABLE") {
+      breakParagraph();
+      blocks.push({ kind: "table", el });
+      blocks.push({ kind: "paragraph", runs: [] });
       return;
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
@@ -117,7 +161,26 @@ function walkHtml(root: Node): HtmlRun[][] {
   }
 
   for (const child of Array.from(root.childNodes)) visit(child, false, false, 0);
-  return paragraphs.filter((p, i) => p.length > 0 || i === 0);
+  return blocks.filter((b, i) => b.kind === "table" || b.runs.length > 0 || i === 0);
+}
+
+/** A cell's content is parsed the same way as top-level HTML, minus any (unsupported) nested table — table_cell's content model is "paragraph+" only. */
+function parseTableCell(cellEl: Element): PMNode {
+  const paragraphBlocks = walkHtml(cellEl).filter((b): b is { kind: "paragraph"; runs: HtmlRun[] } => b.kind === "paragraph" && b.runs.length > 0);
+  const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs)) : [schema.node("paragraph")];
+  return schema.node("table_cell", null, content);
+}
+
+/** No colspan/rowspan/thead-vs-tbody handling — foreign tables using them degrade to a ragged (but non-crashing) grid, which is out of scope for this pass. */
+function parseTableElement(tableEl: Element): PMNode | null {
+  const rowEls = Array.from(tableEl.querySelectorAll("tr"));
+  if (rowEls.length === 0) return null;
+  const rows = rowEls.map((rowEl) => {
+    const cellEls = Array.from(rowEl.querySelectorAll(":scope > td, :scope > th"));
+    const cells = cellEls.length > 0 ? cellEls.map(parseTableCell) : [schema.node("table_cell", null, schema.node("paragraph"))];
+    return schema.node("table_row", null, cells);
+  });
+  return schema.node("table", null, rows);
 }
 
 function runsToParagraphNode(runs: HtmlRun[]): PMNode {
@@ -135,8 +198,10 @@ function runsToParagraphNode(runs: HtmlRun[]): PMNode {
 /** Returns null when the HTML contains no usable text (e.g. an empty clipboard payload). */
 export function parseHtmlToSlice(html: string): Slice | null {
   const doc = new DOMParser().parseFromString(html, "text/html");
-  const paragraphs = walkHtml(doc.body);
-  const nodes = paragraphs.map(runsToParagraphNode);
+  const blocks = walkHtml(doc.body);
+  const nodes = blocks
+    .map((b) => (b.kind === "table" ? parseTableElement(b.el) : runsToParagraphNode(b.runs)))
+    .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;
   return new Slice(Fragment.from(nodes), 1, 1);
 }

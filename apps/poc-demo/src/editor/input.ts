@@ -9,6 +9,7 @@ import {
   deleteForward,
   insertText,
   moveHorizontal,
+  moveToNextCell,
   selectAll,
   setSelectionAt,
   splitHeadingToParagraph,
@@ -151,6 +152,15 @@ export function setupInput(
         // merging with whatever precedes the list — only when the dry-run
         // (no dispatch) confirms it's actually applicable there.
         const { $from, empty } = state.selection;
+        // At the very start of a table cell's FIRST paragraph, do nothing —
+        // there's nothing valid to merge into (the cell's own content model
+        // requires "paragraph+", never zero), unlike a plain paragraph join.
+        // Backspace at the start of a later paragraph within the same cell
+        // falls through normally below (an ordinary paragraph-join within
+        // the cell, always valid).
+        const atTableCellFirstParaStart =
+          empty && $from.parentOffset === 0 && $from.index($from.depth - 1) === 0 && $from.node(-1)?.type === schema.nodes["table_cell"];
+        if (atTableCellFirstParaStart) return;
         const atListItemStart = empty && $from.parentOffset === 0 && $from.node(-1)?.type === schema.nodes["list_item"];
         if (atListItemStart && liftListItem(schema.nodes["list_item"]!)(state, dispatch)) return;
         // At the very start of a heading's own text, Backspace demotes it
@@ -195,6 +205,14 @@ export function setupInput(
         dispatch(splitParagraph(state));
         return;
       case "Tab": {
+        // Inside a table, Tab moves between cells — tried before the list
+        // sink/lift handling below, dry-run first for the same reason.
+        const dir = e.shiftKey ? -1 : 1;
+        if (moveToNextCell(state, undefined, dir)) {
+          e.preventDefault();
+          moveToNextCell(state, dispatch, dir);
+          return;
+        }
         // Dry-run first (dispatch omitted) so Tab's native behavior (move
         // focus, e.g. to a toolbar button) stays intact outside of any
         // list — only hijack the key when sinking/lifting would actually

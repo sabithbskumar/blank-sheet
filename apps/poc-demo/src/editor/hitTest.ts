@@ -1,5 +1,5 @@
 import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
-import { allRunsInOrder, caretRectFor, findRunContaining } from "./caretGeometry.js";
+import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
 
 /**
  * Maps a point on one page (in points, page-local) to the nearest doc
@@ -13,8 +13,22 @@ import { allRunsInOrder, caretRectFor, findRunContaining } from "./caretGeometry
 export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: number, yPt: number): number {
   const page = displayList.pages[pageIndex];
   if (!page) return 0;
-  const runs = page.items.filter((it): it is GlyphRunItem => it.type === "glyphs");
+  let runs = page.items.filter((it): it is GlyphRunItem => it.type === "glyphs");
   if (runs.length === 0) return 0;
+
+  // Inside a table, cells in the same row can wrap to different numbers of
+  // lines, so the whole-page nearest-Y search below can spuriously match a
+  // different cell's line at a similar Y. If the click point falls inside
+  // some run's cell, scope the search to just that cell first.
+  const hitCell = runs.find(
+    (r) =>
+      r.cellBounds &&
+      xPt >= r.cellBounds.x &&
+      xPt <= r.cellBounds.x + r.cellBounds.w &&
+      yPt >= r.cellBounds.y &&
+      yPt <= r.cellBounds.y + r.cellBounds.h,
+  )?.cellBounds;
+  if (hitCell) runs = runs.filter((r) => r.cellBounds === hitCell);
 
   let bestY = runs[0]!.originY;
   let bestDist = Math.abs(bestY - yPt);
@@ -59,6 +73,23 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
  * boundary) would otherwise land on the next sub-run of the *same* line
  * instead of the next visual line.
  */
+/** Steps through `runs` from `fromIndex` in `direction`, returning the first candidate satisfying `predicate` whose (pageIndex, originY) differs from `currentKey`. */
+function findNextLine(
+  runs: RunLocation[],
+  fromIndex: number,
+  direction: 1 | -1,
+  currentKey: string,
+  predicate: (candidate: RunLocation) => boolean,
+): RunLocation | undefined {
+  for (let i = fromIndex + direction; i >= 0 && i < runs.length; i += direction) {
+    const candidate = runs[i]!;
+    if (!predicate(candidate)) continue;
+    const key = `${candidate.pageIndex}:${candidate.run.originY}`;
+    if (key !== currentKey) return candidate;
+  }
+  return undefined;
+}
+
 export function moveVertical(displayList: DisplayList, pos: number, direction: 1 | -1): number {
   const runs = allRunsInOrder(displayList);
   const current = findRunContaining(displayList, pos);
@@ -66,15 +97,32 @@ export function moveVertical(displayList: DisplayList, pos: number, direction: 1
 
   const currentIndex = runs.findIndex((r) => r.run === current.run);
   const currentKey = `${current.pageIndex}:${current.run.originY}`;
+  const currentCell = current.run.cellBounds;
 
-  let target: (typeof runs)[number] | undefined;
-  for (let i = currentIndex + direction; i >= 0 && i < runs.length; i += direction) {
-    const candidate = runs[i]!;
-    const key = `${candidate.pageIndex}:${candidate.run.originY}`;
-    if (key !== currentKey) {
-      target = candidate;
-      break;
+  let target: RunLocation | undefined;
+  if (currentCell) {
+    // Prefer another wrapped line within the same cell (same column, same
+    // row) first — otherwise "next distinct Y in emission order" would walk
+    // through a neighboring, taller cell's extra wrapped lines before ever
+    // reaching the next row.
+    target = findNextLine(runs, currentIndex, direction, currentKey, (c) => c.run.cellBounds === currentCell);
+    if (!target) {
+      // Ran out of lines within this cell (at its first/last line) — jump
+      // to the same column's cell in the adjacent row.
+      target = findNextLine(
+        runs,
+        currentIndex,
+        direction,
+        currentKey,
+        (c) => c.run.cellBounds !== undefined && c.run.cellBounds.col === currentCell.col,
+      );
     }
+  }
+  if (!target) {
+    // Unrestricted search — today's original behavior for non-table
+    // content, and also how a vertical move exits a table into whatever
+    // content follows/precedes it (top/bottom row, no adjacent cell).
+    target = findNextLine(runs, currentIndex, direction, currentKey, () => true);
   }
   if (!target) return pos; // already at the first/last line
 

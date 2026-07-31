@@ -75,7 +75,20 @@ export async function renderToPdf(
     const pageFontNames = new Map<string, PDFName>();
 
     for (const item of page.items) {
-      if (item.type !== "glyphs") continue;
+      if (item.type === "rect") {
+        // Rects (table borders) have no per-glyph Tm positioning constraint
+        // the text path above needs — pdf-lib's standard page-level helper
+        // is the right level of abstraction here, not a style mismatch.
+        pdfPage.drawRectangle({
+          x: item.x,
+          y: pageHeight - item.y - item.h,
+          width: item.w,
+          height: item.h,
+          color: rgb(item.fill.r, item.fill.g, item.fill.b),
+          opacity: item.fill.a,
+        });
+        continue;
+      }
       const embedded = embeddedFonts.get(item.fontId);
       if (!embedded) continue;
 

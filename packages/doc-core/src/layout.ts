@@ -2,7 +2,7 @@ import type { Node as PMNode } from "prosemirror-model";
 import { pickFont, type FontSet, type LoadedFont } from "./fonts.js";
 import { shapeText } from "./shape.js";
 import { findBreakOpportunities } from "./linebreak.js";
-import type { DisplayList, FontRef, GlyphRunItem, PageDisplayList, PositionedGlyph, RGBA } from "./displaylist.js";
+import type { DisplayItem, DisplayList, FontRef, GlyphRunItem, PageDisplayList, PositionedGlyph, RGBA } from "./displaylist.js";
 
 export interface PageStyle {
   pageWidthPt: number;
@@ -302,6 +302,11 @@ const INDENT_PT = 18;
 const MARKER_GAP_PT = 4;
 /** Per-heading-level font size, fixed layout constants like INDENT_PT — line height is derived from these via the body style's own ratio, not a second hardcoded table. */
 const HEADING_FONT_SIZES: Record<number, number> = { 1: 24, 2: 20, 3: 17, 4: 14, 5: 12, 6: 11 };
+/** Inner padding between a table cell's border and its text, each side. */
+const CELL_PADDING_PT = 4;
+/** Table grid line thickness. */
+const TABLE_BORDER_PT = 0.75;
+const TABLE_BORDER_COLOR: RGBA = { r: 0.6, g: 0.6, b: 0.6, a: 1 };
 
 export function layoutDocument(
   doc: PMNode,
@@ -323,7 +328,7 @@ export function layoutDocument(
   }
 
   const pages: PageDisplayList[] = [];
-  let items: GlyphRunItem[] = [];
+  let items: DisplayItem[] = [];
   let cursorY = 0;
 
   const flushPage = () => {
@@ -356,8 +361,26 @@ export function layoutDocument(
    * (0 = plain paragraph, 1-6 = heading) selects per-block font metrics —
    * headings are top-level only, so `level` and `marker` are never both
    * non-default at once.
+   *
+   * `override` is set only when called from `layoutTable` (see below): it
+   * replaces the depth-derived width/origin with the calling cell's own
+   * column width/x, replaces the shared page `cursorY` with a per-cell
+   * running Y the caller manages itself (table row layout makes its own,
+   * whole-row pagination decision before any cell is emitted, so per-line
+   * `flushPage` here would be wrong), and — when `measureOnly` is set —
+   * skips pushing any items at all, used by `layoutTable`'s first pass to
+   * learn a cell's content height (shape-cache hit, so this costs nothing
+   * extra on the second, real pass). Returns the total height consumed, so
+   * `layoutTable` can measure/stack multiple paragraphs within one cell.
    */
-  function emitParagraph(node: PMNode, contentStart: number, depth: number, marker: string | null, level: number): void {
+  function emitParagraph(
+    node: PMNode,
+    contentStart: number,
+    depth: number,
+    marker: string | null,
+    level: number,
+    override?: { originX: number; startY: number; widthPt: number; cellBounds?: GlyphRunItem["cellBounds"]; measureOnly: boolean },
+  ): number {
     const isHeading = level > 0;
     const fontSizePt = isHeading ? (HEADING_FONT_SIZES[level] ?? style.fontSizePt) : style.fontSizePt;
     const forceBold = isHeading;
@@ -389,81 +412,94 @@ export function layoutDocument(
     // a single baseline, matching real typesetting, regardless of per-glyph
     // font metrics.
     const ascenderPt = fontSet.regular.ascender * (fontSizePt / fontSet.regular.unitsPerEm);
-    const widthAtDepth = contentWidth - INDENT_PT * depth;
-    const originXAtDepth = style.margin.left + INDENT_PT * depth;
+    const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth;
+    const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth;
     const cachedLines = getCachedLines(node, depth, widthAtDepth, fontSizePt, forceBold);
+    let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
       // Pagination bookkeeping is NOT part of the cache — a paragraph's own
       // shape never changes, but which page its lines fall on can (earlier
       // content may have grown/shrunk by whole lines), so this stays a
-      // per-render, per-line check even on a full cache hit.
-      if (cursorY + lineHeightPt > contentHeight) flushPage();
-      const originY = style.margin.top + cursorY + extraLeadingPt / 2 + ascenderPt;
+      // per-render, per-line check even on a full cache hit. Skipped under
+      // `override`: layoutTable already made one whole-row pagination
+      // decision before calling us, and manages its own running Y.
+      if (!override) {
+        if (cursorY + lineHeightPt > contentHeight) flushPage();
+      }
+      const y = override ? override.startY + consumed : style.margin.top + cursorY;
+      const originY = y + extraLeadingPt / 2 + ascenderPt;
 
-      if (line.subRuns.length === 0) {
-        // Empty line (empty paragraph) — still needs an anchor run so
-        // hit-testing/caret placement has somewhere to land.
-        const font = forceBold ? pickFont(fontSet, true, false) : fontSet.regular;
-        items.push({
-          type: "glyphs",
-          originX: originXAtDepth,
-          originY,
-          fontId: font.id,
-          fontSizePt,
-          lineHeightPt,
-          color: style.color,
-          glyphs: EMPTY_GLYPHS as PositionedGlyph[],
-          docPosStart: contentStart + line.charStart,
-          docPosEnd: contentStart + line.charEnd,
-        });
-      } else {
-        for (const subRun of line.subRuns) {
+      if (!override?.measureOnly) {
+        if (line.subRuns.length === 0) {
+          // Empty line (empty paragraph) — still needs an anchor run so
+          // hit-testing/caret placement has somewhere to land.
+          const font = forceBold ? pickFont(fontSet, true, false) : fontSet.regular;
           items.push({
             type: "glyphs",
             originX: originXAtDepth,
             originY,
-            fontId: subRun.fontId,
+            fontId: font.id,
             fontSizePt,
             lineHeightPt,
             color: style.color,
-            // Reused by reference, unmodified — the entire point of caching
-            // clusterOffset instead of an absolute docPos. Zero per-glyph
-            // allocation on a shape-cache hit.
-            glyphs: subRun.glyphs,
-            docPosStart: contentStart + subRun.charStart,
-            docPosEnd: contentStart + subRun.charEnd,
+            glyphs: EMPTY_GLYPHS as PositionedGlyph[],
+            docPosStart: contentStart + line.charStart,
+            docPosEnd: contentStart + line.charEnd,
+            cellBounds: override?.cellBounds,
+          });
+        } else {
+          for (const subRun of line.subRuns) {
+            items.push({
+              type: "glyphs",
+              originX: originXAtDepth,
+              originY,
+              fontId: subRun.fontId,
+              fontSizePt,
+              lineHeightPt,
+              color: style.color,
+              // Reused by reference, unmodified — the entire point of caching
+              // clusterOffset instead of an absolute docPos. Zero per-glyph
+              // allocation on a shape-cache hit.
+              glyphs: subRun.glyphs,
+              docPosStart: contentStart + subRun.charStart,
+              docPosEnd: contentStart + subRun.charEnd,
+              cellBounds: override?.cellBounds,
+            });
+          }
+        }
+
+        // Pushed AFTER this line's own item(s), deliberately: on an EMPTY
+        // list item, this marker and the empty-line anchor run above share
+        // the identical zero-width [contentStart, contentStart) doc range.
+        // findRunContaining's exact-docPosEnd fallback pass is first-match-
+        // wins, so emitting the marker second lets the real per-line item
+        // (with the correct, indented originX) win that tie — the caret on
+        // an empty list item lands after the bullet, not on top of it. When
+        // the line is non-empty, order doesn't matter: its non-empty range
+        // always wins outright in findRunContaining's first (half-open) pass.
+        if (marker !== null && lineIndex === 0) {
+          const font = pickFont(fontSet, false, false);
+          items.push({
+            type: "glyphs",
+            originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
+            originY,
+            fontId: font.id,
+            fontSizePt,
+            lineHeightPt,
+            color: style.color,
+            glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
+            docPosStart: contentStart,
+            docPosEnd: contentStart,
           });
         }
       }
 
-      // Pushed AFTER this line's own item(s), deliberately: on an EMPTY
-      // list item, this marker and the empty-line anchor run above share
-      // the identical zero-width [contentStart, contentStart) doc range.
-      // findRunContaining's exact-docPosEnd fallback pass is first-match-
-      // wins, so emitting the marker second lets the real per-line item
-      // (with the correct, indented originX) win that tie — the caret on
-      // an empty list item lands after the bullet, not on top of it. When
-      // the line is non-empty, order doesn't matter: its non-empty range
-      // always wins outright in findRunContaining's first (half-open) pass.
-      if (marker !== null && lineIndex === 0) {
-        const font = pickFont(fontSet, false, false);
-        items.push({
-          type: "glyphs",
-          originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
-          originY,
-          fontId: font.id,
-          fontSizePt,
-          lineHeightPt,
-          color: style.color,
-          glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
-          docPosStart: contentStart,
-          docPosEnd: contentStart,
-        });
-      }
-
-      cursorY += lineHeightPt;
+      consumed += lineHeightPt;
+      if (!override) cursorY += lineHeightPt;
     });
+
+    return consumed;
   }
 
   /**
@@ -484,6 +520,8 @@ export function layoutDocument(
         cursorY += style.paragraphSpacingPt;
       } else if (child.type.name === "bullet_list" || child.type.name === "ordered_list") {
         layoutList(child, childContentStart, depth + 1);
+      } else if (child.type.name === "table") {
+        layoutTable(child, childContentStart, depth);
       }
     });
   }
@@ -515,6 +553,111 @@ export function layoutDocument(
       // lists.
       layoutBlockChildren(item, itemContentStart, itemDepth, 1);
     });
+  }
+
+  /**
+   * Pushes thin filled RectItems for one row's grid lines: a top border
+   * spanning the table's full width, a vertical separator at each column
+   * boundary spanning just this row's height, and (only for the table's
+   * last row) one more horizontal strip along the bottom. Called once per
+   * row from inside layoutTable's per-page-aware loop, so a table split
+   * across a page break gets a complete-looking border on each page with no
+   * extra bookkeeping — whichever row starts a new page just redraws its
+   * own top border there.
+   */
+  function emitTableRowGridLines(
+    originXAtDepth: number,
+    widthAtDepth: number,
+    rowTopY: number,
+    rowHeight: number,
+    colCount: number,
+    colWidth: number,
+    isLastRow: boolean,
+  ): void {
+    const top = style.margin.top + rowTopY;
+    const bottom = top + rowHeight;
+    items.push({ type: "rect", x: originXAtDepth, y: top, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
+    if (isLastRow) {
+      items.push({ type: "rect", x: originXAtDepth, y: bottom - TABLE_BORDER_PT, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
+    }
+    for (let col = 0; col <= colCount; col++) {
+      const x = originXAtDepth + col * (colWidth + CELL_PADDING_PT * 2);
+      items.push({ type: "rect", x, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
+    }
+  }
+
+  /**
+   * Two-pass row layout: every row makes exactly one pagination decision
+   * (the whole row moves to the next page if it doesn't fit — rows never
+   * split mid-row), which requires knowing the row's height — the max of
+   * its cells' independently-wrapped content heights — before any cell is
+   * emitted. Pass 1 shapes every cell's paragraphs at the column width via
+   * emitParagraph's `measureOnly` mode (populates the shape cache, pushes
+   * nothing); pass 2 re-calls emitParagraph for the same nodes/width (a
+   * cache hit, so effectively free) to actually push glyph items at the
+   * now-known row Y. Columns are always equal width — no per-column width
+   * storage or resize in this pass.
+   */
+  function layoutTable(table: PMNode, tableContentStart: number, depth: number): void {
+    const widthAtDepth = contentWidth - INDENT_PT * depth;
+    const originXAtDepth = style.margin.left + INDENT_PT * depth;
+    const colCount = table.firstChild?.childCount ?? 0;
+    if (colCount === 0) return;
+    const colWidth = widthAtDepth / colCount - CELL_PADDING_PT * 2;
+    const rowCount = table.childCount;
+
+    table.forEach((row, rowOffset, rowIndex) => {
+      const rowContentStart = tableContentStart + rowOffset + 1;
+
+      const cellHeights: number[] = [];
+      row.forEach((cell, cellOffset) => {
+        const cellContentStart = rowContentStart + cellOffset + 1;
+        let h = 0;
+        cell.forEach((para, paraOffset) => {
+          h += emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
+            originX: 0,
+            startY: 0,
+            widthPt: colWidth,
+            measureOnly: true,
+          });
+          h += style.paragraphSpacingPt;
+        });
+        cellHeights.push(h);
+      });
+      const rowHeight = Math.max(...cellHeights) + CELL_PADDING_PT * 2;
+
+      if (cursorY + rowHeight > contentHeight) flushPage();
+      const rowTopY = cursorY;
+
+      row.forEach((cell, cellOffset, colIndex) => {
+        const cellContentStart = rowContentStart + cellOffset + 1;
+        const cellX = originXAtDepth + colIndex * (colWidth + CELL_PADDING_PT * 2) + CELL_PADDING_PT;
+        const cellBounds = {
+          x: cellX - CELL_PADDING_PT,
+          y: style.margin.top + rowTopY,
+          w: colWidth + CELL_PADDING_PT * 2,
+          h: rowHeight,
+          row: rowIndex,
+          col: colIndex,
+        };
+        let y = style.margin.top + rowTopY + CELL_PADDING_PT;
+        cell.forEach((para, paraOffset) => {
+          const consumed = emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
+            originX: cellX,
+            startY: y,
+            widthPt: colWidth,
+            cellBounds,
+            measureOnly: false,
+          });
+          y += consumed + style.paragraphSpacingPt;
+        });
+      });
+
+      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colCount, colWidth, rowIndex === rowCount - 1);
+      cursorY = rowTopY + rowHeight;
+    });
+
+    cursorY += style.paragraphSpacingPt;
   }
 
   layoutBlockChildren(doc, 0, 0);

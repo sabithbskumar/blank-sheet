@@ -110,6 +110,11 @@ export function lineBoundsFor(displayList: DisplayList, pos: number): { start: n
   let end = current.run.docPosEnd;
   for (const { pageIndex, run } of runs) {
     if (pageIndex !== current.pageIndex || run.originY !== current.run.originY) continue;
+    // Inside a table, cells in the same row can share an originY for their
+    // first line — without this, Home/End would walk across a cell
+    // boundary into a neighboring cell's text. No-op outside tables, where
+    // cellBounds is undefined on every run (undefined === undefined).
+    if (run.cellBounds !== current.run.cellBounds) continue;
     start = Math.min(start, run.docPosStart);
     end = Math.max(end, run.docPosEnd);
   }

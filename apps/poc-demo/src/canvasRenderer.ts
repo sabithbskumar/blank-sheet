@@ -76,7 +76,11 @@ export function paintPageToContext(
   ctx.fillRect(0, 0, page.size.width, page.size.height);
 
   for (const item of page.items) {
-    if (item.type !== "glyphs") continue;
+    if (item.type === "rect") {
+      ctx.fillStyle = rgbaToCss(item.fill);
+      ctx.fillRect(item.x, item.y, item.w, item.h);
+      continue;
+    }
     const font = fonts[item.fontId];
     if (!font) continue;
 

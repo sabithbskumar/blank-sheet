@@ -1,0 +1,249 @@
+import fs from "node:fs";
+import { expect, test } from "@playwright/test";
+import { dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor } from "./helpers.js";
+
+/**
+ * Like lists.spec.ts, each scenario gets its own fresh page — table
+ * mutations (add/delete row/column, page-break splits) reflow content
+ * enough that hardcoded pixel offsets from an earlier scenario aren't
+ * reliable once later content has reflowed around them.
+ */
+test.beforeEach(async ({ page }) => {
+  await gotoEditor(page);
+});
+
+/**
+ * Page-relative CSS-pixel center of a default 3×3 table's (row, col) cell,
+ * inserted via #insertTableBtn at the very start of the document (depth 0,
+ * so no list indent). Derived from PAGE_STYLE (fixture.ts: pageWidthPt
+ * 595.28, margin 72pt every side) and layout.ts's table constants
+ * (CELL_PADDING_PT 4, and a single-empty-paragraph row height of
+ * lineHeightPt(15) + paragraphSpacingPt(10) + 2*CELL_PADDING_PT(8) = 33pt),
+ * converted to CSS px via the same 96/72 ratio `clickAt`'s own doc comment
+ * uses. Only valid for the table's ORIGINAL row heights (one empty/short
+ * line per cell) — a test that types multiple lines into a cell before
+ * needing to click a specific cell again should re-derive its own offsets.
+ */
+function cellCenterPx(row: number, col: number): { x: number; y: number } {
+  const PT_TO_PX = 96 / 72;
+  const contentWidthPt = 595.28 - 72 * 2;
+  const colWidthPt = contentWidthPt / 3; // includes the 2*CELL_PADDING_PT already folded into equal division
+  const rowHeightPt = 33;
+  const xPt = 72 + (col + 0.5) * colWidthPt;
+  const yPt = 72 + (row + 0.5) * rowHeightPt;
+  return { x: xPt * PT_TO_PX, y: yPt * PT_TO_PX };
+}
+
+async function clickCell(page: import("@playwright/test").Page, row: number, col: number): Promise<void> {
+  const wrapper = page.locator(".page-wrapper").nth(0);
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper[0] has no bounding box");
+  const { x, y } = cellCenterPx(row, col);
+  await page.mouse.click(box.x + x, box.y + y);
+  await page.waitForTimeout(60);
+}
+
+async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDoc: { content: unknown[] }; warning?: string }> {
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
+  const path = await download.path();
+  if (!path) throw new Error("dump download produced no path");
+  return JSON.parse(fs.readFileSync(path, "utf8"));
+}
+
+test("T1: Insert Table toolbar button creates a 3x3 table that renders identically on canvas and in the exported PDF", async ({
+  page,
+}) => {
+  const logs: string[] = [];
+  page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
+
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  expect(logs).toHaveLength(0);
+
+  // The table is all-empty cells, so it contributes no extractable PDF
+  // text — the diff check (rasterized PDF vs. canvas, pixel-compared) is
+  // the meaningful way to confirm the new RectItem grid-line rendering
+  // (canvasRenderer.ts/pdfRenderer.ts) actually agrees between the two
+  // renderers, not just that neither one crashed.
+  await page.locator("#diffBtn").click();
+  await page.waitForFunction(() => /Worst-page mismatch/.test(document.getElementById("result")?.textContent ?? ""), undefined, {
+    timeout: 30_000,
+  });
+  const resultText = (await page.locator("#result").textContent()) ?? "";
+  const match = /Worst-page mismatch: ([\d.]+)%/.exec(resultText);
+  expect(match, "diff summary reports a worst-page mismatch percentage").not.toBeNull();
+  expect(Number(match![1]), "canvas/PDF agree on the table's borders — small antialiasing fuzz only, not a structural miss").toBeLessThan(3);
+});
+
+test("T2: clicking a specific cell and typing places the text in that cell, not elsewhere", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  await clickCell(page, 0, 0);
+  await page.keyboard.type("R0C0");
+  await clickCell(page, 1, 1);
+  await page.keyboard.type("R1C1");
+  await page.waitForTimeout(100);
+
+  const text = await getPdfText(page, "|");
+  const firstLine = text.split("\n")[0]!;
+  expect(firstLine.indexOf("R0C0"), "row 0's cell text appears").toBeGreaterThanOrEqual(0);
+  expect(firstLine.indexOf("R1C1"), "row 1's cell text appears").toBeGreaterThan(firstLine.indexOf("R0C0"));
+});
+
+test("T3: Tab/Shift+Tab move through cells in row-major order, wrapping to the next row", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  await clickCell(page, 0, 0);
+  await page.keyboard.type("A");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("B");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("C");
+  await page.keyboard.press("Tab"); // wraps from (0,2) to (1,0)
+  await page.keyboard.type("D");
+  await page.waitForTimeout(100);
+
+  const text = await getPdfText(page);
+  expect(text.indexOf("A")).toBeGreaterThanOrEqual(0);
+  expect(text.indexOf("B")).toBeGreaterThan(text.indexOf("A"));
+  expect(text.indexOf("C")).toBeGreaterThan(text.indexOf("B"));
+  expect(text.indexOf("D"), "Tab off the last column wraps into the next row").toBeGreaterThan(text.indexOf("C"));
+
+  // Shift+Tab back from (1,0) to (0,2): typing there should land right at
+  // the start of "C" (cursor lands at the target cell's text start).
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.type("X");
+  await page.waitForTimeout(100);
+  const text2 = await getPdfText(page);
+  expect(text2, "Shift+Tab moved back into the (0,2) cell").toContain("XC");
+});
+
+test("T4: Enter inside a cell adds a paragraph within that cell, not a new table row", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  await clickCell(page, 0, 0);
+  await page.keyboard.type("LINE1");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("LINE2");
+  await page.waitForTimeout(100);
+
+  const text = await getPdfText(page, "|");
+  expect(text).toContain("LINE1");
+  expect(text).toContain("LINE2");
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { type: string; content: { content: { content: unknown[] }[] }[] };
+  expect(table.type, "table is still the first (and only structural) block").toBe("table");
+  expect(table.content, "Enter did not add a 4th table row").toHaveLength(3);
+  const firstCell = table.content[0]!.content[0]!;
+  expect(firstCell.content, "the cell itself now holds two paragraphs (LINE1, LINE2)").toHaveLength(2);
+});
+
+test("T5: Add/Delete Row and Column change the table shape, and the selection stays inside the table afterward (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug caught during manual verification: the
+  // row/column mutation commands (state.ts) rebuild the whole table node
+  // and replace it via tr.replaceWith — ProseMirror's default selection
+  // mapping for a whole-node replace just resolves the old (now-deleted)
+  // selection to the nearest position OUTSIDE the replaced range, silently
+  // kicking the cursor out of the table and disabling every other row/
+  // column toolbar button immediately after using one of them. Fixed by
+  // having each mutating command explicitly re-anchor the selection inside
+  // the rebuilt table (state.ts's posInCell helper).
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+  await page.waitForTimeout(60);
+
+  await expect(page.locator("#addRowBtn")).toBeEnabled();
+  await page.locator("#addRowBtn").click();
+  await page.waitForTimeout(100);
+  await expect(page.locator("#addRowBtn"), "still enabled after Add Row — selection stayed inside the table").toBeEnabled();
+  await expect(page.locator("#addColumnBtn")).toBeEnabled();
+
+  await page.locator("#addColumnBtn").click();
+  await page.waitForTimeout(100);
+  await expect(page.locator("#deleteColumnBtn"), "still enabled after Add Column").toBeEnabled();
+
+  let dump = await dumpDoc(page);
+  let table = dump.finalDoc.content[0] as { content: { content: unknown[] }[] };
+  expect(table.content, "4 rows after Add Row").toHaveLength(4);
+  expect(table.content[0]!.content, "4 columns after Add Column").toHaveLength(4);
+
+  await page.locator("#deleteColumnBtn").click();
+  await page.waitForTimeout(100);
+  await expect(page.locator("#deleteRowBtn"), "still enabled after Delete Column").toBeEnabled();
+  await page.locator("#deleteRowBtn").click();
+  await page.waitForTimeout(100);
+  await expect(page.locator("#deleteRowBtn"), "still enabled after Delete Row").toBeEnabled();
+
+  dump = await dumpDoc(page);
+  table = dump.finalDoc.content[0] as { content: { content: unknown[] }[] };
+  expect(table.content, "back to 3 rows after Delete Row").toHaveLength(3);
+  expect(table.content[0]!.content, "back to 3 columns after Delete Column").toHaveLength(3);
+});
+
+test("T6: a table taller than one page moves whole rows to the next page, with no row lost or content dropped", async ({ page }) => {
+  const logs: string[] = [];
+  page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
+
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+  await page.keyboard.type("SENTINEL");
+  await page.waitForTimeout(80);
+
+  // 28 rows * 33pt/row ≈ 924pt, comfortably more than one page's ~698pt
+  // content height — the table alone must span at least two pages.
+  for (let i = 0; i < 25; i++) await page.locator("#addRowBtn").click();
+  await page.waitForTimeout(300);
+
+  expect(logs, "no crash while laying out/pagination-splitting a multi-page table").toHaveLength(0);
+
+  const resultText = (await page.locator("#result").textContent()) ?? "";
+  expect(/^(\d+) page\(s\)/.exec(resultText)?.[1], "document now spans more than one page").not.toBe("1");
+
+  const text = await getPdfText(page);
+  expect(text, "content typed before growing the table survives the page split").toContain("SENTINEL");
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { content: unknown[] };
+  expect(table.content, "every row survives being split across pages, none silently dropped").toHaveLength(28);
+});
+
+test("T7: copying a table and pasting it elsewhere round-trips via clipboard HTML", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+  await page.keyboard.type("CELLTEXT");
+  await page.waitForTimeout(80);
+
+  await page.keyboard.press("Control+Home");
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowDown");
+  await page.waitForTimeout(60);
+
+  const copy = await dispatchClipboard(page, "copy");
+  expect(copy["text/html"], "the table serializes to real <table> markup, not flattened text").toContain("<table>");
+  expect(copy["text/html"]).toContain("CELLTEXT");
+
+  await page.keyboard.press("Control+End");
+  await page.waitForTimeout(60);
+  await dispatchClipboard(page, "paste", { "text/html": copy["text/html"], "text/plain": copy["text/plain"] });
+  await page.waitForTimeout(150);
+
+  const text = await getPdfText(page);
+  const occurrences = (text.match(/CELLTEXT/g) || []).length;
+  expect(occurrences, "the cell's text exists both in the original table and the pasted copy").toBe(2);
+});

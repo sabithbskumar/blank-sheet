@@ -59,6 +59,15 @@ export interface GlyphRunItem {
   docPosStart: number;
   /** PM position immediately after this line's last character. */
   docPosEnd: number;
+  /**
+   * Page-local bounding rect of the enclosing table cell, only set for runs
+   * laid out inside a table. Lets hit-testing/caret code (hitTest.ts,
+   * caretGeometry.ts) scope "same line" grouping to one cell instead of the
+   * whole page — needed once cells in the same row can wrap to different
+   * numbers of lines, which breaks the plain "nearest/matching originY on
+   * the page" grouping those consumers otherwise rely on.
+   */
+  cellBounds?: { x: number; y: number; w: number; h: number; row: number; col: number };
 }
 
 export interface RectItem {
