@@ -2,7 +2,11 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "noEmit": true,
-    "types": ["vite/client", "node"]
+    "types": ["vite/client", "node"],
+    // Only scripts/verify-recording.ts needs this — it imports schema.ts
+    // with an explicit .ts extension so Node's native TS execution (no
+    // build step) can resolve it directly.
+    "allowImportingTsExtensions": true
   },
-  "include": ["src", "e2e", "../../packages/doc-core/src/types"]
+  "include": ["src", "e2e", "scripts", "../../packages/doc-core/src/types"]
 }

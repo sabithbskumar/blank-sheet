@@ -133,3 +133,31 @@ export async function caretHeight(page: Page): Promise<number | null> {
     return parseFloat(el.style.height);
   });
 }
+
+/** Builds a Playwright `page.keyboard.press` combo string (e.g. "Control+Shift+ArrowLeft") from a recorder "keydown" entry's flags. */
+export function keyEntryToPlaywrightCombo(entry: { key: string; ctrlKey: boolean; shiftKey: boolean; metaKey: boolean; altKey: boolean }): string {
+  const parts: string[] = [];
+  if (entry.ctrlKey) parts.push("Control");
+  if (entry.metaKey) parts.push("Meta");
+  if (entry.altKey) parts.push("Alt");
+  if (entry.shiftKey) parts.push("Shift");
+  parts.push(entry.key);
+  return parts.join("+");
+}
+
+/**
+ * Converts a recorder "pointerdown"/"pointermove" entry's (pageIndex, xPt,
+ * yPt) — page-relative points, the same coordinate space `handlePointer`
+ * (main.ts) computes internally — back to absolute viewport pixels, the
+ * inverse of that same conversion. Reuses `clickAt`'s `scrollIntoView`
+ * approach so the target page is actually on screen before computing its
+ * bounding box.
+ */
+export async function pointEntryToViewport(page: Page, pageIndex: number, xPt: number, yPt: number): Promise<{ x: number; y: number }> {
+  const CSS_PX_PER_PT = 96 / 72;
+  const wrapper = page.locator(".page-wrapper").nth(pageIndex);
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error(`page-wrapper[${pageIndex}] has no bounding box`);
+  return { x: box.x + xPt * CSS_PX_PER_PT, y: box.y + yPt * CSS_PX_PER_PT };
+}

@@ -18,6 +18,7 @@ import {
 import { moveVertical } from "./hitTest.js";
 import { lineBoundsFor, type LineHeightStyle } from "./caretGeometry.js";
 import { parseHtmlToSlice, parsePlainTextToSlice, writeClipboard } from "./clipboard.js";
+import { recorder } from "./recorder.js";
 
 export interface EditorController {
   textarea: HTMLTextAreaElement;
@@ -218,7 +219,10 @@ export function setupInput(
   });
   textarea.addEventListener("compositionend", (e: CompositionEvent) => {
     composing = false;
-    if (e.data) dispatch(insertText(getState(), e.data));
+    if (e.data) {
+      recorder.recordText(e.data, true);
+      dispatch(insertText(getState(), e.data));
+    }
     clearBuffer();
   });
 
@@ -283,6 +287,7 @@ export function setupInput(
     if (composing) return; // compositionend handles IME-committed text
     const text = textarea.value;
     if (text) {
+      recorder.recordText(text, false);
       dispatch(insertText(getState(), text));
       if (text === " ") {
         maybeAutoformatList();

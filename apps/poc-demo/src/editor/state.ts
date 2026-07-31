@@ -1,6 +1,6 @@
-import { EditorState, TextSelection, type Transaction } from "prosemirror-state";
+import { EditorState, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
-import type { MarkType, NodeType } from "prosemirror-model";
+import { Node as PMNode, type MarkType, type NodeType } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { schema } from "./schema.js";
 
@@ -15,6 +15,18 @@ export function createInitialState(paragraphs: string[]): EditorState {
     selection: TextSelection.create(doc, 1),
     plugins: [history()],
   });
+}
+
+/**
+ * Reconstructs an EditorState from serialized doc/selection JSON (the shape
+ * `Node.toJSON()`/`Selection.toJSON()` produce) — used by the debugging
+ * recorder's replay hook (main.ts's `window.__blankSheetLoadDebugState`) to
+ * seed the app from a recorder dump's checkpoint.
+ */
+export function createStateFromJSON(docJSON: unknown, selectionJSON?: unknown): EditorState {
+  const doc = PMNode.fromJSON(schema, docJSON);
+  const selection = selectionJSON ? Selection.fromJSON(doc, selectionJSON) : TextSelection.create(doc, 1);
+  return EditorState.create({ doc, selection, plugins: [history()] });
 }
 
 // Editing operations are hand-written directly against `state.tr` rather than

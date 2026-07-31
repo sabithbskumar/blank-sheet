@@ -6,6 +6,7 @@ import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type F
 import { schema } from "./editor/schema.js";
 import {
   createInitialState,
+  createStateFromJSON,
   headingLevelAt,
   isListActive,
   isMarkActive,
@@ -20,6 +21,7 @@ import { setupInput, type EditorController } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { hitTestPoint } from "./editor/hitTest.js";
+import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
 import { PageScheduler } from "./pageScheduler.js";
 
@@ -31,6 +33,7 @@ const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
+const dumpActionsBtn = document.getElementById("dumpActionsBtn") as HTMLButtonElement;
 const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
@@ -81,6 +84,7 @@ let currentDisplayList: DisplayList | null = null;
 const layoutCache = createLayoutCache();
 const overlay = new EditorOverlay();
 const pageScheduler = new PageScheduler(pagesEl, CSS_PX_PER_PT, ON_SCREEN_PX_PER_PT);
+recorder.init(() => editorState);
 
 let activeAbortController: AbortController | null = null;
 function setBusy(busy: boolean): void {
@@ -107,11 +111,29 @@ let editorController: EditorController | null = null;
 // which opts in explicitly) — see EditorOverlay.scrollCaretIntoView's own
 // comment for why mouse-driven dispatches must never opt in.
 function dispatch(tr: Transaction, opts?: { scrollCaret?: boolean }): void {
+  const selectionBefore = editorState.selection.toJSON();
   editorState = editorState.apply(tr);
+  recorder.recordTransaction(tr, selectionBefore, editorState);
   render();
   if (opts?.scrollCaret) overlay.scrollCaretIntoView();
   editorController?.syncSelection();
 }
+
+/** Whole-document swap chokepoint — shared by stressTestBtn and the debug replay hook below, so both correctly notify the recorder (a direct `editorState = ...` assignment would silently invalidate every checkpoint before it). */
+function loadDocument(state: EditorState): void {
+  editorState = state;
+  recorder.recordDocReset(editorState);
+  render();
+  editorController?.syncSelection();
+}
+
+declare global {
+  interface Window {
+    /** Loads an arbitrary document/selection, bypassing the transaction pipeline. Used by e2e/replay-recording.spec.ts to seed a fresh instance from a recorder dump's checkpoint. */
+    __blankSheetLoadDebugState: (doc: unknown, selection?: unknown) => void;
+  }
+}
+window.__blankSheetLoadDebugState = (doc, selection) => loadDocument(createStateFromJSON(doc, selection));
 
 function render(): void {
   const fontSet = currentFontSet;
@@ -144,14 +166,23 @@ function render(): void {
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
 
-function handlePointer(e: MouseEvent): number | null {
+interface PointerHit {
+  pageIndex: number;
+  xPt: number;
+  yPt: number;
+  pos: number;
+}
+
+/** Returns the page-relative point alongside the resolved doc position — one hit-test now serves both the caller's own selection logic and the recorder's `pointerdown`/`pointermove` entries, instead of computing the point twice. */
+function handlePointer(e: MouseEvent): PointerHit | null {
   const el = (e.target as HTMLElement).closest(".page-wrapper") as HTMLDivElement | null;
   if (!el || !currentDisplayList) return null;
   const pageIndex = Number(el.dataset.pageIndex);
   const rect = el.getBoundingClientRect();
   const xPt = (e.clientX - rect.left) / CSS_PX_PER_PT;
   const yPt = (e.clientY - rect.top) / CSS_PX_PER_PT;
-  return hitTestPoint(currentDisplayList, pageIndex, xPt, yPt);
+  const pos = hitTestPoint(currentDisplayList, pageIndex, xPt, yPt);
+  return { pageIndex, xPt, yPt, pos };
 }
 
 async function main(): Promise<void> {
@@ -187,6 +218,25 @@ async function main(): Promise<void> {
 
   render();
 
+  // One delegated, capture-phase listener for every editing-relevant
+  // toolbar button, rather than a recorder.recordClick(...) call added to
+  // each button's own handler below. Capture phase matters: a bubble-phase
+  // listener fires after the button's own onclick (target-phase fires
+  // before ancestor bubble-phase), which would record the click AFTER the
+  // transaction it caused, inverting the causal order the dump is meant to
+  // show. data-recorder-skip is a blocklist, not an allowlist — a missed
+  // exclusion just adds one harmless extra entry; a missed inclusion would
+  // silently create a replay gap, a worse failure mode.
+  document.getElementById("toolbar")!.addEventListener(
+    "click",
+    (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest("[data-recorder-skip]")) return;
+      if (target.id) recorder.recordClick(target.id);
+    },
+    { capture: true },
+  );
+
   boldBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.strong));
@@ -212,10 +262,12 @@ async function main(): Promise<void> {
 
   let dragAnchor: number | null = null;
   pagesEl.addEventListener("mousedown", (e) => {
-    const pos = handlePointer(e);
-    if (pos === null) return;
+    const hit = handlePointer(e);
+    if (hit === null) return;
     e.preventDefault();
     controller.focus();
+    recorder.recordPointerDown(hit.pageIndex, hit.xPt, hit.yPt, e.detail);
+    const pos = hit.pos;
 
     // MouseEvent.detail is the browser's native multi-click counter
     // (time/distance-threshold based) — 2 for double-click, 3+ for a real
@@ -239,7 +291,10 @@ async function main(): Promise<void> {
     const onMove = (ev: MouseEvent): void => {
       if (dragAnchor === null) return;
       const p = handlePointer(ev);
-      if (p !== null) dispatch(setSelectionAt(editorState, dragAnchor, p));
+      if (p !== null) {
+        recorder.recordPointerMove(p.pageIndex, p.xPt, p.yPt);
+        dispatch(setSelectionAt(editorState, dragAnchor, p.pos));
+      }
     };
     const onUp = (): void => {
       dragAnchor = null;
@@ -255,8 +310,19 @@ async function main(): Promise<void> {
   };
 
   stressTestBtn.onclick = () => {
-    editorState = createInitialState(buildStressTestParagraphs());
-    render();
+    loadDocument(createInitialState(buildStressTestParagraphs()));
+  };
+
+  dumpActionsBtn.onclick = () => {
+    const dump = recorder.dump(() => editorState);
+    const blob = new Blob([JSON.stringify(dump)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `recording-${new Date().toISOString().replace(/[:.]/g, "-")}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Dumped ${dump.entries.length} recorded action(s)${dump.warning ? ` — WARNING: ${dump.warning}` : ""}.`;
   };
 
   exportBtn.onclick = async () => {

@@ -115,7 +115,7 @@
     </p>
     <div id="toolbar">
       <label for="fontSelect" style="font-size: 13px">Font:</label>
-      <select id="fontSelect"></select>
+      <select id="fontSelect" data-recorder-skip></select>
       <button id="boldBtn" class="toolbar-toggle"><b>B</b></button>
       <button id="italicBtn" class="toolbar-toggle"><i>I</i></button>
       <button id="bulletListBtn" class="toolbar-toggle" title="Bullet list">&bull; List</button>
@@ -126,11 +126,18 @@
       <button id="h4Btn" class="toolbar-toggle" title="Heading 4">H4</button>
       <button id="h5Btn" class="toolbar-toggle" title="Heading 5">H5</button>
       <button id="h6Btn" class="toolbar-toggle" title="Heading 6">H6</button>
-      <button id="exportBtn">Export PDF</button>
-      <button id="diffBtn">Run Diff Check</button>
-      <button id="cancelBtn" hidden>Cancel</button>
-      <button id="stressTestBtn" title="Replaces the document with a large one, for testing export/diff responsiveness">
+      <button id="exportBtn" data-recorder-skip>Export PDF</button>
+      <button id="diffBtn" data-recorder-skip>Run Diff Check</button>
+      <button id="cancelBtn" data-recorder-skip hidden>Cancel</button>
+      <button
+        id="stressTestBtn"
+        data-recorder-skip
+        title="Replaces the document with a large one, for testing export/diff responsiveness"
+      >
         Load stress-test doc
+      </button>
+      <button id="dumpActionsBtn" data-recorder-skip title="Downloads the last recorded actions as JSON for bug reports">
+        Dump Last Actions
       </button>
       <span id="result"></span>
     </div>
