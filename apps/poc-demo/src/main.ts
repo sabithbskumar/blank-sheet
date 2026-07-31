@@ -271,6 +271,12 @@ async function main(): Promise<void> {
   );
   editorController = controller;
 
+  // The caret should only blink while the hidden textarea genuinely has
+  // DOM focus, not just whenever there's a caret position to render —
+  // otherwise it blinks on page load before the user has ever clicked in.
+  controller.textarea.addEventListener("focus", () => overlay.setFocused(true));
+  controller.textarea.addEventListener("blur", () => overlay.setFocused(false));
+
   render();
 
   // One delegated, capture-phase listener for every editing-relevant

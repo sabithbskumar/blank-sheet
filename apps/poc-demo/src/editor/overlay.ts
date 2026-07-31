@@ -13,6 +13,11 @@ export class EditorOverlay {
   private pageWrappers: HTMLDivElement[] = [];
   private readonly caretEl: HTMLDivElement;
   private selectionEls: HTMLDivElement[] = [];
+  private lastCaret: CaretRect | null = null;
+  // Starts false: the hidden textarea isn't focused until the user clicks
+  // in (or Playwright explicitly focuses it), so the caret shouldn't
+  // appear — let alone blink — before that first focus.
+  private focused = false;
 
   constructor() {
     this.caretEl = document.createElement("div");
@@ -22,6 +27,13 @@ export class EditorOverlay {
 
   setPageWrappers(wrappers: HTMLDivElement[]): void {
     this.pageWrappers = wrappers;
+  }
+
+  /** Toggles caret visibility to match the hidden textarea's real DOM focus state. */
+  setFocused(focused: boolean): void {
+    if (this.focused === focused) return;
+    this.focused = focused;
+    this.applyCaret();
   }
 
   render(caret: CaretRect | null, selections: SelectionRect[]): void {
@@ -41,8 +53,14 @@ export class EditorOverlay {
       this.selectionEls.push(el);
     }
 
+    this.lastCaret = caret;
+    this.applyCaret();
+  }
+
+  private applyCaret(): void {
     this.caretEl.remove();
-    if (caret) {
+    const caret = this.lastCaret;
+    if (caret && this.focused) {
       const wrapper = this.pageWrappers[caret.pageIndex];
       if (wrapper) {
         this.caretEl.style.display = "block";
