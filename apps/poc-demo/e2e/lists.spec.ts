@@ -200,3 +200,30 @@ test("L10: caret x-position advances correctly while typing, including right aft
     xNestedEmpty!,
   );
 });
+
+test("L11: clicking past the end of a list item's text places the cursor at the end, not the start", async ({ page }) => {
+  // Regression test for a real bug: hitTestPoint's past-every-glyph
+  // fallback picked the LAST run in emission order — correct for plain
+  // text, but a list item's marker is deliberately emitted AFTER the
+  // item's own text (see layout.ts's emitParagraph comment), so any click
+  // past the visible text resolved to the marker's docPosEnd, which is
+  // always the item's contentStart (its START), not its end. Typing after
+  // such a click silently prepended instead of appended, Backspace lifted
+  // the item out instead of deleting a character, and arrow keys looked
+  // "jumpy" — all downstream symptoms of the same wrong position.
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- ShortItem");
+  await page.waitForTimeout(100);
+
+  await clickAt(page, 0, 300, 110); // well past "ShortItem"'s last glyph, same line
+  await page.keyboard.type("XYZ");
+  await page.waitForTimeout(100);
+  const text = await getPdfText(page);
+  expect(text, "typed text appended at the end, not prepended at the start").toContain("ShortItemXYZ");
+
+  await page.keyboard.press("Backspace");
+  await page.waitForTimeout(100);
+  await expect(page.locator("#bulletListBtn"), "Backspace deleted a character, did not lift the item out").toHaveClass(/active/);
+  const textAfterBackspace = await getPdfText(page);
+  expect(textAfterBackspace).toContain("ShortItemXY");
+});

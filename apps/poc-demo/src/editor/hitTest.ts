@@ -34,8 +34,20 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
     }
   }
 
-  const last = lineRuns[lineRuns.length - 1]!;
-  return last.docPosEnd;
+  // A click past every glyph on the line falls through to here — pick the
+  // run with the LARGEST docPosEnd, not the last one in emission order.
+  // Those are usually the same run, but not for a list item: its marker is
+  // deliberately emitted AFTER the item's own text (see layout.ts's
+  // emitParagraph comment — needed so an EMPTY item's caret lands on the
+  // real anchor, not the marker), and the marker's docPosEnd is always
+  // contentStart, i.e. the START of the item's text. Picking "last
+  // emitted" there would resolve a click anywhere past a list item's
+  // visible text to the START of that item instead of its end. Max-
+  // docPosEnd is correct for both cases: on an empty item the anchor and
+  // marker tie (contentStart === contentStart) and the anchor — first in
+  // emission order — wins the tie by staying the reduce accumulator: a
+  // strict `>` never lets the marker overtake it.
+  return lineRuns.reduce((best, r) => (r.docPosEnd > best.docPosEnd ? r : best), lineRuns[0]!).docPosEnd;
 }
 
 /**
