@@ -327,6 +327,40 @@ const CELL_PADDING_PT = 4;
 /** Table grid line thickness. */
 const TABLE_BORDER_PT = 0.75;
 const TABLE_BORDER_COLOR: RGBA = { r: 0.6, g: 0.6, b: 0.6, a: 1 };
+/**
+ * Smallest allowed OUTER column width (border-to-border, including the
+ * cell's own padding) when dragging a column boundary — comfortably above
+ * `CELL_PADDING_PT * 2` so a column's inner text width never goes negative,
+ * and wide enough to fit a few characters. Exported so the drag-resize UI
+ * (apps/poc-demo/src/main.ts) clamps against the exact same number rather
+ * than hand-duplicating it.
+ */
+export const MIN_TABLE_COLUMN_WIDTH_PT = 30;
+
+/**
+ * A table's per-column OUTER widths (see the `colWidths` schema attr
+ * comment), falling back to an equal split of the available width when the
+ * table has never been resized (`colWidths` is null) or — defensively —
+ * when a stored array's length doesn't match the table's actual current
+ * column count (e.g. a hand-authored or otherwise corrupted doc): degrade
+ * to equal-split rather than divide against a mismatched array.
+ */
+function resolveColWidths(table: PMNode, colCount: number, widthAtDepth: number): number[] {
+  const stored = table.attrs["colWidths"] as number[] | null;
+  if (stored && stored.length === colCount) return stored;
+  return new Array(colCount).fill(widthAtDepth / colCount) as number[];
+}
+
+/** Running sum of each preceding column's width — `offsets[i]` is how far column `i` starts from the table's left edge. */
+function cumulativeOffsets(widths: number[]): number[] {
+  const offsets: number[] = [];
+  let sum = 0;
+  for (const w of widths) {
+    offsets.push(sum);
+    sum += w;
+  }
+  return offsets;
+}
 
 export function layoutDocument(
   doc: PMNode,
@@ -627,8 +661,7 @@ export function layoutDocument(
     widthAtDepth: number,
     rowTopY: number,
     rowHeight: number,
-    colCount: number,
-    colWidth: number,
+    colWidths: number[],
     isLastRowOnPage: boolean,
   ): void {
     const top = style.margin.top + rowTopY;
@@ -637,10 +670,15 @@ export function layoutDocument(
     if (isLastRowOnPage) {
       items.push({ type: "rect", x: originXAtDepth, y: bottom - TABLE_BORDER_PT, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
     }
-    for (let col = 0; col <= colCount; col++) {
-      const x = originXAtDepth + col * (colWidth + CELL_PADDING_PT * 2);
-      items.push({ type: "rect", x, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
+    const colOffsets = cumulativeOffsets(colWidths);
+    for (let col = 0; col < colWidths.length; col++) {
+      items.push({ type: "rect", x: originXAtDepth + colOffsets[col]!, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
     }
+    // Right edge — same convention as each separator above (drawn starting
+    // AT the boundary x, extending further right by TABLE_BORDER_PT), so
+    // this matches the original uniform-width code's col === colCount case
+    // exactly rather than shifting the border inward.
+    items.push({ type: "rect", x: originXAtDepth + widthAtDepth, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
   }
 
   /**
@@ -670,9 +708,9 @@ export function layoutDocument(
     rowContentStart: number,
     originXAtDepth: number,
     widthAtDepth: number,
-    colWidth: number,
-    colCount: number,
+    colWidths: number[],
     depth: number,
+    rowIndex: number,
     isLastTableRow: boolean,
     nextRowHeight: number | null,
   ): void {
@@ -686,15 +724,17 @@ export function layoutDocument(
       gapAfterPt: number;
     }
 
+    const colOffsets = cumulativeOffsets(colWidths);
     const cellStreams: FlatLine[][] = [];
     const cellXs: number[] = [];
     row.forEach((cell, cellOffset, colIndex) => {
       const cellContentStart = rowContentStart + cellOffset + 1;
+      const innerColWidth = colWidths[colIndex]! - CELL_PADDING_PT * 2;
       const stream: FlatLine[] = [];
       cell.forEach((para, paraOffset) => {
         const paraContentStart = cellContentStart + paraOffset + 1;
         const metrics = computeLineMetrics(para, 0);
-        const cachedLines = getCachedLines(para, depth, colWidth, metrics.fontSizePt, metrics.forceBold);
+        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold);
         cachedLines.forEach((line, lineIndex) => {
           stream.push({
             contentStart: paraContentStart,
@@ -706,7 +746,7 @@ export function layoutDocument(
         });
       });
       cellStreams.push(stream);
-      cellXs.push(originXAtDepth + colIndex * (colWidth + CELL_PADDING_PT * 2) + CELL_PADDING_PT);
+      cellXs.push(originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT);
     });
 
     const cursors: number[] = cellStreams.map(() => 0);
@@ -715,6 +755,26 @@ export function layoutDocument(
     while (!allExhausted()) {
       const rowTopY = cursorY;
       let segY = CELL_PADDING_PT;
+
+      // One cellBounds object per column for this segment, shared by every
+      // line pushed into that column below — its `h` isn't known until the
+      // segment finishes packing (below), so it starts at 0 and gets
+      // patched in place afterward. Every already-pushed GlyphRunItem picks
+      // up the corrected height for free, since they all hold the same
+      // object reference rather than a copy — matching this codebase's
+      // established cellBounds convention (hitTest.ts/caretGeometry.ts
+      // already compare cellBounds by reference, not value). Without this,
+      // an oversized row's glyphs carried no cellBounds at all, silently
+      // opting them out of cell-scoped hit-testing/caret AND out of the
+      // column-resize hover/drag hit-test, which both depend on it.
+      const segCellBounds = colWidths.map((w, c) => ({
+        x: originXAtDepth + colOffsets[c]!,
+        y: style.margin.top + rowTopY,
+        w,
+        h: 0,
+        row: rowIndex,
+        col: c,
+      }));
 
       for (;;) {
         let maxStep = 0;
@@ -740,17 +800,18 @@ export function layoutDocument(
           const fl = stream[idx]!;
           const y = style.margin.top + rowTopY + segY;
           const originY = y + fl.metrics.extraLeadingPt / 2 + fl.metrics.ascenderPt;
-          pushLineItems(fl.line, fl.contentStart, fl.lineIndex, cellXs[c]!, originY, fl.metrics, null, depth, undefined);
+          pushLineItems(fl.line, fl.contentStart, fl.lineIndex, cellXs[c]!, originY, fl.metrics, null, depth, segCellBounds[c]);
           cursors[c] = idx + 1;
         }
         segY += maxStep;
       }
 
       const segHeight = segY + CELL_PADDING_PT;
+      for (const cb of segCellBounds) cb.h = segHeight;
       const stillMore = !allExhausted();
       const nextRowFitsHere = !stillMore && nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + segHeight + nextRowHeight <= contentHeight;
       const isLastRowOnPage = stillMore || isLastTableRow || !nextRowFitsHere;
-      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, segHeight, colCount, colWidth, isLastRowOnPage);
+      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, segHeight, colWidths, isLastRowOnPage);
       cursorY = rowTopY + segHeight;
 
       if (stillMore) flushPage();
@@ -762,17 +823,18 @@ export function layoutDocument(
    * (the whole row moves to the next page if it doesn't fit — rows never
    * split mid-row), which requires knowing the row's height — the max of
    * its cells' independently-wrapped content heights — before any cell is
-   * emitted. Pass 1 shapes every cell in every row at the column width via
-   * emitParagraph's `measureOnly` mode (populates the shape cache, pushes
-   * nothing) and records every row's height up front — needed not just for
-   * this row's own pagination decision, but to look one row ahead and know
-   * whether THIS row is the last one landing on its page, since a row's
-   * bottom border must be drawn explicitly whenever the next row lands on a
-   * different page (otherwise the table looks visually unclosed at the
-   * bottom of every page but the last). Pass 2 re-calls emitParagraph for
-   * the same nodes/width (a cache hit, so effectively free) to actually
-   * push glyph items at each row's now-known Y. Columns are always equal
-   * width — no per-column width storage or resize in this pass.
+   * emitted. Pass 1 shapes every cell in every row at its own column's width
+   * via emitParagraph's `measureOnly` mode (populates the shape cache,
+   * pushes nothing) and records every row's height up front — needed not
+   * just for this row's own pagination decision, but to look one row ahead
+   * and know whether THIS row is the last one landing on its page, since a
+   * row's bottom border must be drawn explicitly whenever the next row
+   * lands on a different page (otherwise the table looks visually unclosed
+   * at the bottom of every page but the last). Pass 2 re-calls emitParagraph
+   * for the same nodes/width (a cache hit, so effectively free) to actually
+   * push glyph items at each row's now-known Y. Columns can have different
+   * widths (see the `colWidths` schema attr / `resolveColWidths`), fixed at
+   * table level — not per-row.
    *
    * A row whose own content is taller than a full page (`rowHeight >
    * contentHeight`) has no page it could ever fit on as a unit — that rare
@@ -784,16 +846,18 @@ export function layoutDocument(
     const originXAtDepth = style.margin.left + INDENT_PT * depth;
     const colCount = table.firstChild?.childCount ?? 0;
     if (colCount === 0) return;
-    const colWidth = widthAtDepth / colCount - CELL_PADDING_PT * 2;
+    const colWidths = resolveColWidths(table, colCount, widthAtDepth);
+    const colOffsets = cumulativeOffsets(colWidths);
     const rowCount = table.childCount;
 
     const rowHeights: number[] = [];
     table.forEach((row) => {
       const cellHeights: number[] = [];
-      row.forEach((cell) => {
+      row.forEach((cell, _cellOffset, colIndex) => {
+        const innerColWidth = colWidths[colIndex]! - CELL_PADDING_PT * 2;
         let h = 0;
         cell.forEach((para) => {
-          h += emitParagraph(para, 0, depth, null, 0, { originX: 0, startY: 0, widthPt: colWidth, measureOnly: true });
+          h += emitParagraph(para, 0, depth, null, 0, { originX: 0, startY: 0, widthPt: innerColWidth, measureOnly: true });
           h += style.paragraphSpacingPt;
         });
         cellHeights.push(h);
@@ -808,7 +872,7 @@ export function layoutDocument(
       const nextRowHeight = isLastTableRow ? null : rowHeights[rowIndex + 1]!;
 
       if (rowHeight > contentHeight) {
-        emitOversizedRow(row, rowContentStart, originXAtDepth, widthAtDepth, colWidth, colCount, depth, isLastTableRow, nextRowHeight);
+        emitOversizedRow(row, rowContentStart, originXAtDepth, widthAtDepth, colWidths, depth, rowIndex, isLastTableRow, nextRowHeight);
         return;
       }
 
@@ -817,11 +881,13 @@ export function layoutDocument(
 
       row.forEach((cell, cellOffset, colIndex) => {
         const cellContentStart = rowContentStart + cellOffset + 1;
-        const cellX = originXAtDepth + colIndex * (colWidth + CELL_PADDING_PT * 2) + CELL_PADDING_PT;
+        const outerColWidth = colWidths[colIndex]!;
+        const innerColWidth = outerColWidth - CELL_PADDING_PT * 2;
+        const cellX = originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT;
         const cellBounds = {
           x: cellX - CELL_PADDING_PT,
           y: style.margin.top + rowTopY,
-          w: colWidth + CELL_PADDING_PT * 2,
+          w: outerColWidth,
           h: rowHeight,
           row: rowIndex,
           col: colIndex,
@@ -831,7 +897,7 @@ export function layoutDocument(
           const consumed = emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
             originX: cellX,
             startY: y,
-            widthPt: colWidth,
+            widthPt: innerColWidth,
             cellBounds,
             measureOnly: false,
           });
@@ -848,7 +914,7 @@ export function layoutDocument(
       const nextRowFitsHere = nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + rowHeight + nextRowHeight <= contentHeight;
       const isLastRowOnPage = isLastTableRow || !nextRowFitsHere;
 
-      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colCount, colWidth, isLastRowOnPage);
+      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colWidths, isLastRowOnPage);
       cursorY = rowTopY + rowHeight;
     });
 

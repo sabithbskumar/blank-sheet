@@ -31,15 +31,20 @@ export const schema = new Schema({
       group: "block",
       attrs: { level: { default: 1, validate: "number" }, lineHeight: { default: 1, validate: "number" } },
     },
-    // Minimal table support: fixed equal-width columns (no per-column width
-    // attr — nothing stores/resizes them yet), no rectangular multi-cell
-    // selection. table_cell's content is "paragraph+" (not just
-    // "paragraph") so Enter inside a cell can add a line within it via the
-    // ordinary generic splitParagraph fallback in input.ts, the same way
-    // list_item's tail allows further block content — just narrowed to
-    // paragraphs only, since nested lists/headings/tables inside a cell are
-    // out of scope for this pass.
-    table: { content: "table_row+", group: "block" },
+    // Minimal table support: no rectangular multi-cell selection.
+    // table_cell's content is "paragraph+" (not just "paragraph") so Enter
+    // inside a cell can add a line within it via the ordinary generic
+    // splitParagraph fallback in input.ts, the same way list_item's tail
+    // allows further block content — just narrowed to paragraphs only,
+    // since nested lists/headings/tables inside a cell are out of scope for
+    // this pass. `colWidths` is null until the user drags a column
+    // boundary — null means "auto equal division" (layout.ts falls back to
+    // splitting the available width evenly); once set, it's an array of
+    // per-column OUTER widths in points (border-to-border, including each
+    // cell's own padding), one entry per column, summing to the table's
+    // total content width. Resizing only ever trades width between two
+    // adjacent columns, so that sum never needs to change after the fact.
+    table: { content: "table_row+", group: "block", attrs: { colWidths: { default: null } } },
     table_row: { content: "table_cell+" },
     table_cell: { content: "paragraph+", defining: true },
     text: {},

@@ -1,5 +1,58 @@
 import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
+import type { Node as PMNode } from "prosemirror-model";
 import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
+import { findTableLocationAt } from "./state.js";
+
+export interface ColumnResizeTarget {
+  tablePos: number;
+  table: PMNode;
+  colIndex: number;
+  /**
+   * Every column's current OUTER width (points), for seeding a resize drag
+   * — read straight off the table's stored `colWidths` attr if it has one,
+   * otherwise inferred from the matched cell's own rendered width (exactly
+   * right when every column is still auto-equal-split, since they're all
+   * the same width by construction in that case).
+   */
+  startColWidths: number[];
+}
+
+/**
+ * Finds the table-column boundary (if any) near a page-local point, for the
+ * column-resize drag in main.ts. A boundary is "near" when the point falls
+ * vertically within some cell's row span and horizontally within
+ * `toleranceP` of that cell's own RIGHT edge — every cell always has at
+ * least one glyph run (the empty-line anchor, even when the cell has no
+ * text), so this works for empty cells too. The table's own outer-right
+ * edge is deliberately excluded (skipped when `cellBounds.col` is the last
+ * column): there's no neighboring column to trade width with there, so
+ * dragging it wouldn't do anything a resize should.
+ */
+export function findColumnResizeTarget(
+  displayList: DisplayList,
+  doc: PMNode,
+  pageIndex: number,
+  xPt: number,
+  yPt: number,
+  toleranceP = 4,
+): ColumnResizeTarget | null {
+  const page = displayList.pages[pageIndex];
+  if (!page) return null;
+  for (const item of page.items) {
+    if (item.type !== "glyphs" || !item.cellBounds) continue;
+    const cb = item.cellBounds;
+    if (yPt < cb.y || yPt > cb.y + cb.h) continue;
+    if (Math.abs(xPt - (cb.x + cb.w)) > toleranceP) continue;
+    const loc = findTableLocationAt(doc.resolve(item.docPosStart));
+    if (!loc) continue;
+    const colCount = loc.table.firstChild?.childCount ?? 0;
+    if (cb.col >= colCount - 1) continue;
+    const stored = loc.table.attrs["colWidths"] as number[] | null;
+    const startColWidths = stored && stored.length === colCount ? stored : (new Array(colCount).fill(cb.w) as number[]);
+    return { tablePos: loc.tablePos, table: loc.table, colIndex: cb.col, startColWidths };
+  }
+  return null;
+}
 
 /**
  * Maps a point on one page (in points, page-local) to the nearest doc

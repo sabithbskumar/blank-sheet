@@ -1,6 +1,6 @@
 import { EditorState, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
-import { Node as PMNode, type MarkType, type NodeType } from "prosemirror-model";
+import { Node as PMNode, type MarkType, type NodeType, type ResolvedPos } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { schema } from "./schema.js";
 
@@ -294,7 +294,7 @@ export function isInTable(state: EditorState): boolean {
   return false;
 }
 
-interface TableLocation {
+export interface TableLocation {
   /** Absolute position immediately before the table node (doc.nodeAt(tablePos) === table). */
   tablePos: number;
   table: PMNode;
@@ -303,19 +303,22 @@ interface TableLocation {
 }
 
 /**
- * Locates the table/row/cell containing the selection's anchor, via
- * `$from`'s ancestor depths — `$from.index(depth)` gives the index of the
- * child (at depth+1) containing this position within the node at `depth`,
- * so `index(tableDepth)` is the row index and `index(rowDepth)` is the
- * column index.
+ * Locates the table/row/cell containing an arbitrary resolved position, via
+ * its ancestor depths — `$pos.index(depth)` gives the index of the child
+ * (at depth+1) containing this position within the node at `depth`, so
+ * `index(tableDepth)` is the row index and `index(rowDepth)` is the column
+ * index. Exported as a standalone, `$pos`-based function (rather than only
+ * a `state`-based one) so callers that don't have a current selection to
+ * work from — e.g. a column-resize drag, which starts from a raw mouse
+ * coordinate, not the cursor — can still resolve "which table/cell is
+ * this" the same way.
  */
-function findTableLocation(state: EditorState): TableLocation | null {
-  const { $from } = state.selection;
+export function findTableLocationAt($pos: ResolvedPos): TableLocation | null {
   let cellDepth = -1;
   let rowDepth = -1;
   let tableDepth = -1;
-  for (let d = $from.depth; d > 0; d--) {
-    const node = $from.node(d);
+  for (let d = $pos.depth; d > 0; d--) {
+    const node = $pos.node(d);
     if (node.type === schema.nodes["table_cell"] && cellDepth === -1) cellDepth = d;
     else if (node.type === schema.nodes["table_row"] && rowDepth === -1) rowDepth = d;
     else if (node.type === schema.nodes["table"] && tableDepth === -1) {
@@ -326,11 +329,16 @@ function findTableLocation(state: EditorState): TableLocation | null {
   if (tableDepth === -1 || rowDepth === -1 || cellDepth === -1) return null;
 
   return {
-    tablePos: $from.before(tableDepth),
-    table: $from.node(tableDepth),
-    rowIndex: $from.index(tableDepth),
-    colIndex: $from.index(rowDepth),
+    tablePos: $pos.before(tableDepth),
+    table: $pos.node(tableDepth),
+    rowIndex: $pos.index(tableDepth),
+    colIndex: $pos.index(rowDepth),
   };
+}
+
+/** Locates the table/row/cell containing the current selection's anchor — see `findTableLocationAt`. */
+function findTableLocation(state: EditorState): TableLocation | null {
+  return findTableLocationAt(state.selection.$from);
 }
 
 /**
@@ -429,7 +437,16 @@ export function addColumnAfter(state: EditorState, dispatch: (tr: Transaction) =
     });
     rows.push(schema.nodes["table_row"]!.create(null, cells));
   });
-  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  // If the table has never been resized, colWidths stays null — layout.ts's
+  // equal-split fallback picks up the new column count for free. If it HAS
+  // been resized, keep it in sync: the new column starts out the same
+  // width as the one it's inserted after, so it doesn't spawn at some
+  // arbitrary/zero width.
+  const existingColWidths = loc.table.attrs["colWidths"] as number[] | null;
+  const colWidths = existingColWidths
+    ? [...existingColWidths.slice(0, loc.colIndex + 1), existingColWidths[loc.colIndex]!, ...existingColWidths.slice(loc.colIndex + 1)]
+    : null;
+  const newTable = schema.nodes["table"]!.create({ ...loc.table.attrs, colWidths }, rows);
   const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
   tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, loc.colIndex))));
   dispatch(tr);
@@ -476,12 +493,37 @@ export function deleteColumn(state: EditorState, dispatch: (tr: Transaction) => 
     });
     rows.push(schema.nodes["table_row"]!.create(null, cells));
   });
-  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  // See addColumnAfter — keep colWidths in sync (or leave it null) the same way.
+  const existingColWidths = loc.table.attrs["colWidths"] as number[] | null;
+  const colWidths = existingColWidths ? existingColWidths.filter((_, i) => i !== loc.colIndex) : null;
+  const newTable = schema.nodes["table"]!.create({ ...loc.table.attrs, colWidths }, rows);
   const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
   const targetCol = Math.min(loc.colIndex, colCount - 2);
   tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, targetCol))));
   dispatch(tr);
   return true;
+}
+
+/**
+ * Sets a table's per-column widths (see the `colWidths` schema attr) —
+ * used by the column-resize drag in main.ts. Takes an explicit `tablePos`
+ * rather than reading it off the current selection, since a resize drag
+ * isn't necessarily preceded by clicking into a cell. Only re-anchors the
+ * selection (via the same `posInCell` idiom every other table-mutating
+ * command uses) when the CURRENT selection was actually inside this table —
+ * otherwise leaves it untouched, since an unrelated selection elsewhere in
+ * the doc is unaffected by this table's own node being rebuilt.
+ */
+export function setColumnWidths(state: EditorState, dispatch: (tr: Transaction) => void, tablePos: number, colWidths: number[]): void {
+  const table = state.doc.nodeAt(tablePos);
+  if (!table || table.type !== schema.nodes["table"]) return;
+  const newTable = table.type.create({ ...table.attrs, colWidths }, table.content);
+  const tr = state.tr.replaceWith(tablePos, tablePos + table.nodeSize, newTable);
+  const loc = findTableLocation(state);
+  if (loc && loc.tablePos === tablePos) {
+    tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(tablePos, newTable, loc.rowIndex, loc.colIndex))));
+  }
+  dispatch(tr);
 }
 
 /** { rows, cols } of the table at the selection, or null outside a table — toolbar-state reader, mirrors `headingLevelAt`. */

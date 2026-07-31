@@ -1,4 +1,12 @@
-import { createLayoutCache, layoutDocument, loadFont, type DisplayList, type FontSet, type LoadedFont } from "@blank-sheet/doc-core";
+import {
+  createLayoutCache,
+  layoutDocument,
+  loadFont,
+  MIN_TABLE_COLUMN_WIDTH_PT,
+  type DisplayList,
+  type FontSet,
+  type LoadedFont,
+} from "@blank-sheet/doc-core";
 import type { EditorState, Transaction } from "prosemirror-state";
 import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
@@ -19,6 +27,7 @@ import {
   isMarkActive,
   lineHeightAt,
   paragraphRangeAt,
+  setColumnWidths,
   setLineHeight,
   setSelectionAt,
   toggleHeading,
@@ -29,7 +38,7 @@ import {
 import { setupInput, type EditorController } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
-import { hitTestPoint } from "./editor/hitTest.js";
+import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
 import { PageScheduler } from "./pageScheduler.js";
@@ -189,23 +198,47 @@ function render(): void {
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
 }
 
-interface PointerHit {
+interface PageRelativePoint {
   pageIndex: number;
   xPt: number;
   yPt: number;
+}
+
+/** Page-relative point (in points) for a mouse event over any `.page-wrapper` — the shared geometry step behind both text hit-testing (`handlePointer`) and column-resize hit-testing (`findColumnResizeTarget`), which need the same point but not the same downstream lookup. */
+function pageRelativePoint(e: MouseEvent): PageRelativePoint | null {
+  const el = (e.target as HTMLElement).closest(".page-wrapper") as HTMLDivElement | null;
+  if (!el || !currentDisplayList) return null;
+  const pageIndex = Number(el.dataset.pageIndex);
+  const rect = el.getBoundingClientRect();
+  return { pageIndex, xPt: (e.clientX - rect.left) / CSS_PX_PER_PT, yPt: (e.clientY - rect.top) / CSS_PX_PER_PT };
+}
+
+interface PointerHit extends PageRelativePoint {
   pos: number;
 }
 
 /** Returns the page-relative point alongside the resolved doc position — one hit-test now serves both the caller's own selection logic and the recorder's `pointerdown`/`pointermove` entries, instead of computing the point twice. */
 function handlePointer(e: MouseEvent): PointerHit | null {
-  const el = (e.target as HTMLElement).closest(".page-wrapper") as HTMLDivElement | null;
-  if (!el || !currentDisplayList) return null;
-  const pageIndex = Number(el.dataset.pageIndex);
-  const rect = el.getBoundingClientRect();
-  const xPt = (e.clientX - rect.left) / CSS_PX_PER_PT;
-  const yPt = (e.clientY - rect.top) / CSS_PX_PER_PT;
-  const pos = hitTestPoint(currentDisplayList, pageIndex, xPt, yPt);
-  return { pageIndex, xPt, yPt, pos };
+  const p = pageRelativePoint(e);
+  if (!p || !currentDisplayList) return null;
+  const pos = hitTestPoint(currentDisplayList, p.pageIndex, p.xPt, p.yPt);
+  return { ...p, pos };
+}
+
+/**
+ * Adjusts `startColWidths[colIndex]`/`[colIndex + 1]` by `deltaXPt` (growing
+ * one, shrinking the other by the same amount — the table's total width
+ * never changes), clamped so neither side goes below
+ * `MIN_TABLE_COLUMN_WIDTH_PT`.
+ */
+function clampColumnResize(startColWidths: number[], colIndex: number, deltaXPt: number): number[] {
+  const left = startColWidths[colIndex]!;
+  const right = startColWidths[colIndex + 1]!;
+  const clampedDelta = Math.max(MIN_TABLE_COLUMN_WIDTH_PT - left, Math.min(right - MIN_TABLE_COLUMN_WIDTH_PT, deltaXPt));
+  const result = [...startColWidths];
+  result[colIndex] = left + clampedDelta;
+  result[colIndex + 1] = right - clampedDelta;
+  return result;
 }
 
 async function main(): Promise<void> {
@@ -328,7 +361,38 @@ async function main(): Promise<void> {
   };
 
   let dragAnchor: number | null = null;
+  // Shared with the hover-cursor listener below, so it doesn't fight an
+  // in-progress drag's own cursor/listener state.
+  let isDragging = false;
+
   pagesEl.addEventListener("mousedown", (e) => {
+    const point = pageRelativePoint(e);
+    const resizeTarget = point && currentDisplayList ? findColumnResizeTarget(currentDisplayList, editorState.doc, point.pageIndex, point.xPt, point.yPt) : null;
+    if (point && resizeTarget) {
+      e.preventDefault();
+      controller.focus();
+      recorder.recordPointerDown(point.pageIndex, point.xPt, point.yPt, e.detail);
+      isDragging = true;
+      const { tablePos, colIndex, startColWidths } = resizeTarget;
+      const startXPt = point.xPt;
+
+      const onMove = (ev: MouseEvent): void => {
+        const p = pageRelativePoint(ev);
+        if (p === null) return;
+        recorder.recordPointerMove(p.pageIndex, p.xPt, p.yPt);
+        const newColWidths = clampColumnResize(startColWidths, colIndex, p.xPt - startXPt);
+        setColumnWidths(editorState, dispatch, tablePos, newColWidths);
+      };
+      const onUp = (): void => {
+        isDragging = false;
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+      return;
+    }
+
     const hit = handlePointer(e);
     if (hit === null) return;
     e.preventDefault();
@@ -353,6 +417,7 @@ async function main(): Promise<void> {
     }
 
     dragAnchor = pos;
+    isDragging = true;
     dispatch(setSelectionAt(editorState, pos, pos));
 
     const onMove = (ev: MouseEvent): void => {
@@ -365,11 +430,25 @@ async function main(): Promise<void> {
     };
     const onUp = (): void => {
       dragAnchor = null;
+      isDragging = false;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
+  });
+
+  // Sets the cursor directly on the hovered canvas (an inline style, so it
+  // overrides that canvas's own CSS `cursor: text` rule) rather than on
+  // `pagesEl` — a cursor set on an ancestor has no visible effect once a
+  // descendant declares its own `cursor`, which `canvas.page` does.
+  pagesEl.addEventListener("mousemove", (e) => {
+    if (isDragging) return;
+    const canvasEl = e.target instanceof HTMLCanvasElement ? e.target : null;
+    if (!canvasEl) return;
+    const point = pageRelativePoint(e);
+    const target = point && currentDisplayList ? findColumnResizeTarget(currentDisplayList, editorState.doc, point.pageIndex, point.xPt, point.yPt) : null;
+    canvasEl.style.cursor = target ? "col-resize" : "";
   });
 
   cancelBtn.onclick = () => {

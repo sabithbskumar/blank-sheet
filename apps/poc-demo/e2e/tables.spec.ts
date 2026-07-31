@@ -406,3 +406,160 @@ test("T11: right after Insert Table, the cursor is already in the first cell —
   const firstCellParas = table.content[0]!.content[0]!.content;
   expect(firstCellParas[0]!.content?.[0]?.text, "typed text landed in the (0, 0) cell").toBe("HELLO");
 });
+
+// Must match layout.ts's exported MIN_TABLE_COLUMN_WIDTH_PT — not imported
+// directly (this file follows the existing convention elsewhere of
+// hardcoding layout constants with a comment, e.g. cellCenterPx above,
+// rather than reaching into doc-core from an e2e spec).
+const MIN_TABLE_COLUMN_WIDTH_PT = 30;
+
+/** Page-relative pixel point for the boundary between col0/col1 of a fresh, un-resized 3x3 table, vertically inside row 0. */
+async function boundaryPoint(page: import("@playwright/test").Page): Promise<{ x: number; y: number }> {
+  const wrapper = page.locator(".page-wrapper").nth(0);
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper[0] has no bounding box");
+  const PT_TO_PX = 96 / 72;
+  const contentWidthPt = 595.28 - 72 * 2;
+  const colWidthPt = contentWidthPt / 3;
+  const boundaryXPt = 72 + colWidthPt;
+  const yPt = 72 + 16;
+  return { x: box.x + boundaryXPt * PT_TO_PX, y: box.y + yPt * PT_TO_PX };
+}
+
+test("T12: dragging a column boundary resizes the two adjacent columns and keeps the table's total width fixed", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  const { x, y } = await boundaryPoint(page);
+  const PT_TO_PX = 96 / 72;
+
+  // Hovering near the boundary shows a resize cursor — the only
+  // discoverability affordance for this feature (no drag handle is drawn).
+  await page.mouse.move(x, y);
+  await page.waitForTimeout(80);
+  const cursor = await page.evaluate(() => (document.querySelector("canvas.page") as HTMLElement | null)?.style.cursor);
+  expect(cursor, "hovering a column boundary shows a col-resize cursor").toBe("col-resize");
+
+  await page.mouse.down();
+  await page.mouse.move(x + 40 * PT_TO_PX, y, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
+  const colWidths = table.attrs?.colWidths;
+  expect(colWidths, "colWidths is now a concrete 3-entry array").toHaveLength(3);
+  const [c0, c1, c2] = colWidths!;
+  // A fresh, never-resized 3-column table starts every column at an equal
+  // split: contentWidthPt (451.28) / 3.
+  expect(c0! - 150.42666666666665, "col0 grew by ~40pt").toBeCloseTo(40, -1);
+  expect(c1! - 150.42666666666665, "col1 shrank by the same ~40pt").toBeCloseTo(-40, -1);
+  expect(c2, "col2 (not adjacent to the dragged boundary) is untouched").toBeCloseTo(150.42666666666665, 5);
+});
+
+test("T13: dragging a column boundary far past the limit clamps both sides at MIN_TABLE_COLUMN_WIDTH_PT instead of going negative", async ({
+  page,
+}) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  const { x, y } = await boundaryPoint(page);
+  const PT_TO_PX = 96 / 72;
+
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  // Drag far past col1's own width (~110pt) — should clamp, not crash or
+  // produce a negative/zero column width.
+  await page.mouse.move(x + 500 * PT_TO_PX, y, { steps: 8 });
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
+  const colWidths = table.attrs?.colWidths!;
+  expect(colWidths[1], "col1 clamped at the minimum instead of going negative").toBeCloseTo(MIN_TABLE_COLUMN_WIDTH_PT, 5);
+  // A fresh, never-resized 3-column table starts every column at an equal
+  // split: contentWidthPt (451.28) / 3.
+  expect(colWidths[0]! + colWidths[1]!, "the two adjacent columns still sum to their original combined width").toBeCloseTo(
+    150.42666666666665 * 2,
+    5,
+  );
+});
+
+test("T14: Add Column / Delete Column keep colWidths in sync with an already-resized table", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+
+  const { x, y } = await boundaryPoint(page);
+  const PT_TO_PX = 96 / 72;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(x + 40 * PT_TO_PX, y, { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(150);
+
+  let dump = await dumpDoc(page);
+  let table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
+  const resizedWidths = table.attrs!.colWidths!;
+  expect(resizedWidths).toHaveLength(3);
+
+  await clickCell(page, 0, 0);
+  await page.locator("#addColumnBtn").click();
+  await page.waitForTimeout(150);
+
+  dump = await dumpDoc(page);
+  table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
+  const afterAdd = table.attrs!.colWidths!;
+  expect(afterAdd, "colWidths grew to 4 entries, staying in sync with the new column").toHaveLength(4);
+  expect(afterAdd[0], "the new column (inserted after col0) duplicates col0's width").toBe(afterAdd[1]);
+  expect(afterAdd[0], "col0 itself is unchanged by the insert").toBe(resizedWidths[0]);
+  expect(afterAdd[2], "the original col1 shifted right but kept its width").toBe(resizedWidths[1]);
+  expect(afterAdd[3], "the original col2 shifted right but kept its width").toBe(resizedWidths[2]);
+
+  await page.locator("#deleteColumnBtn").click();
+  await page.waitForTimeout(150);
+
+  dump = await dumpDoc(page);
+  table = dump.finalDoc.content[0] as { attrs?: { colWidths?: number[] } };
+  const afterDelete = table.attrs!.colWidths!;
+  expect(afterDelete, "back to 3 entries after Delete Column").toEqual(resizedWidths);
+});
+
+test("T15: hovering a column boundary inside an oversized row's overflow page still shows a resize cursor (regression)", async ({ page }) => {
+  // Regression test for a real bug: emitOversizedRow (layout.ts) left
+  // `cellBounds` undefined on every glyph it emits, so a column boundary
+  // that only appears on an oversized row's continuation page (rather than
+  // the row's first/normal page) had no geometry for findColumnResizeTarget
+  // to hit-test against — hovering it silently did nothing. Fixed by
+  // giving each page-segment its own per-column cellBounds objects, with
+  // their height patched in once the segment's actual height is known
+  // (after it finishes packing lines).
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+
+  const longText = Array.from({ length: 60 }, (_, i) => `line ${i} of some reasonably long filler text to force wrapping`).join(" ");
+  await dispatchClipboard(page, "paste", { "text/plain": longText });
+  await page.waitForTimeout(400);
+
+  const wrapper2 = page.locator(".page-wrapper").nth(1);
+  await wrapper2.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box2 = await wrapper2.boundingBox();
+  if (!box2) throw new Error("page-wrapper[1] has no bounding box");
+
+  const PT_TO_PX = 96 / 72;
+  const contentWidthPt = 595.28 - 72 * 2;
+  const colWidthPt = contentWidthPt / 3;
+  const boundaryXPt = 72 + colWidthPt;
+  const yPt = 72 + 16;
+  await page.mouse.move(box2.x + boundaryXPt * PT_TO_PX, box2.y + yPt * PT_TO_PX);
+  await page.waitForTimeout(100);
+
+  const cursor = await page.evaluate(() => (document.querySelectorAll("canvas.page")[1] as HTMLElement | undefined)?.style.cursor);
+  expect(cursor, "a resize cursor shows on page 2, inside the oversized row's own continuation").toBe("col-resize");
+});
