@@ -454,9 +454,13 @@ export function layoutDocument(
       counter += 1;
 
       // Schema guarantees list_item content is "paragraph block*".
+      // itemContentStart is the list_item's OWN content start, i.e. the
+      // leading paragraph's opening boundary — its content start is one
+      // further in, same as every other node-to-child content-start step
+      // elsewhere in this file (parentContentStart + offset + 1).
       const leadingParagraph = item.firstChild;
       if (leadingParagraph) {
-        emitParagraph(leadingParagraph, itemContentStart, itemDepth, markerText);
+        emitParagraph(leadingParagraph, itemContentStart + 1, itemDepth, markerText);
         cursorY += style.paragraphSpacingPt;
       }
 
