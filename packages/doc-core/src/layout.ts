@@ -71,6 +71,15 @@ interface CachedLine {
   subRuns: CachedSubRun[];
 }
 
+/** Per-line font/spacing metrics for one paragraph or heading — see `computeLineMetrics`. */
+interface LineMetrics {
+  fontSizePt: number;
+  lineHeightPt: number;
+  extraLeadingPt: number;
+  ascenderPt: number;
+  forceBold: boolean;
+}
+
 /** Shared, never-mutated placeholder for a blank line's glyph array — avoids allocating a fresh empty array on every render. */
 const EMPTY_GLYPHS: readonly PositionedGlyph[] = [];
 
@@ -355,32 +364,13 @@ export function layoutDocument(
   }
 
   /**
-   * Lays out one paragraph's lines at `depth`, optionally attaching a list
-   * marker (bullet/number) to its first line. `marker` is non-null only
-   * when this paragraph is a list_item's own leading paragraph. `level`
-   * (0 = plain paragraph, 1-6 = heading) selects per-block font metrics —
-   * headings are top-level only, so `level` and `marker` are never both
-   * non-default at once.
-   *
-   * `override` is set only when called from `layoutTable` (see below): it
-   * replaces the depth-derived width/origin with the calling cell's own
-   * column width/x, replaces the shared page `cursorY` with a per-cell
-   * running Y the caller manages itself (table row layout makes its own,
-   * whole-row pagination decision before any cell is emitted, so per-line
-   * `flushPage` here would be wrong), and — when `measureOnly` is set —
-   * skips pushing any items at all, used by `layoutTable`'s first pass to
-   * learn a cell's content height (shape-cache hit, so this costs nothing
-   * extra on the second, real pass). Returns the total height consumed, so
-   * `layoutTable` can measure/stack multiple paragraphs within one cell.
+   * Extracts a paragraph/heading node's per-line font/spacing metrics —
+   * shared by `emitParagraph`'s normal path and `emitOversizedRow`'s
+   * line-by-line fallback, so both compute identical metrics from identical
+   * inputs rather than risking two independently-maintained formulas
+   * drifting apart.
    */
-  function emitParagraph(
-    node: PMNode,
-    contentStart: number,
-    depth: number,
-    marker: string | null,
-    level: number,
-    override?: { originX: number; startY: number; widthPt: number; cellBounds?: GlyphRunItem["cellBounds"]; measureOnly: boolean },
-  ): number {
+  function computeLineMetrics(node: PMNode, level: number): LineMetrics {
     const isHeading = level > 0;
     const fontSizePt = isHeading ? (HEADING_FONT_SIZES[level] ?? style.fontSizePt) : style.fontSizePt;
     const forceBold = isHeading;
@@ -412,9 +402,124 @@ export function layoutDocument(
     // a single baseline, matching real typesetting, regardless of per-glyph
     // font metrics.
     const ascenderPt = fontSet.regular.ascender * (fontSizePt / fontSet.regular.unitsPerEm);
+    return { fontSizePt, lineHeightPt, extraLeadingPt, ascenderPt, forceBold };
+  }
+
+  /**
+   * Pushes one cached line's glyph run(s) (plus an optional list marker on
+   * its first line) into `items` at an already-computed baseline `originY`.
+   * Extracted out of `emitParagraph` so `emitOversizedRow` can push lines
+   * one at a time, interleaved across several cells, using the exact same
+   * item-shape logic instead of a second hand-maintained copy.
+   */
+  function pushLineItems(
+    line: CachedLine,
+    contentStart: number,
+    lineIndex: number,
+    originXAtDepth: number,
+    originY: number,
+    metrics: LineMetrics,
+    marker: string | null,
+    depth: number,
+    cellBounds: GlyphRunItem["cellBounds"] | undefined,
+  ): void {
+    const { fontSizePt, lineHeightPt, forceBold } = metrics;
+    if (line.subRuns.length === 0) {
+      // Empty line (empty paragraph) — still needs an anchor run so
+      // hit-testing/caret placement has somewhere to land.
+      const font = forceBold ? pickFont(fontSet, true, false) : fontSet.regular;
+      items.push({
+        type: "glyphs",
+        originX: originXAtDepth,
+        originY,
+        fontId: font.id,
+        fontSizePt,
+        lineHeightPt,
+        color: style.color,
+        glyphs: EMPTY_GLYPHS as PositionedGlyph[],
+        docPosStart: contentStart + line.charStart,
+        docPosEnd: contentStart + line.charEnd,
+        cellBounds,
+      });
+    } else {
+      for (const subRun of line.subRuns) {
+        items.push({
+          type: "glyphs",
+          originX: originXAtDepth,
+          originY,
+          fontId: subRun.fontId,
+          fontSizePt,
+          lineHeightPt,
+          color: style.color,
+          // Reused by reference, unmodified — the entire point of caching
+          // clusterOffset instead of an absolute docPos. Zero per-glyph
+          // allocation on a shape-cache hit.
+          glyphs: subRun.glyphs,
+          docPosStart: contentStart + subRun.charStart,
+          docPosEnd: contentStart + subRun.charEnd,
+          cellBounds,
+        });
+      }
+    }
+
+    // Pushed AFTER this line's own item(s), deliberately: on an EMPTY
+    // list item, this marker and the empty-line anchor run above share
+    // the identical zero-width [contentStart, contentStart) doc range.
+    // findRunContaining's exact-docPosEnd fallback pass is first-match-
+    // wins, so emitting the marker second lets the real per-line item
+    // (with the correct, indented originX) win that tie — the caret on
+    // an empty list item lands after the bullet, not on top of it. When
+    // the line is non-empty, order doesn't matter: its non-empty range
+    // always wins outright in findRunContaining's first (half-open) pass.
+    if (marker !== null && lineIndex === 0) {
+      const font = pickFont(fontSet, false, false);
+      items.push({
+        type: "glyphs",
+        originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
+        originY,
+        fontId: font.id,
+        fontSizePt,
+        lineHeightPt,
+        color: style.color,
+        glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
+        docPosStart: contentStart,
+        docPosEnd: contentStart,
+      });
+    }
+  }
+
+  /**
+   * Lays out one paragraph's lines at `depth`, optionally attaching a list
+   * marker (bullet/number) to its first line. `marker` is non-null only
+   * when this paragraph is a list_item's own leading paragraph. `level`
+   * (0 = plain paragraph, 1-6 = heading) selects per-block font metrics —
+   * headings are top-level only, so `level` and `marker` are never both
+   * non-default at once.
+   *
+   * `override` is set only when called from `layoutTable` (see below): it
+   * replaces the depth-derived width/origin with the calling cell's own
+   * column width/x, replaces the shared page `cursorY` with a per-cell
+   * running Y the caller manages itself (table row layout makes its own,
+   * whole-row pagination decision before any cell is emitted, so per-line
+   * `flushPage` here would be wrong), and — when `measureOnly` is set —
+   * skips pushing any items at all, used by `layoutTable`'s first pass to
+   * learn a cell's content height (shape-cache hit, so this costs nothing
+   * extra on the second, real pass). Returns the total height consumed, so
+   * `layoutTable` can measure/stack multiple paragraphs within one cell.
+   */
+  function emitParagraph(
+    node: PMNode,
+    contentStart: number,
+    depth: number,
+    marker: string | null,
+    level: number,
+    override?: { originX: number; startY: number; widthPt: number; cellBounds?: GlyphRunItem["cellBounds"]; measureOnly: boolean },
+  ): number {
+    const metrics = computeLineMetrics(node, level);
+    const { lineHeightPt, extraLeadingPt, ascenderPt, forceBold } = metrics;
     const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth;
     const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth;
-    const cachedLines = getCachedLines(node, depth, widthAtDepth, fontSizePt, forceBold);
+    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold);
     let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
@@ -431,68 +536,7 @@ export function layoutDocument(
       const originY = y + extraLeadingPt / 2 + ascenderPt;
 
       if (!override?.measureOnly) {
-        if (line.subRuns.length === 0) {
-          // Empty line (empty paragraph) — still needs an anchor run so
-          // hit-testing/caret placement has somewhere to land.
-          const font = forceBold ? pickFont(fontSet, true, false) : fontSet.regular;
-          items.push({
-            type: "glyphs",
-            originX: originXAtDepth,
-            originY,
-            fontId: font.id,
-            fontSizePt,
-            lineHeightPt,
-            color: style.color,
-            glyphs: EMPTY_GLYPHS as PositionedGlyph[],
-            docPosStart: contentStart + line.charStart,
-            docPosEnd: contentStart + line.charEnd,
-            cellBounds: override?.cellBounds,
-          });
-        } else {
-          for (const subRun of line.subRuns) {
-            items.push({
-              type: "glyphs",
-              originX: originXAtDepth,
-              originY,
-              fontId: subRun.fontId,
-              fontSizePt,
-              lineHeightPt,
-              color: style.color,
-              // Reused by reference, unmodified — the entire point of caching
-              // clusterOffset instead of an absolute docPos. Zero per-glyph
-              // allocation on a shape-cache hit.
-              glyphs: subRun.glyphs,
-              docPosStart: contentStart + subRun.charStart,
-              docPosEnd: contentStart + subRun.charEnd,
-              cellBounds: override?.cellBounds,
-            });
-          }
-        }
-
-        // Pushed AFTER this line's own item(s), deliberately: on an EMPTY
-        // list item, this marker and the empty-line anchor run above share
-        // the identical zero-width [contentStart, contentStart) doc range.
-        // findRunContaining's exact-docPosEnd fallback pass is first-match-
-        // wins, so emitting the marker second lets the real per-line item
-        // (with the correct, indented originX) win that tie — the caret on
-        // an empty list item lands after the bullet, not on top of it. When
-        // the line is non-empty, order doesn't matter: its non-empty range
-        // always wins outright in findRunContaining's first (half-open) pass.
-        if (marker !== null && lineIndex === 0) {
-          const font = pickFont(fontSet, false, false);
-          items.push({
-            type: "glyphs",
-            originX: style.margin.left + INDENT_PT * (depth - 1) + MARKER_GAP_PT,
-            originY,
-            fontId: font.id,
-            fontSizePt,
-            lineHeightPt,
-            color: style.color,
-            glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
-            docPosStart: contentStart,
-            docPosEnd: contentStart,
-          });
-        }
+        pushLineItems(line, contentStart, lineIndex, originXAtDepth, originY, metrics, marker, depth, override?.cellBounds);
       }
 
       consumed += lineHeightPt;
@@ -558,12 +602,14 @@ export function layoutDocument(
   /**
    * Pushes thin filled RectItems for one row's grid lines: a top border
    * spanning the table's full width, a vertical separator at each column
-   * boundary spanning just this row's height, and (only for the table's
-   * last row) one more horizontal strip along the bottom. Called once per
-   * row from inside layoutTable's per-page-aware loop, so a table split
-   * across a page break gets a complete-looking border on each page with no
-   * extra bookkeeping — whichever row starts a new page just redraws its
-   * own top border there.
+   * boundary spanning just this row's height, and — when `isLastRowOnPage`
+   * is set — one more horizontal strip along the bottom. Called once per row
+   * from inside layoutTable's per-page-aware loop; whichever row starts a
+   * new page redraws its own top border there for free, but the bottom
+   * border needs the caller to explicitly say when a row is the last one
+   * landing on its particular page (true final table row, OR immediately
+   * followed by a page break) — otherwise a row that happens to fall right
+   * before a page break renders with no bottom edge at all.
    */
   function emitTableRowGridLines(
     originXAtDepth: number,
@@ -572,12 +618,12 @@ export function layoutDocument(
     rowHeight: number,
     colCount: number,
     colWidth: number,
-    isLastRow: boolean,
+    isLastRowOnPage: boolean,
   ): void {
     const top = style.margin.top + rowTopY;
     const bottom = top + rowHeight;
     items.push({ type: "rect", x: originXAtDepth, y: top, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
-    if (isLastRow) {
+    if (isLastRowOnPage) {
       items.push({ type: "rect", x: originXAtDepth, y: bottom - TABLE_BORDER_PT, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
     }
     for (let col = 0; col <= colCount; col++) {
@@ -587,16 +633,140 @@ export function layoutDocument(
   }
 
   /**
+   * Fallback for a row whose own content is taller than a full page — the
+   * normal "whole row moves to the next page as a unit" rule has no page
+   * that row could ever fit on, so this splits that ONE row (never the
+   * whole table) across as many pages as it needs, line by line, walking
+   * every cell's flattened line-stream in lockstep so every column breaks
+   * at the same page boundary. Always emits at least one line per page
+   * segment (even if that single line alone is taller than a page) so
+   * forward progress is guaranteed and this can never infinite-loop.
+   *
+   * Starts on a fresh page when the current one isn't already empty, to
+   * give the (necessarily multi-page) row the most room possible — an
+   * oversized row sharing a page with prior content would just waste one
+   * of its own page-segments on whatever little space is left.
+   *
+   * Every segment except the last is immediately followed by a forced
+   * `flushPage`, so it's always alone on its own page and always gets a
+   * bottom border. The last segment is the only one where a following row
+   * might still land on the same page — `nextRowHeight` (the table's
+   * already-measured next row, or null past the table's last row) lets it
+   * apply the same lookahead `layoutTable` uses for ordinary rows.
+   */
+  function emitOversizedRow(
+    row: PMNode,
+    rowContentStart: number,
+    originXAtDepth: number,
+    widthAtDepth: number,
+    colWidth: number,
+    colCount: number,
+    depth: number,
+    isLastTableRow: boolean,
+    nextRowHeight: number | null,
+  ): void {
+    if (cursorY > 0) flushPage();
+
+    interface FlatLine {
+      contentStart: number;
+      line: CachedLine;
+      lineIndex: number;
+      metrics: LineMetrics;
+      gapAfterPt: number;
+    }
+
+    const cellStreams: FlatLine[][] = [];
+    const cellXs: number[] = [];
+    row.forEach((cell, cellOffset, colIndex) => {
+      const cellContentStart = rowContentStart + cellOffset + 1;
+      const stream: FlatLine[] = [];
+      cell.forEach((para, paraOffset) => {
+        const paraContentStart = cellContentStart + paraOffset + 1;
+        const metrics = computeLineMetrics(para, 0);
+        const cachedLines = getCachedLines(para, depth, colWidth, metrics.fontSizePt, metrics.forceBold);
+        cachedLines.forEach((line, lineIndex) => {
+          stream.push({
+            contentStart: paraContentStart,
+            line,
+            lineIndex,
+            metrics,
+            gapAfterPt: lineIndex === cachedLines.length - 1 ? style.paragraphSpacingPt : 0,
+          });
+        });
+      });
+      cellStreams.push(stream);
+      cellXs.push(originXAtDepth + colIndex * (colWidth + CELL_PADDING_PT * 2) + CELL_PADDING_PT);
+    });
+
+    const cursors: number[] = cellStreams.map(() => 0);
+    const allExhausted = () => cellStreams.every((stream, i) => cursors[i]! >= stream.length);
+
+    while (!allExhausted()) {
+      const rowTopY = cursorY;
+      let segY = CELL_PADDING_PT;
+
+      for (;;) {
+        let maxStep = 0;
+        let anyRemaining = false;
+        for (let c = 0; c < cellStreams.length; c++) {
+          const stream = cellStreams[c]!;
+          const idx = cursors[c]!;
+          if (idx >= stream.length) continue;
+          anyRemaining = true;
+          const step = stream[idx]!.metrics.lineHeightPt + stream[idx]!.gapAfterPt;
+          if (step > maxStep) maxStep = step;
+        }
+        if (!anyRemaining) break;
+        // Only allow breaking the segment once at least one line has been
+        // placed — otherwise a single line taller than a full page would
+        // never fit and this would flush pages forever without progress.
+        if (segY > CELL_PADDING_PT && rowTopY + segY + maxStep > contentHeight) break;
+
+        for (let c = 0; c < cellStreams.length; c++) {
+          const stream = cellStreams[c]!;
+          const idx = cursors[c]!;
+          if (idx >= stream.length) continue;
+          const fl = stream[idx]!;
+          const y = style.margin.top + rowTopY + segY;
+          const originY = y + fl.metrics.extraLeadingPt / 2 + fl.metrics.ascenderPt;
+          pushLineItems(fl.line, fl.contentStart, fl.lineIndex, cellXs[c]!, originY, fl.metrics, null, depth, undefined);
+          cursors[c] = idx + 1;
+        }
+        segY += maxStep;
+      }
+
+      const segHeight = segY + CELL_PADDING_PT;
+      const stillMore = !allExhausted();
+      const nextRowFitsHere = !stillMore && nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + segHeight + nextRowHeight <= contentHeight;
+      const isLastRowOnPage = stillMore || isLastTableRow || !nextRowFitsHere;
+      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, segHeight, colCount, colWidth, isLastRowOnPage);
+      cursorY = rowTopY + segHeight;
+
+      if (stillMore) flushPage();
+    }
+  }
+
+  /**
    * Two-pass row layout: every row makes exactly one pagination decision
    * (the whole row moves to the next page if it doesn't fit — rows never
    * split mid-row), which requires knowing the row's height — the max of
    * its cells' independently-wrapped content heights — before any cell is
-   * emitted. Pass 1 shapes every cell's paragraphs at the column width via
+   * emitted. Pass 1 shapes every cell in every row at the column width via
    * emitParagraph's `measureOnly` mode (populates the shape cache, pushes
-   * nothing); pass 2 re-calls emitParagraph for the same nodes/width (a
-   * cache hit, so effectively free) to actually push glyph items at the
-   * now-known row Y. Columns are always equal width — no per-column width
-   * storage or resize in this pass.
+   * nothing) and records every row's height up front — needed not just for
+   * this row's own pagination decision, but to look one row ahead and know
+   * whether THIS row is the last one landing on its page, since a row's
+   * bottom border must be drawn explicitly whenever the next row lands on a
+   * different page (otherwise the table looks visually unclosed at the
+   * bottom of every page but the last). Pass 2 re-calls emitParagraph for
+   * the same nodes/width (a cache hit, so effectively free) to actually
+   * push glyph items at each row's now-known Y. Columns are always equal
+   * width — no per-column width storage or resize in this pass.
+   *
+   * A row whose own content is taller than a full page (`rowHeight >
+   * contentHeight`) has no page it could ever fit on as a unit — that rare
+   * case is delegated to `emitOversizedRow`, which splits just that one
+   * row line-by-line instead.
    */
   function layoutTable(table: PMNode, tableContentStart: number, depth: number): void {
     const widthAtDepth = contentWidth - INDENT_PT * depth;
@@ -606,25 +776,30 @@ export function layoutDocument(
     const colWidth = widthAtDepth / colCount - CELL_PADDING_PT * 2;
     const rowCount = table.childCount;
 
-    table.forEach((row, rowOffset, rowIndex) => {
-      const rowContentStart = tableContentStart + rowOffset + 1;
-
+    const rowHeights: number[] = [];
+    table.forEach((row) => {
       const cellHeights: number[] = [];
-      row.forEach((cell, cellOffset) => {
-        const cellContentStart = rowContentStart + cellOffset + 1;
+      row.forEach((cell) => {
         let h = 0;
-        cell.forEach((para, paraOffset) => {
-          h += emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
-            originX: 0,
-            startY: 0,
-            widthPt: colWidth,
-            measureOnly: true,
-          });
+        cell.forEach((para) => {
+          h += emitParagraph(para, 0, depth, null, 0, { originX: 0, startY: 0, widthPt: colWidth, measureOnly: true });
           h += style.paragraphSpacingPt;
         });
         cellHeights.push(h);
       });
-      const rowHeight = Math.max(...cellHeights) + CELL_PADDING_PT * 2;
+      rowHeights.push(Math.max(...cellHeights) + CELL_PADDING_PT * 2);
+    });
+
+    table.forEach((row, rowOffset, rowIndex) => {
+      const rowContentStart = tableContentStart + rowOffset + 1;
+      const rowHeight = rowHeights[rowIndex]!;
+      const isLastTableRow = rowIndex === rowCount - 1;
+      const nextRowHeight = isLastTableRow ? null : rowHeights[rowIndex + 1]!;
+
+      if (rowHeight > contentHeight) {
+        emitOversizedRow(row, rowContentStart, originXAtDepth, widthAtDepth, colWidth, colCount, depth, isLastTableRow, nextRowHeight);
+        return;
+      }
 
       if (cursorY + rowHeight > contentHeight) flushPage();
       const rowTopY = cursorY;
@@ -653,7 +828,16 @@ export function layoutDocument(
         });
       });
 
-      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colCount, colWidth, rowIndex === rowCount - 1);
+      // The next row's top border doubles as this row's bottom border only
+      // when both land on the same page — so this row needs its own
+      // explicit bottom border whenever it's the last one on its page,
+      // whether that's because it's the table's true final row, or because
+      // the next row won't fit here (including an oversized next row, which
+      // always starts on a fresh page of its own).
+      const nextRowFitsHere = nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + rowHeight + nextRowHeight <= contentHeight;
+      const isLastRowOnPage = isLastTableRow || !nextRowFitsHere;
+
+      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colCount, colWidth, isLastRowOnPage);
       cursorY = rowTopY + rowHeight;
     });
 

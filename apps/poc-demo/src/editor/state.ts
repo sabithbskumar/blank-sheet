@@ -42,7 +42,23 @@ export function deleteBackward(state: EditorState): Transaction | null {
   const { from, to, empty } = state.selection;
   if (!empty) return state.tr.deleteSelection();
   if (from <= 1) return null; // nothing before the start of the document
-  return state.tr.delete(from - 1, to);
+  const tr = state.tr.delete(from - 1, to);
+  // When this delete fully removes an (empty) textblock — the case where
+  // Backspace joins an empty second paragraph in a table cell (or list
+  // item) back into the one before it — the old cursor position was
+  // strictly INSIDE the deleted node, so it no longer resolves to a
+  // textblock at all after mapping: it lands at the block-level boundary
+  // right after the now-merged-into paragraph. `Transaction`'s default
+  // selection mapping resolves an invalid position via `Selection.near`
+  // with a FORWARD bias, which happily walks past the end of the current
+  // cell/list item into whatever textblock comes next — e.g. the next
+  // table cell — teleporting the cursor sideways instead of leaving it at
+  // the join point. Explicitly resolving with a backward bias fixes it:
+  // `from - 1` is untouched by the deletion (everything at/after it in the
+  // OLD doc maps 1:1 in the NEW doc up to that point), so it can be
+  // resolved directly without going through tr.mapping.
+  tr.setSelection(TextSelection.near(tr.doc.resolve(from - 1), -1));
+  return tr;
 }
 
 export function deleteForward(state: EditorState): Transaction | null {

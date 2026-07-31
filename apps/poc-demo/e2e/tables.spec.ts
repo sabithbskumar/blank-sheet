@@ -247,3 +247,81 @@ test("T7: copying a table and pasting it elsewhere round-trips via clipboard HTM
   const occurrences = (text.match(/CELLTEXT/g) || []).length;
   expect(occurrences, "the cell's text exists both in the original table and the pasted copy").toBe(2);
 });
+
+test("T8: a single row taller than a full page is split line-by-line across pages, with no blank page and no dropped content (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: a row's own content height can exceed a
+  // full page's content height (e.g. one cell holds a lot of pasted text).
+  // The MVP's "whole row moves to the next page as a unit" pagination rule
+  // has no page such a row could ever fit on — layout.ts used to flush a
+  // spurious blank page and then still draw the row past the page's pixel
+  // bounds (silently invisible, though intact in the doc). Fixed via
+  // layout.ts's emitOversizedRow, which splits just that one row line by
+  // line, walking every cell's line-stream in lockstep across as many pages
+  // as it needs.
+  const logs: string[] = [];
+  page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
+
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+
+  const longText = Array.from({ length: 60 }, (_, i) => `line ${i} of some reasonably long filler text to force wrapping`).join(" ");
+  await dispatchClipboard(page, "paste", { "text/plain": longText });
+  await page.waitForTimeout(400);
+
+  expect(logs, "no crash while laying out an oversized row").toHaveLength(0);
+
+  const resultText = (await page.locator("#result").textContent()) ?? "";
+  const pageCount = Number(/^(\d+) page\(s\)/.exec(resultText)?.[1]);
+  expect(pageCount, "the oversized row's content forces the document across several pages").toBeGreaterThan(1);
+
+  const text = await getPdfText(page, " ");
+  expect(text, "the start of the pasted text survives").toContain("line 0 of some reasonably long filler text");
+  expect(text, "the end of the pasted text survives — nothing silently clipped off a page").toContain("line 59 of some reasonably long filler text");
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { content: { content: { content: unknown[] }[] }[] };
+  expect(table.content, "still a 3x3 table structurally — only the first cell's content grew").toHaveLength(3);
+  const firstCellParas = table.content[0]!.content[0]!.content;
+  expect(firstCellParas, "the long text is still one single paragraph in the document model").toHaveLength(1);
+});
+
+test("T9: Backspace merging an empty paragraph in a table cell keeps the cursor in that cell instead of jumping to the next one (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: Backspace at the start of a cell's 2nd
+  // (now-empty, after deleting typed text) paragraph merges it back into
+  // the 1st paragraph via a raw tr.delete, which removes the empty
+  // paragraph node entirely. The old cursor position was strictly INSIDE
+  // that now-deleted node, so ProseMirror's default forward-biased
+  // Selection.near mapping walked past the end of the cell into the next
+  // cell's paragraph — typing after Backspace landed in the wrong cell.
+  // Fixed in state.ts's deleteBackward by explicitly re-resolving the
+  // selection with a backward bias after the delete.
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await page.waitForTimeout(150);
+  await clickCell(page, 0, 0);
+
+  await page.keyboard.type("hello");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("world");
+  await page.waitForTimeout(60);
+  for (let i = 0; i < 5; i++) await page.keyboard.press("Backspace"); // delete "world", back to an empty 2nd paragraph
+  await page.waitForTimeout(60);
+  await page.keyboard.press("Backspace"); // merge the empty 2nd paragraph back into "hello"
+  await page.waitForTimeout(60);
+  await page.keyboard.type("X");
+  await page.waitForTimeout(100);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as { content: { content: { content: { content?: { text: string }[] }[] }[] }[] };
+  const firstCellParas = table.content[0]!.content[0]!.content;
+  expect(firstCellParas, "the merge collapsed back to a single paragraph in the cell").toHaveLength(1);
+  expect(firstCellParas[0]!.content?.[0]?.text, "the cursor stayed in the same cell — X was appended to helloX").toBe("helloX");
+  const secondCellParas = table.content[0]!.content[1]!.content;
+  expect(secondCellParas[0]!.content ?? [], "the next cell over stayed untouched").toHaveLength(0);
+});
