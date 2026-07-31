@@ -47,7 +47,7 @@ export function setupInput(
   getState: () => EditorState,
   getDisplayList: () => DisplayList,
   getPageStyle: () => LineHeightStyle,
-  rawDispatch: (tr: Transaction) => void,
+  rawDispatch: (tr: Transaction, opts?: { scrollCaret?: boolean }) => void,
 ): EditorController {
   const textarea = document.createElement("textarea");
   textarea.setAttribute("aria-hidden", "true");
@@ -85,7 +85,10 @@ export function setupInput(
   }
 
   function dispatch(tr: Transaction): void {
-    rawDispatch(tr);
+    // Every dispatch through this module is keyboard/IME/paste-driven —
+    // unlike main.ts's own mouse-selection dispatches, always safe (in fact
+    // desirable) to keep the caret on screen for.
+    rawDispatch(tr, { scrollCaret: true });
     syncTextareaSelection();
   }
 

@@ -52,6 +52,17 @@ export async function clickAt(
   opts?: Parameters<Page["mouse"]["click"]>[2],
 ): Promise<void> {
   const wrapper = page.locator(".page-wrapper").nth(pageIndex);
+  // A prior action (e.g. Ctrl+A or Ctrl+End on a long doc) may have
+  // scrolled this page out of the viewport — a real mouse click can't
+  // land on something you can't see, so scroll it back into view first,
+  // same as a real user would, before computing coordinates from its
+  // bounding box. `block: "start"` (not scrollIntoViewIfNeeded's default
+  // "nearest" semantics) matters here: a page-wrapper is far taller than
+  // the viewport, so "nearest" is satisfied by showing just its bottom
+  // edge, which can leave a small (xOffset, yOffset) still scrolled off
+  // above the top of the screen — forcing its own top edge to the
+  // viewport's top guarantees any reasonable offset within it is visible.
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
   const box = await wrapper.boundingBox();
   if (!box) throw new Error(`page-wrapper[${pageIndex}] has no bounding box`);
   await page.mouse.click(box.x + xOffset, box.y + yOffset, opts);

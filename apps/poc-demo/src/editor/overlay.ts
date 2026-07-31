@@ -60,4 +60,32 @@ export class EditorOverlay {
       this.caretEl.style.display = "none";
     }
   }
+
+  /**
+   * Keeps the caret on screen through an edit that moves it off the
+   * current viewport — arrow-key navigation past the fold, Enter/typing
+   * that wraps onto a new page, paste, undo/redo. "nearest" (not "center")
+   * only scrolls the minimum needed, matching how real editors behave, and
+   * is a no-op when the caret is already visible.
+   *
+   * Deliberately NOT called unconditionally from `render()`: a mouse click
+   * already tells you exactly where the user is looking, so it never needs
+   * to scroll — and calling this synchronously inside a mousedown handler
+   * is actively harmful, not just unnecessary. `pagesEl`'s mousedown
+   * handler (main.ts) dispatches a selection change and thus re-renders
+   * *before* the browser's mouseup/click has finished; if that render
+   * scrolls the page, the fixed on-screen coordinates the OS/browser still
+   * has queued for mouseup now land over different content, which can
+   * blur focus off the hidden textarea entirely (confirmed via a real
+   * repro: a click right after a document-spanning Ctrl+A selection
+   * scrolled the caret's target page into view mid-mousedown, and the
+   * subsequent mouseup landed on `<body>` instead, silently dropping all
+   * keyboard input until the next click). Callers opt in per dispatch
+   * instead — see input.ts's `dispatch`, used for every keyboard-driven
+   * action, versus main.ts's own `dispatch`, used for mouse selection and
+   * toolbar clicks, which never opts in.
+   */
+  scrollCaretIntoView(): void {
+    if (this.caretEl.isConnected) this.caretEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
 }

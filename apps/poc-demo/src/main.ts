@@ -101,9 +101,15 @@ function setBusy(busy: boolean): void {
 // selection changes to be copy-reliable.
 let editorController: EditorController | null = null;
 
-function dispatch(tr: Transaction): void {
+// `scrollCaret` defaults to false: this function backs both mouse-driven
+// selection/toolbar dispatches (called directly, below) and every
+// keyboard-driven dispatch (via the `rawDispatch` passed into setupInput,
+// which opts in explicitly) — see EditorOverlay.scrollCaretIntoView's own
+// comment for why mouse-driven dispatches must never opt in.
+function dispatch(tr: Transaction, opts?: { scrollCaret?: boolean }): void {
   editorState = editorState.apply(tr);
   render();
+  if (opts?.scrollCaret) overlay.scrollCaretIntoView();
   editorController?.syncSelection();
 }
 

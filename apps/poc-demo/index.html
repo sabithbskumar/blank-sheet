@@ -73,6 +73,9 @@
         background: #1a56db;
         animation: caret-blink 1s step-end infinite;
         pointer-events: none;
+        /* Comfortable breathing room when scrollIntoView brings the caret
+           back on screen, instead of snapping it to the exact viewport edge. */
+        scroll-margin: 80px;
       }
       .editor-selection {
         position: absolute;

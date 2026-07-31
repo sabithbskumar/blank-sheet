@@ -169,7 +169,16 @@ export class PageScheduler {
     if (!wrapper) return;
     const canvas = createPageCanvas(page, fonts, this.onScreenPxPerPt);
     this.sizeCanvas(canvas, page);
-    wrapper.replaceChildren(canvas);
+    // Swap only the canvas, not every child — a wrapper can also hold the
+    // caret/selection overlay divs (editor/overlay.ts), which get appended
+    // there whenever the editing surface currently sits on this page.
+    // replaceChildren(canvas) would silently delete them if a repaint lands
+    // here while they're present (e.g. scrollIntoView bringing an
+    // off-screen, still-stale page into view mid-render triggers exactly
+    // this via the IntersectionObserver below).
+    const oldCanvas = wrapper.querySelector("canvas");
+    if (oldCanvas) oldCanvas.replaceWith(canvas);
+    else wrapper.appendChild(canvas);
     this.stalePages.delete(page.pageIndex);
   }
 
