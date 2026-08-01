@@ -246,7 +246,17 @@ function walkHtml(root: Node): HtmlBlock[] {
   }
 
   for (const child of Array.from(root.childNodes)) visit(child, false, false, null, 0);
-  return blocks.filter((b, i) => b.kind !== "paragraph" || b.runs.length > 0 || i === 0);
+  // `blocks` always starts pre-seeded with one empty paragraph placeholder
+  // (so `currentRuns()` always has somewhere to push text before the first
+  // real paragraph break is seen) — dropped here like any other empty
+  // paragraph unless it's the ONLY block collected, which is what actually
+  // marks genuinely empty content (e.g. an all-whitespace clipboard
+  // payload). Keeping it unconditionally (the previous `i === 0` special
+  // case) meant HTML starting with a <table>/<ul>/<ol> — content that never
+  // touches `currentRuns()` at all — parsed with a phantom empty paragraph
+  // in front of it every time.
+  const real = blocks.filter((b) => b.kind !== "paragraph" || b.runs.length > 0);
+  return real.length > 0 ? real : blocks.slice(0, 1);
 }
 
 /** A cell's content is parsed the same way as top-level HTML, minus any (unsupported) nested table — table_cell's content model is "paragraph+" only. */
@@ -314,6 +324,20 @@ function runsToParagraphNode(runs: HtmlRun[]): PMNode {
   return schema.node("paragraph", null, children);
 }
 
+/**
+ * Only a paragraph/heading boundary should be "open" (merge with whatever
+ * surrounds the paste point, e.g. inserting mid-sentence without splitting
+ * it into a new block) — a table or list is already a complete, closed
+ * structure, and marking that boundary open too is what let a select-all
+ * paste-over-itself on a document that's nothing but one list confuse
+ * ProseMirror's replace-fitting into leaving a stray leading empty
+ * paragraph before the re-inserted list (regression: the list round-tripped
+ * correctly, but with unwanted extra blank content in front of it).
+ */
+function isMergeableBoundary(node: PMNode): boolean {
+  return node.type === schema.nodes["paragraph"] || node.type === schema.nodes["heading"];
+}
+
 /** Returns null when the HTML contains no usable text (e.g. an empty clipboard payload). */
 export function parseHtmlToSlice(html: string): Slice | null {
   const doc = new DOMParser().parseFromString(html, "text/html");
@@ -326,7 +350,9 @@ export function parseHtmlToSlice(html: string): Slice | null {
     })
     .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;
-  return new Slice(Fragment.from(nodes), 1, 1);
+  const openStart = isMergeableBoundary(nodes[0]!) ? 1 : 0;
+  const openEnd = isMergeableBoundary(nodes[nodes.length - 1]!) ? 1 : 0;
+  return new Slice(Fragment.from(nodes), openStart, openEnd);
 }
 
 export function parsePlainTextToSlice(text: string, marks: readonly Mark[]): Slice {

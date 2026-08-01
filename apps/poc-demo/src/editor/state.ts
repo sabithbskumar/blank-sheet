@@ -1,4 +1,4 @@
-import { EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
+import { AllSelection, EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
 import { Node as PMNode, type Mark, type MarkType, type NodeType } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
@@ -123,8 +123,22 @@ export function setSelectionAt(state: EditorState, anchor: number, head: number 
   return state.tr.setSelection(TextSelection.create(state.doc, anchor, head));
 }
 
+/**
+ * `AllSelection`, not a `TextSelection` from 1 to content.size-1: those
+ * positions assume the doc's first/last block is a textblock (a paragraph
+ * or heading), which resolves cleanly into inline content. When the first
+ * or last top-level block is a structural node instead — a list or a
+ * table — position 1 (or content.size-1) lands one level too shallow
+ * (inside the list/table's own child slot, not inside any actual text),
+ * which is exactly what ProseMirror's own `selectAll` command
+ * (prosemirror-commands) uses `AllSelection` to sidestep: it spans the
+ * doc's true outer bounds (0, content.size) regardless of what's at the
+ * edges, so a later copy/paste over the selection doesn't confuse
+ * `Transform.replace`'s slice-fitting into leaving stray auto-inserted
+ * content behind.
+ */
 export function selectAll(state: EditorState): Transaction {
-  return state.tr.setSelection(TextSelection.create(state.doc, 1, state.doc.content.size - 1));
+  return state.tr.setSelection(new AllSelection(state.doc));
 }
 
 /**

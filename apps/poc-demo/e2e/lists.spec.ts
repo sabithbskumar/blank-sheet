@@ -354,6 +354,16 @@ test("L13: selecting an entire document that is nothing but a list and copying i
     countListItems(dump.finalDoc),
     "the pasted-over-itself list round-tripped as real list_item nodes, not flattened into plain paragraphs",
   ).toBe(2);
+  // Regression test for a second, separate bug found in the same scenario:
+  // walkHtml (clipboard.ts) always pre-seeds its block list with one empty
+  // paragraph placeholder so text has somewhere to land before the first
+  // real paragraph break is seen — but it unconditionally kept that
+  // placeholder (`i === 0`) even when the very first real content turned
+  // out to be a <table>/<ul>/<ol>, which never touches the placeholder at
+  // all. Pasting HTML that starts with a list therefore came back as
+  // [emptyParagraph, list] every time, leaving a stray blank line in front
+  // of the pasted list.
+  expect(dump.finalDoc.content, "no stray leading empty paragraph in front of the pasted list").toHaveLength(1);
   const text = await getPdfText(page);
   expect(text).toContain("ITEMONE");
   expect(text).toContain("ITEMTWO");
