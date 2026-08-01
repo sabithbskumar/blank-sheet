@@ -103,6 +103,44 @@
           opacity: 0;
         }
       }
+      #contextMenu {
+        display: none;
+        position: fixed;
+        background: white;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        padding: 4px;
+        min-width: 160px;
+        z-index: 1000;
+        font-size: 13px;
+      }
+      #contextMenu button {
+        display: block;
+        width: 100%;
+        text-align: left;
+        padding: 6px 10px;
+        border: none;
+        background: none;
+        cursor: pointer;
+        white-space: nowrap;
+      }
+      #contextMenu button:hover:not(:disabled) {
+        background: #f0f4ff;
+      }
+      #contextMenu button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      #contextMenu button.active {
+        color: #1a56db;
+        font-weight: 600;
+      }
+      #contextMenu hr {
+        border: none;
+        border-top: 1px solid #e5e5e5;
+        margin: 4px 0;
+      }
       #diffOutput {
         display: flex;
         gap: 16px;
@@ -133,6 +171,16 @@
         <option value="1.15">1.15</option>
         <option value="1.5">1.5</option>
         <option value="2">Double</option>
+      </select>
+      <label for="zoomSelect" style="font-size: 13px">Zoom:</label>
+      <select id="zoomSelect">
+        <option value="0.5">50%</option>
+        <option value="0.75">75%</option>
+        <option value="0.9">90%</option>
+        <option value="1" selected>100%</option>
+        <option value="1.25">125%</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
       </select>
       <button id="boldBtn" class="toolbar-toggle"><b>B</b></button>
       <button id="italicBtn" class="toolbar-toggle"><i>I</i></button>
@@ -166,6 +214,20 @@
       <span id="result"></span>
     </div>
     <div id="pages"></div>
+    <div id="contextMenu" data-recorder-skip>
+      <button id="ctxCutBtn">Cut</button>
+      <button id="ctxCopyBtn">Copy</button>
+      <button id="ctxPasteBtn">Paste</button>
+      <hr />
+      <button id="ctxBoldBtn"><b>Bold</b></button>
+      <button id="ctxItalicBtn"><i>Italic</i></button>
+      <hr id="ctxTableSep" />
+      <button id="ctxAddRowBtn">Add row</button>
+      <button id="ctxAddColumnBtn">Add column</button>
+      <button id="ctxDeleteRowBtn">Delete row</button>
+      <button id="ctxDeleteColumnBtn">Delete column</button>
+      <button id="ctxDeleteTableBtn">Delete table</button>
+    </div>
     <div id="diffSummary" style="font-size: 12px; margin-top: 8px; white-space: pre-wrap"></div>
     <div id="diffOutput"></div>
     <script type="module" src="/src/main.ts"></script>

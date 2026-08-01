@@ -20,6 +20,7 @@ import {
   deleteColumn,
   deleteRow,
   deleteTable,
+  findTableLocationAt,
   headingLevelAt,
   insertTable,
   isInTable,
@@ -27,6 +28,7 @@ import {
   isMarkActive,
   lineHeightAt,
   paragraphRangeAt,
+  setCellSelection,
   setColumnWidths,
   setLineHeight,
   setSelectionAt,
@@ -34,10 +36,14 @@ import {
   toggleList,
   toggleMark,
   wordRangeAt,
+  type TableLocation,
 } from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
 import { EditorOverlay } from "./editor/overlay.js";
-import { caretRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { CellSelection } from "./editor/cellSelection.js";
+import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
+import { parsePlainTextToSlice } from "./editor/clipboard.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -68,9 +74,20 @@ const addColumnBtn = document.getElementById("addColumnBtn") as HTMLButtonElemen
 const deleteRowBtn = document.getElementById("deleteRowBtn") as HTMLButtonElement;
 const deleteColumnBtn = document.getElementById("deleteColumnBtn") as HTMLButtonElement;
 const deleteTableBtn = document.getElementById("deleteTableBtn") as HTMLButtonElement;
-
-const ON_SCREEN_PX_PER_PT = (window.devicePixelRatio || 1) * (96 / 72);
-const CSS_PX_PER_PT = 96 / 72;
+const zoomSelectEl = document.getElementById("zoomSelect") as HTMLSelectElement;
+const contextMenuEl = document.getElementById("contextMenu") as HTMLDivElement;
+const ctxCutBtn = document.getElementById("ctxCutBtn") as HTMLButtonElement;
+const ctxCopyBtn = document.getElementById("ctxCopyBtn") as HTMLButtonElement;
+const ctxPasteBtn = document.getElementById("ctxPasteBtn") as HTMLButtonElement;
+const ctxBoldBtn = document.getElementById("ctxBoldBtn") as HTMLButtonElement;
+const ctxItalicBtn = document.getElementById("ctxItalicBtn") as HTMLButtonElement;
+const ctxTableSep = document.getElementById("ctxTableSep") as HTMLElement;
+const ctxAddRowBtn = document.getElementById("ctxAddRowBtn") as HTMLButtonElement;
+const ctxAddColumnBtn = document.getElementById("ctxAddColumnBtn") as HTMLButtonElement;
+const ctxDeleteRowBtn = document.getElementById("ctxDeleteRowBtn") as HTMLButtonElement;
+const ctxDeleteColumnBtn = document.getElementById("ctxDeleteColumnBtn") as HTMLButtonElement;
+const ctxDeleteTableBtn = document.getElementById("ctxDeleteTableBtn") as HTMLButtonElement;
+const ctxTableBtns = [ctxAddRowBtn, ctxAddColumnBtn, ctxDeleteRowBtn, ctxDeleteColumnBtn, ctxDeleteTableBtn];
 
 function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
   return {
@@ -108,7 +125,7 @@ let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
 const layoutCache = createLayoutCache();
 const overlay = new EditorOverlay();
-const pageScheduler = new PageScheduler(pagesEl, CSS_PX_PER_PT, ON_SCREEN_PX_PER_PT);
+const pageScheduler = new PageScheduler(pagesEl, getCssPxPerPt(), getOnScreenPxPerPt());
 recorder.init(() => editorState);
 
 let activeAbortController: AbortController | null = null;
@@ -177,8 +194,12 @@ function render(): void {
   overlay.setPageWrappers(wrappers);
 
   const { from, to, head } = editorState.selection;
-  const caret = caretRectFor(displayList, head);
-  const selections = selectionRectsFor(displayList, from, to);
+  // No blinking caret while a block of cells is selected — matches standard
+  // editor convention, and there's no single meaningful caret position for
+  // a rectangular multi-cell selection anyway.
+  const caret = editorState.selection instanceof CellSelection ? null : caretRectFor(displayList, head);
+  const selections =
+    editorState.selection instanceof CellSelection ? cellSelectionRectsFor(displayList, editorState.selection) : selectionRectsFor(displayList, from, to);
   overlay.render(caret, selections);
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
@@ -210,7 +231,8 @@ function pageRelativePoint(e: MouseEvent): PageRelativePoint | null {
   if (!el || !currentDisplayList) return null;
   const pageIndex = Number(el.dataset.pageIndex);
   const rect = el.getBoundingClientRect();
-  return { pageIndex, xPt: (e.clientX - rect.left) / CSS_PX_PER_PT, yPt: (e.clientY - rect.top) / CSS_PX_PER_PT };
+  const cssPxPerPt = getCssPxPerPt();
+  return { pageIndex, xPt: (e.clientX - rect.left) / cssPxPerPt, yPt: (e.clientY - rect.top) / cssPxPerPt };
 }
 
 interface PointerHit extends PageRelativePoint {
@@ -341,6 +363,16 @@ async function main(): Promise<void> {
     controller.focus();
     setLineHeight(editorState, dispatch, Number(lineHeightSelectEl.value));
   };
+  zoomSelectEl.onchange = () => {
+    controller.focus();
+    setZoom(Number(zoomSelectEl.value));
+    // Layout itself is entirely point-based and doesn't depend on zoom — no
+    // re-layout needed, just re-sizing/repainting already-existing pages at
+    // the new ratios, plus a render() to reposition the caret/selection
+    // overlay divs (also positioned via the same now-changed ratio).
+    pageScheduler.setPixelRatios(getCssPxPerPt(), getOnScreenPxPerPt());
+    render();
+  };
   insertTableBtn.onclick = () => {
     controller.focus();
     insertTable(editorState, dispatch);
@@ -367,11 +399,23 @@ async function main(): Promise<void> {
   };
 
   let dragAnchor: number | null = null;
+  // Resolved alongside dragAnchor (single-click branch only — double/triple-
+  // click keep today's word/paragraph-select behavior, never becoming a
+  // cell selection) so mousemove can tell whether the drag has crossed into
+  // a different cell of the same table.
+  let dragAnchorCell: TableLocation | null = null;
   // Shared with the hover-cursor listener below, so it doesn't fight an
   // in-progress drag's own cursor/listener state.
   let isDragging = false;
 
   pagesEl.addEventListener("mousedown", (e) => {
+    // Right/middle-click mousedown fires before the "contextmenu" event —
+    // without this, it would collapse the current selection to a caret at
+    // the click point before the contextmenu handler ever runs, which is
+    // exactly backwards (right-clicking inside a selection should preserve
+    // it; the contextmenu handler already has its own, correct "reposition
+    // only if outside the selection" logic).
+    if (e.button !== 0) return;
     const point = pageRelativePoint(e);
     const resizeTarget = point && currentDisplayList ? findColumnResizeTarget(currentDisplayList, editorState.doc, point.pageIndex, point.xPt, point.yPt) : null;
     if (point && resizeTarget) {
@@ -423,6 +467,7 @@ async function main(): Promise<void> {
     }
 
     dragAnchor = pos;
+    dragAnchorCell = findTableLocationAt(editorState.doc.resolve(pos));
     isDragging = true;
     dispatch(setSelectionAt(editorState, pos, pos));
 
@@ -431,11 +476,30 @@ async function main(): Promise<void> {
       const p = handlePointer(ev);
       if (p !== null) {
         recorder.recordPointerMove(p.pageIndex, p.xPt, p.yPt);
-        dispatch(setSelectionAt(editorState, dragAnchor, p.pos));
+        const currentCell = findTableLocationAt(editorState.doc.resolve(p.pos));
+        if (
+          dragAnchorCell &&
+          currentCell &&
+          currentCell.tablePos === dragAnchorCell.tablePos &&
+          (currentCell.rowIndex !== dragAnchorCell.rowIndex || currentCell.colIndex !== dragAnchorCell.colIndex)
+        ) {
+          setCellSelection(
+            editorState,
+            dispatch,
+            dragAnchorCell.tablePos,
+            dragAnchorCell.rowIndex,
+            dragAnchorCell.colIndex,
+            currentCell.rowIndex,
+            currentCell.colIndex,
+          );
+        } else {
+          dispatch(setSelectionAt(editorState, dragAnchor, p.pos));
+        }
       }
     };
     const onUp = (): void => {
       dragAnchor = null;
+      dragAnchorCell = null;
       isDragging = false;
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
@@ -456,6 +520,89 @@ async function main(): Promise<void> {
     const target = point && currentDisplayList ? findColumnResizeTarget(currentDisplayList, editorState.doc, point.pageIndex, point.xPt, point.yPt) : null;
     canvasEl.style.cursor = target ? "col-resize" : "";
   });
+
+  function hideContextMenu(): void {
+    contextMenuEl.style.display = "none";
+  }
+
+  function showContextMenu(clientX: number, clientY: number): void {
+    ctxCutBtn.disabled = editorState.selection.empty;
+    ctxCopyBtn.disabled = editorState.selection.empty;
+    ctxBoldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
+    ctxItalicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
+    const inTable = isInTable(editorState);
+    ctxTableSep.style.display = inTable ? "" : "none";
+    for (const btn of ctxTableBtns) btn.style.display = inTable ? "" : "none";
+
+    contextMenuEl.style.display = "block";
+    // Measure after making it visible (a hidden element has a zero-size
+    // bounding rect), then clamp against the viewport so the menu never
+    // renders partly off-screen near an edge/corner.
+    const rect = contextMenuEl.getBoundingClientRect();
+    contextMenuEl.style.left = `${Math.max(0, Math.min(clientX, window.innerWidth - rect.width - 4))}px`;
+    contextMenuEl.style.top = `${Math.max(0, Math.min(clientY, window.innerHeight - rect.height - 4))}px`;
+  }
+
+  pagesEl.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    // Standard word-processor convention: right-clicking outside the
+    // current selection moves the caret there first; right-clicking inside
+    // an existing selection preserves it.
+    const point = pageRelativePoint(e);
+    if (point && currentDisplayList) {
+      const pos = hitTestPoint(currentDisplayList, point.pageIndex, point.xPt, point.yPt);
+      const { from, to } = editorState.selection;
+      if (pos < from || pos > to) dispatch(setSelectionAt(editorState, pos, pos));
+    }
+    showContextMenu(e.clientX, e.clientY);
+  });
+
+  document.addEventListener("mousedown", (e) => {
+    if (contextMenuEl.style.display !== "none" && !contextMenuEl.contains(e.target as Node)) hideContextMenu();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideContextMenu();
+  });
+
+  /** Closes the menu, restores focus to the hidden textarea (same sequencing every toolbar onclick already uses), then performs the action. */
+  function ctxAction(fn: () => void): void {
+    hideContextMenu();
+    controller.focus();
+    fn();
+  }
+
+  // Cut/Copy fire a REAL native cut/copy event on the now-focused hidden
+  // textarea via execCommand — input.ts's existing copy/cut listeners
+  // already handle that correctly, so no new clipboard-serialization code
+  // is needed here.
+  ctxCutBtn.onclick = () => ctxAction(() => document.execCommand("cut"));
+  ctxCopyBtn.onclick = () => ctxAction(() => document.execCommand("copy"));
+  // Paste is plain-text only: execCommand("paste") is blocked by modern
+  // browsers for programmatic (non-native-event) triggers, so this is the
+  // only path available from a menu click. Ctrl+V (input.ts) remains the
+  // sole full-HTML-fidelity paste path. Fails silently if clipboard-read is
+  // unavailable/denied, matching input.ts's own paste handler convention.
+  ctxPasteBtn.onclick = () =>
+    ctxAction(() => {
+      void (async () => {
+        try {
+          const text = await navigator.clipboard.readText();
+          if (!text) return;
+          const state = editorState;
+          const slice = parsePlainTextToSlice(text, state.storedMarks || state.selection.$from.marks());
+          dispatch(state.tr.replaceSelection(slice));
+        } catch {
+          // clipboard-read unavailable or permission denied — drop silently.
+        }
+      })();
+    });
+  ctxBoldBtn.onclick = () => ctxAction(() => dispatch(toggleMark(editorState, schema.marks.strong)));
+  ctxItalicBtn.onclick = () => ctxAction(() => dispatch(toggleMark(editorState, schema.marks.em)));
+  ctxAddRowBtn.onclick = () => ctxAction(() => addRowAfter(editorState, dispatch));
+  ctxAddColumnBtn.onclick = () => ctxAction(() => addColumnAfter(editorState, dispatch));
+  ctxDeleteRowBtn.onclick = () => ctxAction(() => deleteRow(editorState, dispatch));
+  ctxDeleteColumnBtn.onclick = () => ctxAction(() => deleteColumn(editorState, dispatch));
+  ctxDeleteTableBtn.onclick = () => ctxAction(() => deleteTable(editorState, dispatch));
 
   cancelBtn.onclick = () => {
     activeAbortController?.abort();

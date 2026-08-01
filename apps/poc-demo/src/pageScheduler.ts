@@ -87,8 +87,8 @@ function pagesEqual(a: PageDisplayList, b: PageDisplayList): boolean {
  */
 export class PageScheduler {
   private readonly container: HTMLDivElement;
-  private readonly cssPxPerPt: number;
-  private readonly onScreenPxPerPt: number;
+  private cssPxPerPt: number;
+  private onScreenPxPerPt: number;
   private readonly observer: IntersectionObserver;
 
   private wrappers: HTMLDivElement[] = [];
@@ -116,6 +116,38 @@ export class PageScheduler {
 
   getWrappers(): HTMLDivElement[] {
     return this.wrappers;
+  }
+
+  /**
+   * Zoom changed — re-sizes and repaints every already-existing page at the
+   * new ratios (not just pages created from here on, which `render()`'s
+   * constructor-argument-driven ratios would otherwise only affect for
+   * brand-new wrappers). `pagesEqual` in `render()` only compares glyph
+   * content, not pixel ratios, so without this a page whose content hasn't
+   * changed would never get repainted at the new zoom level on the next
+   * `render()` call — same on-screen/deferred-queue split as `render()`
+   * itself, just triggered directly instead of by a content diff.
+   */
+  setPixelRatios(cssPxPerPt: number, onScreenPxPerPt: number): void {
+    this.cssPxPerPt = cssPxPerPt;
+    this.onScreenPxPerPt = onScreenPxPerPt;
+    const displayList = this.latestDisplayList;
+    const fonts = this.latestFonts;
+    if (!displayList || !fonts) return;
+
+    const toRepaintNow: PageDisplayList[] = [];
+    const toRepaintLater: number[] = [];
+    for (const page of displayList.pages) {
+      if (!this.wrappers[page.pageIndex]) continue;
+      if (this.intersecting.has(page.pageIndex)) {
+        toRepaintNow.push(page);
+      } else {
+        this.stalePages.add(page.pageIndex);
+        toRepaintLater.push(page.pageIndex);
+      }
+    }
+    for (const page of toRepaintNow) this.paintPage(page, fonts);
+    this.scheduleDeferred(toRepaintLater);
   }
 
   private handleIntersections(entries: IntersectionObserverEntry[]): void {
@@ -169,6 +201,13 @@ export class PageScheduler {
     if (!wrapper) return;
     const canvas = createPageCanvas(page, fonts, this.onScreenPxPerPt);
     this.sizeCanvas(canvas, page);
+    // The wrapper's own explicit size (set once at creation in
+    // createEmptyWrapper) doesn't otherwise track a later ratio change —
+    // without this, a zoom change would resize the canvas correctly but
+    // leave the enclosing .page-wrapper (what hit-testing measures via
+    // getBoundingClientRect) at its old size.
+    wrapper.style.width = canvas.style.width;
+    wrapper.style.height = canvas.style.height;
     // Swap only the canvas, not every child — a wrapper can also hold the
     // caret/selection overlay divs (editor/overlay.ts), which get appended
     // there whenever the editing surface currently sits on this page.

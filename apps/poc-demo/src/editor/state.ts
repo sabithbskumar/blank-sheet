@@ -1,8 +1,13 @@
 import { EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
-import { Node as PMNode, type MarkType, type NodeType, type ResolvedPos } from "prosemirror-model";
+import { Node as PMNode, type MarkType, type NodeType } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { schema } from "./schema.js";
+import { CellSelection } from "./cellSelection.js";
+import { buildEmptyCell, findTableLocationAt, posInCell, type TableLocation } from "./tableUtil.js";
+
+export type { TableLocation };
+export { findTableLocationAt };
 
 /**
  * Enforces that a table is never the doc's very last block. `table` is a
@@ -53,6 +58,16 @@ export function createStateFromJSON(docJSON: unknown, selectionJSON?: unknown): 
 // few direct Transform calls, and it keeps the dependency list minimal.
 
 export function insertText(state: EditorState, text: string): Transaction {
+  // Typing calls tr.insertText(text, from, to) directly — a raw positional
+  // replace, never through Selection.replace() — so a CellSelection's own
+  // (correct) clearing behavior would be bypassed entirely if not handled
+  // here explicitly: clear the selected cells first, then type into the
+  // caret CellSelection.replace() just left in the anchor cell.
+  if (state.selection instanceof CellSelection) {
+    const tr = state.tr;
+    state.selection.replace(tr);
+    return tr.insertText(text, tr.selection.from, tr.selection.to);
+  }
   return state.tr.insertText(text, state.selection.from, state.selection.to);
 }
 
@@ -180,6 +195,13 @@ export function isMarkActive(state: EditorState, mark: MarkType): boolean {
  * the whole range based on whether it's already active anywhere in it.
  */
 export function toggleMark(state: EditorState, mark: MarkType): Transaction {
+  // addMark/removeMark(from, to, ...) uses the selection's flat anchor-head
+  // span, which for a CellSelection is not the same set of positions as the
+  // actual rectangle whenever anchor/head are diagonal corners — applying a
+  // mark there would silently touch unselected cells. No-op instead; not
+  // extending mark commands to understand a CellSelection is an explicit,
+  // stated scope limit (see the table-selection plan).
+  if (state.selection instanceof CellSelection) return state.tr;
   const { from, to, empty } = state.selection;
   if (empty) {
     const active = isMarkActive(state, mark);
@@ -293,15 +315,11 @@ export function setLineHeight(state: EditorState, dispatch: (tr: Transaction) =>
  * cursor motion relies on internally.
  */
 // --- Tables ---------------------------------------------------------------
-// Minimal MVP: fixed equal-width columns (no width stored/persisted), no
-// rectangular multi-cell selection. Row/column add/delete rebuild the whole
-// table node and replace it in one transaction, rather than incremental
-// step-based cell surgery — consistent with this file's preference for
-// simple, direct Transform calls over generic/incremental machinery.
-
-function buildEmptyCell(): PMNode {
-  return schema.nodes["table_cell"]!.create(null, schema.nodes["paragraph"]!.create());
-}
+// Row/column add/delete rebuild the whole table node and replace it in one
+// transaction, rather than incremental step-based cell surgery — consistent
+// with this file's preference for simple, direct Transform calls over
+// generic/incremental machinery. Shared table-position helpers live in
+// tableUtil.ts (see its own doc comment for why).
 
 /** Whether the selection is inside a table_cell at any ancestor depth — for toolbar button enabled state, mirrors `isListActive`. */
 export function isInTable(state: EditorState): boolean {
@@ -312,80 +330,9 @@ export function isInTable(state: EditorState): boolean {
   return false;
 }
 
-export interface TableLocation {
-  /** Absolute position immediately before the table node (doc.nodeAt(tablePos) === table). */
-  tablePos: number;
-  table: PMNode;
-  rowIndex: number;
-  colIndex: number;
-}
-
-/**
- * Locates the table/row/cell containing an arbitrary resolved position, via
- * its ancestor depths — `$pos.index(depth)` gives the index of the child
- * (at depth+1) containing this position within the node at `depth`, so
- * `index(tableDepth)` is the row index and `index(rowDepth)` is the column
- * index. Exported as a standalone, `$pos`-based function (rather than only
- * a `state`-based one) so callers that don't have a current selection to
- * work from — e.g. a column-resize drag, which starts from a raw mouse
- * coordinate, not the cursor — can still resolve "which table/cell is
- * this" the same way.
- */
-export function findTableLocationAt($pos: ResolvedPos): TableLocation | null {
-  let cellDepth = -1;
-  let rowDepth = -1;
-  let tableDepth = -1;
-  for (let d = $pos.depth; d > 0; d--) {
-    const node = $pos.node(d);
-    if (node.type === schema.nodes["table_cell"] && cellDepth === -1) cellDepth = d;
-    else if (node.type === schema.nodes["table_row"] && rowDepth === -1) rowDepth = d;
-    else if (node.type === schema.nodes["table"] && tableDepth === -1) {
-      tableDepth = d;
-      break;
-    }
-  }
-  if (tableDepth === -1 || rowDepth === -1 || cellDepth === -1) return null;
-
-  return {
-    tablePos: $pos.before(tableDepth),
-    table: $pos.node(tableDepth),
-    rowIndex: $pos.index(tableDepth),
-    colIndex: $pos.index(rowDepth),
-  };
-}
-
 /** Locates the table/row/cell containing the current selection's anchor — see `findTableLocationAt`. */
 function findTableLocation(state: EditorState): TableLocation | null {
   return findTableLocationAt(state.selection.$from);
-}
-
-/**
- * Absolute position right after the (rowIndex, colIndex) cell's own opening
- * token in `table` (a node known to sit at `tablePos`) — i.e. right before
- * its first paragraph's opening token. `TextSelection.near` on this snaps
- * into the paragraph's actual text, the same idiom `moveHorizontal` uses
- * below. Shared by every command that needs to land the selection inside a
- * specific cell, including after a structural rebuild (add/delete row or
- * column): `tr.replaceWith` doesn't preserve where inside the OLD table the
- * selection was, since ProseMirror's default position-mapping for a whole-
- * node replace just resolves the old selection to the nearest position
- * outside the replaced range — silently kicking the cursor out of the table
- * (and disabling the row/col toolbar buttons right after using them) unless
- * every mutating command explicitly re-anchors the selection like this.
- */
-function posInCell(tablePos: number, table: PMNode, rowIndex: number, colIndex: number): number {
-  const tableContentStart = tablePos + 1;
-  let rowStart = tableContentStart;
-  table.forEach((row, offset, i) => {
-    if (i === rowIndex) rowStart = tableContentStart + offset;
-  });
-  const row = table.child(rowIndex);
-  const rowContentStart = rowStart + 1;
-  let cellStart = rowContentStart;
-  row.forEach((cell, offset, i) => {
-    if (i === colIndex) cellStart = rowContentStart + offset;
-  });
-  return cellStart + 1;
 }
 
 /** Inserts a fresh rows×cols table at the cursor, replacing the current selection. Every cell starts as one empty paragraph. */
@@ -542,6 +489,25 @@ export function setColumnWidths(state: EditorState, dispatch: (tr: Transaction) 
     tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(tablePos, newTable, loc.rowIndex, loc.colIndex))));
   }
   dispatch(tr);
+}
+
+/**
+ * Sets the selection to a rectangular block of cells — used by main.ts's
+ * mouse drag once the anchor and current point resolve to two different
+ * cells of the same table. Takes explicit row/col indices rather than
+ * reading off the current selection, mirroring `setColumnWidths`'s shape
+ * (a drag isn't necessarily preceded by clicking into a cell).
+ */
+export function setCellSelection(
+  state: EditorState,
+  dispatch: (tr: Transaction) => void,
+  tablePos: number,
+  anchorRow: number,
+  anchorCol: number,
+  headRow: number,
+  headCol: number,
+): void {
+  dispatch(state.tr.setSelection(CellSelection.create(state.doc, tablePos, anchorRow, anchorCol, headRow, headCol)));
 }
 
 /** { rows, cols } of the table at the selection, or null outside a table — toolbar-state reader, mirrors `headingLevelAt`. */

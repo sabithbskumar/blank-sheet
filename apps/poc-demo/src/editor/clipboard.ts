@@ -1,5 +1,6 @@
 import { Fragment, Slice, type Mark, type Node as PMNode } from "prosemirror-model";
 import type { EditorState } from "prosemirror-state";
+import { CellSelection, cellSelectionPlainText } from "./cellSelection.js";
 import { schema } from "./schema.js";
 
 const MAX_HTML_DEPTH = 50;
@@ -95,6 +96,15 @@ function serializeTable(table: PMNode): string {
 }
 
 export function writeClipboard(clipboardData: DataTransfer, state: EditorState): void {
+  // A CellSelection's flat .from/.to span doesn't cover the actual
+  // rectangle of selected cells (only the anchor-to-head span), so both the
+  // slice and the plain-text payload need selection-type-aware construction
+  // rather than the generic doc.slice/textBetween used below.
+  if (state.selection instanceof CellSelection) {
+    clipboardData.setData("text/plain", cellSelectionPlainText(state.selection));
+    clipboardData.setData("text/html", serializeSliceToHtml(state.selection.content()));
+    return;
+  }
   const { from, to } = state.selection;
   const slice = state.doc.slice(from, to);
   clipboardData.setData("text/plain", state.doc.textBetween(from, to, "\n\n", "\n"));

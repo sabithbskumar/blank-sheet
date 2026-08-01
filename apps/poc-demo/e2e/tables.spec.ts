@@ -644,3 +644,119 @@ test("T17: an oversized row that ISN'T the table's first row reuses the remainin
   const text = await getPdfText(page, " ");
   expect(text.match(/gradually/g)?.length).toBe(21);
 });
+
+/** Fills every cell of a fresh 3x3 table with a distinct label ("R{row}C{col}") so later assertions can tell exactly which cells were touched. */
+async function fillTable3x3(page: import("@playwright/test").Page): Promise<void> {
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 3; c++) {
+      await clickCell(page, r, c);
+      await page.keyboard.type(`R${r}C${c}`);
+    }
+  }
+  await waitForIdle(page);
+}
+
+interface DumpTextNode {
+  text?: string;
+}
+interface DumpParagraphNode {
+  content?: DumpTextNode[];
+}
+interface DumpCellNode {
+  content: DumpParagraphNode[];
+}
+interface DumpRowNode {
+  content: DumpCellNode[];
+}
+interface DumpTableNode {
+  content: DumpRowNode[];
+}
+
+/** Concatenates a table_cell node's own text across all its paragraphs. */
+function cellText(table: DumpTableNode, row: number, col: number): string {
+  const cell = table.content[row]!.content[col]!;
+  return cell.content.map((para) => para.content?.map((t) => t.text ?? "").join("") ?? "").join("\n");
+}
+
+/** Drags from one cell's center to another's — same page.mouse down/move/up shape as T12's column-boundary drag. */
+async function dragCells(page: import("@playwright/test").Page, from: { row: number; col: number }, to: { row: number; col: number }): Promise<void> {
+  const wrapper = page.locator(".page-wrapper").nth(0);
+  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper[0] has no bounding box");
+  const start = cellCenterPx(from.row, from.col);
+  const end = cellCenterPx(to.row, to.col);
+  await page.mouse.move(box.x + start.x, box.y + start.y);
+  await page.mouse.down();
+  await page.mouse.move(box.x + end.x, box.y + end.y, { steps: 5 });
+  await page.mouse.up();
+  await waitForIdle(page);
+}
+
+test("T18: dragging from one table cell to another selects the rectangle between them, and Delete clears only those cells", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await waitForIdle(page);
+  await fillTable3x3(page);
+
+  await dragCells(page, { row: 0, col: 0 }, { row: 1, col: 1 });
+  await page.keyboard.press("Delete");
+  await waitForIdle(page);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as DumpTableNode;
+  for (const [row, col] of [
+    [0, 0],
+    [0, 1],
+    [1, 0],
+    [1, 1],
+  ]) {
+    expect(cellText(table, row!, col!), `cell (${row},${col}) inside the dragged rectangle was cleared`).toBe("");
+  }
+  for (const [row, col] of [
+    [0, 2],
+    [1, 2],
+    [2, 0],
+    [2, 1],
+    [2, 2],
+  ]) {
+    expect(cellText(table, row!, col!), `cell (${row},${col}) outside the rectangle is untouched`).toBe(`R${row}C${col}`);
+  }
+});
+
+test("T19: Escape collapses an active cell selection to a caret in the anchor cell instead of leaving the block selected", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await waitForIdle(page);
+  await fillTable3x3(page);
+
+  await dragCells(page, { row: 0, col: 0 }, { row: 1, col: 1 });
+  await page.keyboard.press("Escape");
+  await page.keyboard.type("Z");
+  await waitForIdle(page);
+
+  const dump = await dumpDoc(page);
+  const table = dump.finalDoc.content[0] as DumpTableNode;
+  expect(cellText(table, 0, 0), "typing after Escape lands only in the anchor cell (0,0), at its start").toBe("ZR0C0");
+  expect(cellText(table, 0, 1), "the other cells inside the old rectangle were NOT cleared by Escape").toBe("R0C1");
+  expect(cellText(table, 1, 0)).toBe("R1C0");
+  expect(cellText(table, 1, 1)).toBe("R1C1");
+});
+
+test("T20: copying a cell selection produces an HTML table trimmed to exactly the selected rows/columns", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.locator("#insertTableBtn").click();
+  await waitForIdle(page);
+  await fillTable3x3(page);
+
+  await dragCells(page, { row: 0, col: 0 }, { row: 1, col: 1 });
+  const copy = await dispatchClipboard(page, "copy");
+
+  expect(copy["text/html"], "serializes as real <table> markup").toContain("<table>");
+  for (const inside of ["R0C0", "R0C1", "R1C0", "R1C1"]) {
+    expect(copy["text/html"], `${inside} is inside the selected 2x2 rectangle`).toContain(inside);
+  }
+  for (const outside of ["R0C2", "R1C2", "R2C0", "R2C1", "R2C2"]) {
+    expect(copy["text/html"], `${outside} is outside the selected rectangle`).not.toContain(outside);
+  }
+});

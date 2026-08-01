@@ -1,6 +1,5 @@
 import type { CaretRect, SelectionRect } from "./caretGeometry.js";
-
-const PT_TO_CSS_PX = 96 / 72;
+import { getCssPxPerPt } from "./zoom.js";
 
 /**
  * Caret and selection are plain DOM elements layered on top of each page's
@@ -40,15 +39,16 @@ export class EditorOverlay {
     for (const el of this.selectionEls) el.remove();
     this.selectionEls = [];
 
+    const ptToCssPx = getCssPxPerPt();
     for (const sel of selections) {
       const wrapper = this.pageWrappers[sel.pageIndex];
       if (!wrapper) continue;
       const el = document.createElement("div");
       el.className = "editor-selection";
-      el.style.left = `${sel.x * PT_TO_CSS_PX}px`;
-      el.style.top = `${sel.top * PT_TO_CSS_PX}px`;
-      el.style.width = `${sel.width * PT_TO_CSS_PX}px`;
-      el.style.height = `${sel.height * PT_TO_CSS_PX}px`;
+      el.style.left = `${sel.x * ptToCssPx}px`;
+      el.style.top = `${sel.top * ptToCssPx}px`;
+      el.style.width = `${sel.width * ptToCssPx}px`;
+      el.style.height = `${sel.height * ptToCssPx}px`;
       wrapper.appendChild(el);
       this.selectionEls.push(el);
     }
@@ -63,10 +63,11 @@ export class EditorOverlay {
     if (caret && this.focused) {
       const wrapper = this.pageWrappers[caret.pageIndex];
       if (wrapper) {
+        const ptToCssPx = getCssPxPerPt();
         this.caretEl.style.display = "block";
-        this.caretEl.style.left = `${caret.x * PT_TO_CSS_PX}px`;
-        this.caretEl.style.top = `${caret.top * PT_TO_CSS_PX}px`;
-        this.caretEl.style.height = `${caret.height * PT_TO_CSS_PX}px`;
+        this.caretEl.style.left = `${caret.x * ptToCssPx}px`;
+        this.caretEl.style.top = `${caret.top * ptToCssPx}px`;
+        this.caretEl.style.height = `${caret.height * ptToCssPx}px`;
         // Restart the CSS blink animation so the caret is always solid
         // immediately after a move, instead of possibly mid-blink.
         this.caretEl.style.animation = "none";

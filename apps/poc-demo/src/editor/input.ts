@@ -1,9 +1,11 @@
-import { Selection, type EditorState, type Transaction } from "prosemirror-state";
+import { Selection, TextSelection, type EditorState, type Transaction } from "prosemirror-state";
 import { undo, redo } from "prosemirror-history";
 import { ReplaceError } from "prosemirror-model";
 import { liftListItem, sinkListItem, splitListItem, wrapRangeInList } from "prosemirror-schema-list";
 import type { DisplayList } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
+import { CellSelection } from "./cellSelection.js";
+import { posInCell } from "./tableUtil.js";
 import {
   deleteBackward,
   deleteForward,
@@ -102,6 +104,19 @@ export function setupInput(
   textarea.addEventListener("keydown", (e) => {
     const state = getState();
     const mod = e.ctrlKey || e.metaKey;
+
+    // A block of selected cells has no single meaningful "extend by one
+    // character" direction (no Shift+Arrow grid-extension in this pass —
+    // see the table-selection plan's stated limitations), so any of these
+    // keys just collapses it to a caret in the anchor cell first, same as
+    // most editors' "first arrow press exits a block selection" convention.
+    if (state.selection instanceof CellSelection && ["Escape", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      const { tablePos, anchorRow, anchorCol } = state.selection;
+      const table = state.doc.nodeAt(tablePos);
+      if (table) dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(posInCell(tablePos, table, anchorRow, anchorCol)))));
+      return;
+    }
 
     if (mod && e.key.toLowerCase() === "z") {
       e.preventDefault();

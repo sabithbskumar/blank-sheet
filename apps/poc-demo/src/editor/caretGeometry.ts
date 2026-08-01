@@ -1,4 +1,6 @@
 import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
+import type { CellSelection } from "./cellSelection.js";
+import { findTableLocationAt } from "./tableUtil.js";
 
 export interface RunLocation {
   pageIndex: number;
@@ -144,6 +146,40 @@ export function selectionRectsFor(displayList: DisplayList, from: number, to: nu
       width: x2 - x1,
       height: run.lineHeightPt,
     });
+  }
+  return rects;
+}
+
+/**
+ * One rect per selected cell, using each cell's full outer `cellBounds`
+ * (not clipped to a text run's x-extent, unlike `selectionRectsFor`) — this
+ * is what makes a cell selection read as solid rectangular cell fills
+ * rather than per-line text highlights.
+ *
+ * Multiple glyph runs legitimately share one `cellBounds` object by
+ * reference (one per column per row-segment — see layout.ts), so this
+ * dedupes by object identity before emitting a rect. `cellBounds.row`/`.col`
+ * are relative to whichever table that run's cell belongs to, not globally
+ * unique, so a raw row/col match alone could hit the wrong table if the doc
+ * has more than one — each candidate's table is confirmed via
+ * `findTableLocationAt` on one representative run's own doc position before
+ * accepting it. A selection touching an oversized row that spans pages
+ * naturally gets one rect per page, since each page-segment has its own
+ * distinct `cellBounds` object.
+ */
+export function cellSelectionRectsFor(displayList: DisplayList, selection: CellSelection): SelectionRect[] {
+  const doc = selection.$anchor.doc;
+  const rects: SelectionRect[] = [];
+  const seen = new Set<NonNullable<GlyphRunItem["cellBounds"]>>();
+  for (const { pageIndex, run } of allRunsInOrder(displayList)) {
+    const cellBounds = run.cellBounds;
+    if (!cellBounds || seen.has(cellBounds)) continue;
+    seen.add(cellBounds);
+    if (cellBounds.row < selection.minRow || cellBounds.row > selection.maxRow) continue;
+    if (cellBounds.col < selection.minCol || cellBounds.col > selection.maxCol) continue;
+    const loc = findTableLocationAt(doc.resolve(run.docPosStart));
+    if (!loc || loc.tablePos !== selection.tablePos) continue;
+    rects.push({ pageIndex, x: cellBounds.x, top: cellBounds.y, width: cellBounds.w, height: cellBounds.h });
   }
   return rects;
 }
