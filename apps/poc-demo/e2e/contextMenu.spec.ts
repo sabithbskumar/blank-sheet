@@ -112,3 +112,44 @@ test("Copy then Paste via the context menu round-trips plain text through the sy
   const occurrences = (text.match(/COPYME/g) || []).length;
   expect(occurrences, "the copied text now exists both at its original spot and pasted into the second paragraph").toBe(2);
 });
+
+test("Copy then Paste via the context menu round-trips a list, not flattened paragraphs (regression)", async ({ page }) => {
+  // Regression test for a real bug: ctxPasteBtn used to read ONLY
+  // navigator.clipboard.readText(), a deliberate plain-text-only design
+  // choice made before list copy/paste existed at all. Once lists could be
+  // copied, that meant right-click Paste (unlike Ctrl+V) silently dropped
+  // all list structure — a 2-item list round-tripped as 3 paragraphs
+  // ("ITEMONE", "", "ITEMTWO") because the plain-text payload joins list
+  // items with a blank line. Now it reads the OS clipboard's real
+  // text/html entry via navigator.clipboard.read(), same fidelity as Ctrl+V.
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- ITEMONE");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("ITEMTWO");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("Shift+Control+End");
+  await waitForIdle(page);
+  await clickAt(page, 0, 96, 110, { button: "right" });
+  await page.locator("#ctxCopyBtn").click();
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("Enter");
+  await waitForIdle(page);
+  // Right-click exactly on the caret itself (rather than a hardcoded page
+  // offset) — the contextmenu handler moves the caret to wherever the
+  // click lands whenever that's outside the current [from, to], so
+  // clicking anywhere else would silently retarget the paste destination
+  // away from the empty paragraph Control+End/Enter just created.
+  const caretBox = await page.locator(".editor-caret").boundingBox();
+  if (!caretBox) throw new Error("no caret box");
+  await page.mouse.click(caretBox.x + caretBox.width / 2, caretBox.y + caretBox.height / 2, { button: "right" });
+  await page.locator("#ctxPasteBtn").click();
+  await waitForIdle(page);
+
+  const text = await getPdfText(page);
+  const bulletCount = (text.match(/•/g) || []).length;
+  expect(bulletCount, "both the original and pasted items rendered as real bullet list items, not plain paragraphs").toBe(4);
+});

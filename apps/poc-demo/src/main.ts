@@ -45,7 +45,7 @@ import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
-import { parsePlainTextToSlice } from "./editor/clipboard.js";
+import { parseHtmlToSlice, parsePlainTextToSlice } from "./editor/clipboard.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -586,19 +586,39 @@ async function main(): Promise<void> {
   // is needed here.
   ctxCutBtn.onclick = () => ctxAction(() => document.execCommand("cut"));
   ctxCopyBtn.onclick = () => ctxAction(() => document.execCommand("copy"));
-  // Paste is plain-text only: execCommand("paste") is blocked by modern
-  // browsers for programmatic (non-native-event) triggers, so this is the
-  // only path available from a menu click. Ctrl+V (input.ts) remains the
-  // sole full-HTML-fidelity paste path. Fails silently if clipboard-read is
+  // execCommand("paste") is blocked by modern browsers for programmatic
+  // (non-native-event) triggers, so this can't just reuse input.ts's real
+  // "paste" event listener the way Cut/Copy reuse "cut"/"copy" above —
+  // it has to read the OS clipboard directly via the async Clipboard API.
+  // navigator.clipboard.read() (not just readText()) exposes every MIME
+  // type the source wrote, so this gets the same HTML-fidelity round-trip
+  // as Ctrl+V, not a plain-text-only downgrade — falling back to
+  // readText() only when no text/html entry is present (or the richer API
+  // throws, e.g. an older browser). Fails silently if clipboard-read is
   // unavailable/denied, matching input.ts's own paste handler convention.
   ctxPasteBtn.onclick = () =>
     ctxAction(() => {
       void (async () => {
         try {
-          const text = await navigator.clipboard.readText();
-          if (!text) return;
           const state = editorState;
-          const slice = parsePlainTextToSlice(text, state.storedMarks || state.selection.$from.marks());
+          const marks = state.storedMarks || state.selection.$from.marks();
+          let slice = null;
+          try {
+            const items = await navigator.clipboard.read();
+            for (const item of items) {
+              if (!item.types.includes("text/html")) continue;
+              const html = await (await item.getType("text/html")).text();
+              slice = parseHtmlToSlice(html);
+              break;
+            }
+          } catch {
+            // navigator.clipboard.read() unsupported/denied — fall through to plain text below.
+          }
+          if (!slice) {
+            const text = await navigator.clipboard.readText();
+            if (!text) return;
+            slice = parsePlainTextToSlice(text, marks);
+          }
           dispatch(state.tr.replaceSelection(slice));
         } catch {
           // clipboard-read unavailable or permission denied — drop silently.
