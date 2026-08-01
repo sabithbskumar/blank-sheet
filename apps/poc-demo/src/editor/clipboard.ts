@@ -140,7 +140,32 @@ export function writeClipboard(clipboardData: DataTransfer, state: EditorState):
   const { from, to } = state.selection;
   const slice = state.doc.slice(from, to);
   clipboardData.setData("text/plain", state.doc.textBetween(from, to, "\n\n", "\n"));
-  clipboardData.setData("text/html", serializeSliceToHtml(slice));
+  clipboardData.setData("text/html", serializeSliceToHtml(rewrapBareListItems(slice, state.doc, from)));
+}
+
+/**
+ * `doc.slice()` strips a node's own wrapper whenever the selection's
+ * boundary sits exactly at that node's content edge — the same mechanism
+ * that already produces bare inline text nodes (no `<p>` wrapper) for a
+ * selection confined to one paragraph, just one level up: selecting an
+ * entire list precisely (e.g. Ctrl+A on a document that's nothing but one
+ * list) strips the bullet_list/ordered_list wrapper too, leaving bare
+ * `list_item` nodes at the top level that `serializeSliceToHtml` has no
+ * case for — they were silently dropped, producing empty HTML. Only
+ * handles the fully-bare case (every top-level node is a list_item, which
+ * is what an exact-boundary list selection actually produces); a slice
+ * mixing list_items with other top-level nodes is a different, rarer
+ * shape and stays out of scope here.
+ */
+function rewrapBareListItems(slice: Slice, doc: PMNode, from: number): Slice {
+  const items: PMNode[] = [];
+  slice.content.forEach((n) => {
+    if (n.type === schema.nodes["list_item"]) items.push(n);
+  });
+  if (items.length !== slice.content.childCount) return slice;
+  const parent = doc.resolve(from).parent;
+  const listType = parent.type === schema.nodes["ordered_list"] ? schema.nodes["ordered_list"]! : schema.nodes["bullet_list"]!;
+  return new Slice(Fragment.from([listType.create(null, items)]), 0, 0);
 }
 
 interface HtmlRun {

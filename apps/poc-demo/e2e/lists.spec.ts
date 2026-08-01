@@ -1,5 +1,30 @@
+import fs from "node:fs";
 import { expect, test } from "@playwright/test";
 import { caretX, clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+
+interface DumpNode {
+  type: string;
+  text?: string;
+  content?: DumpNode[];
+}
+
+async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDoc: DumpNode }> {
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
+  const path = await download.path();
+  if (!path) throw new Error("dump download produced no path");
+  return JSON.parse(fs.readFileSync(path, "utf8"));
+}
+
+/** Counts every list_item node anywhere in the doc, regardless of nesting. */
+function countListItems(doc: DumpNode): number {
+  let count = 0;
+  const walk = (n: DumpNode): void => {
+    if (n.type === "list_item") count++;
+    n.content?.forEach(walk);
+  };
+  walk(doc);
+  return count;
+}
 
 /**
  * Unlike the other suites, each scenario here gets its own fresh page (the
@@ -285,4 +310,51 @@ test("L12: copying a bullet list and pasting it elsewhere round-trips via clipbo
   expect(bulletCount, "both original and pasted items rendered as real bullet list items, not plain paragraphs").toBe(4);
   expect((text.match(/ITEMONE/g) || []).length, "ITEMONE exists both in the original list and the pasted copy").toBe(2);
   expect((text.match(/ITEMTWO/g) || []).length, "ITEMTWO exists both in the original list and the pasted copy").toBe(2);
+});
+
+test("L13: selecting an entire document that is nothing but a list and copying it preserves the list on paste (regression)", async ({
+  page,
+  context,
+}) => {
+  // Regression test for a real bug: doc.slice() strips a node's own
+  // wrapper whenever the selection boundary sits exactly at that node's
+  // content edge — the same mechanism that already produces bare inline
+  // text (no <p> wrapper) for a selection confined to one paragraph, just
+  // one level up. Select-all (Ctrl+A) on a document that is ENTIRELY one
+  // list hits exactly that: the slice's top level came back as bare
+  // list_item nodes with no ordered_list/bullet_list wrapper at all, which
+  // serializeSliceToHtml had no case for, so they were silently dropped —
+  // the clipboard ended up with text/plain only, no text/html, and a real
+  // Ctrl+V paste fell back to the plain-text path, flattening the list
+  // into paragraphs with a blank one between each item. Uses the real OS
+  // clipboard (Ctrl+C/Ctrl+V), not dispatchClipboard, since that's the
+  // only path that exercises writeClipboard's actual native "copy" event.
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await clickAt(page, 0, 96, 110);
+  await page.keyboard.press("Control+a");
+  await page.keyboard.press("Backspace");
+  await waitForIdle(page);
+
+  await page.keyboard.type("1. ITEMONE");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("ITEMTWO");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+a");
+  await waitForIdle(page);
+  await page.keyboard.press("Control+c");
+  await page.keyboard.press("Control+v");
+  await waitForIdle(page);
+
+  // Pasting over the exact same select-all selection replaces the list
+  // with a fresh copy of itself in place — still 2 items, not 4 (unlike
+  // L12's paste-elsewhere case, which does duplicate).
+  const dump = await dumpDoc(page);
+  expect(
+    countListItems(dump.finalDoc),
+    "the pasted-over-itself list round-tripped as real list_item nodes, not flattened into plain paragraphs",
+  ).toBe(2);
+  const text = await getPdfText(page);
+  expect(text).toContain("ITEMONE");
+  expect(text).toContain("ITEMTWO");
 });
