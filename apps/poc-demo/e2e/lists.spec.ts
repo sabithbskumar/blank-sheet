@@ -253,3 +253,36 @@ test("L11: clicking past the end of a list item's text places the cursor at the 
   const textAfterBackspace = await getPdfText(page);
   expect(textAfterBackspace).toContain("ShortItemXY");
 });
+
+test("L12: copying a bullet list and pasting it elsewhere round-trips via clipboard HTML (regression)", async ({ page }) => {
+  // Regression test for a real bug: serializeSliceToHtml never handled
+  // bullet_list/ordered_list nodes at all, so copying a list produced no
+  // HTML for it (silent data loss), and walkHtml had no <ul>/<ol>/<li>
+  // parsing, so pasted list markup degraded into flat paragraphs.
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- ITEMONE");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("ITEMTWO");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("Shift+Control+End");
+  await waitForIdle(page);
+
+  const copy = await dispatchClipboard(page, "copy");
+  expect(copy["text/html"], "the list serializes to real <ul><li> markup, not flattened text").toContain("<ul>");
+  expect(copy["text/html"]).toContain("<li>ITEMONE</li>");
+  expect(copy["text/html"]).toContain("<li>ITEMTWO</li>");
+
+  await page.keyboard.press("Control+End");
+  await page.keyboard.press("Enter");
+  await waitForIdle(page);
+  await dispatchClipboard(page, "paste", { "text/html": copy["text/html"], "text/plain": copy["text/plain"] });
+  await waitForIdle(page);
+
+  const text = await getPdfText(page);
+  const bulletCount = (text.match(/•/g) || []).length;
+  expect(bulletCount, "both original and pasted items rendered as real bullet list items, not plain paragraphs").toBe(4);
+  expect((text.match(/ITEMONE/g) || []).length, "ITEMONE exists both in the original list and the pasted copy").toBe(2);
+  expect((text.match(/ITEMTWO/g) || []).length, "ITEMTWO exists both in the original list and the pasted copy").toBe(2);
+});

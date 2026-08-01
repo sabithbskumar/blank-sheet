@@ -67,10 +67,40 @@ export function serializeSliceToHtml(slice: Slice): string {
     } else if (node.type === schema.nodes["table"]) {
       flushInline();
       paragraphs.push(serializeTable(node));
+    } else if (node.type === schema.nodes["bullet_list"] || node.type === schema.nodes["ordered_list"]) {
+      flushInline();
+      paragraphs.push(serializeList(node));
     }
   });
   flushInline();
   return paragraphs.join("");
+}
+
+/** A list_item's own text lives directly in its (always-first) leading paragraph, not wrapped in a nested `<p>` — any further children are trailing paragraphs (rare — Enter never produces these; see input.ts's splitListItem/liftListItem comment) or a nested bullet_list/ordered_list, per the schema's `"paragraph block*"` content model. A `<br>` separates multiple paragraph children so `walkHtml` can split them back apart on paste instead of running their text together. */
+function serializeListItem(item: PMNode): string {
+  let inner = "";
+  let sawParagraph = false;
+  item.forEach((child) => {
+    if (child.type === schema.nodes["bullet_list"] || child.type === schema.nodes["ordered_list"]) {
+      inner += serializeList(child);
+    } else if (child.type === schema.nodes["paragraph"]) {
+      if (sawParagraph) inner += "<br>";
+      sawParagraph = true;
+      child.forEach((c) => {
+        if (c.isText) inner += renderTextNode(c);
+      });
+    }
+  });
+  return `<li>${inner}</li>`;
+}
+
+function serializeList(list: PMNode): string {
+  const tag = list.type === schema.nodes["ordered_list"] ? "ol" : "ul";
+  let items = "";
+  list.forEach((item) => {
+    items += serializeListItem(item);
+  });
+  return `<${tag}>${items}</${tag}>`;
 }
 
 function serializeTableCell(cell: PMNode): string {
@@ -128,19 +158,19 @@ function parseFontSizePt(el: Element): number | null {
   return match ? Number(match[1]) : null;
 }
 
-type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: Element };
+type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: Element } | { kind: "list"; el: Element };
 
 /**
  * Walks a detached (never-attached-to-the-page) parsed HTML document into a
- * top-level sequence of paragraphs (styled text runs) and tables. Block tags
- * and <br> mark paragraph breaks; strong/em-ish tags mark inline style,
- * inherited down the subtree. A <table> is captured whole (not recursed
- * into by the generic text walk — its rows/cells get their own dedicated
- * parse in `parseTableElement`, keeping cell boundaries intact instead of
- * flattening all its text into one paragraph). Anything else (a, span, ul,
- * img, ...) is dropped as a tag but its text content is kept by default
- * recursion — no special-casing needed and nothing ever throws on
- * unrecognized markup.
+ * top-level sequence of paragraphs (styled text runs), tables, and lists.
+ * Block tags and <br> mark paragraph breaks; strong/em-ish tags mark inline
+ * style, inherited down the subtree. A <table> or <ul>/<ol> is captured
+ * whole (not recursed into by the generic text walk — its structure gets
+ * its own dedicated parse in `parseTableElement`/`parseListElement`,
+ * keeping cell/item boundaries intact instead of flattening all its text
+ * into one paragraph). Anything else (a, span, img, ...) is dropped as a
+ * tag but its text content is kept by default recursion — no
+ * special-casing needed and nothing ever throws on unrecognized markup.
  */
 function walkHtml(root: Node): HtmlBlock[] {
   const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [] }];
@@ -174,6 +204,12 @@ function walkHtml(root: Node): HtmlBlock[] {
       blocks.push({ kind: "paragraph", runs: [] });
       return;
     }
+    if (el.tagName === "UL" || el.tagName === "OL") {
+      breakParagraph();
+      blocks.push({ kind: "list", el });
+      blocks.push({ kind: "paragraph", runs: [] });
+      return;
+    }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
     const nextEm = em || el.tagName === "EM" || el.tagName === "I";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
@@ -185,7 +221,7 @@ function walkHtml(root: Node): HtmlBlock[] {
   }
 
   for (const child of Array.from(root.childNodes)) visit(child, false, false, null, 0);
-  return blocks.filter((b, i) => b.kind === "table" || b.runs.length > 0 || i === 0);
+  return blocks.filter((b, i) => b.kind !== "paragraph" || b.runs.length > 0 || i === 0);
 }
 
 /** A cell's content is parsed the same way as top-level HTML, minus any (unsupported) nested table — table_cell's content model is "paragraph+" only. */
@@ -207,6 +243,39 @@ function parseTableElement(tableEl: Element): PMNode | null {
   return schema.node("table", null, rows);
 }
 
+/**
+ * A list_item's content is `"paragraph block*"`: its leading paragraph
+ * (own text, e.g. `<li>text<ul>...` or `<li><p>text</p>...`) followed by
+ * either further trailing paragraphs or a nested bullet_list/ordered_list.
+ * Reuses `walkHtml` on the `<li>` itself — it already knows how to break
+ * out nested `<ul>/<ol>` as their own "list" blocks (same recursion that
+ * handles a top-level list), so this just re-shapes that generic result
+ * into the schema's specific child ordering, inserting an empty leading
+ * paragraph if the item has no direct text (e.g. `<li><ul>...</ul></li>`).
+ */
+function parseListItemElement(liEl: Element): PMNode {
+  const children: PMNode[] = [];
+  for (const block of walkHtml(liEl)) {
+    if (block.kind === "paragraph") children.push(runsToParagraphNode(block.runs));
+    else if (block.kind === "list") {
+      const listNode = parseListElement(block.el);
+      if (listNode) children.push(listNode);
+    }
+  }
+  if (children.length === 0 || children[0]!.type !== schema.nodes["paragraph"]) {
+    children.unshift(schema.node("paragraph"));
+  }
+  return schema.node("list_item", null, children);
+}
+
+/** No nested-in-cell or malformed (missing `<li>`) handling beyond simply skipping non-`<li>` children — mirrors `parseTableElement`'s "degrade, don't crash" stance for foreign markup. */
+function parseListElement(listEl: Element): PMNode | null {
+  const itemEls = Array.from(listEl.children).filter((c) => c.tagName === "LI");
+  if (itemEls.length === 0) return null;
+  const items = itemEls.map(parseListItemElement);
+  return listEl.tagName === "OL" ? schema.node("ordered_list", null, items) : schema.node("bullet_list", null, items);
+}
+
 function runsToParagraphNode(runs: HtmlRun[]): PMNode {
   const children = runs
     .filter((r) => r.text.length > 0)
@@ -225,7 +294,11 @@ export function parseHtmlToSlice(html: string): Slice | null {
   const doc = new DOMParser().parseFromString(html, "text/html");
   const blocks = walkHtml(doc.body);
   const nodes = blocks
-    .map((b) => (b.kind === "table" ? parseTableElement(b.el) : runsToParagraphNode(b.runs)))
+    .map((b) => {
+      if (b.kind === "table") return parseTableElement(b.el);
+      if (b.kind === "list") return parseListElement(b.el);
+      return runsToParagraphNode(b.runs);
+    })
     .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;
   return new Slice(Fragment.from(nodes), 1, 1);
