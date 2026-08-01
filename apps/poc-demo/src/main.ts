@@ -21,6 +21,7 @@ import {
   deleteRow,
   deleteTable,
   findTableLocationAt,
+  fontSizeAt,
   headingLevelAt,
   insertTable,
   isInTable,
@@ -30,6 +31,7 @@ import {
   paragraphRangeAt,
   setCellSelection,
   setColumnWidths,
+  setFontSize,
   setLineHeight,
   setSelectionAt,
   toggleHeading,
@@ -59,6 +61,7 @@ const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
 const dumpActionsBtn = document.getElementById("dumpActionsBtn") as HTMLButtonElement;
 const fontSelectEl = document.getElementById("fontSelect") as HTMLSelectElement;
+const fontSizeSelectEl = document.getElementById("fontSizeSelect") as HTMLSelectElement;
 const lineHeightSelectEl = document.getElementById("lineHeightSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
@@ -208,6 +211,8 @@ function render(): void {
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
+  const currentFontSize = fontSizeAt(editorState, PAGE_STYLE.fontSizePt);
+  fontSizeSelectEl.value = currentFontSize === "mixed" ? "" : String(currentFontSize);
   lineHeightSelectEl.value = String(lineHeightAt(editorState));
   const inTable = isInTable(editorState);
   addRowBtn.disabled = !inTable;
@@ -359,6 +364,10 @@ async function main(): Promise<void> {
       toggleHeading(editorState, dispatch, level);
     };
   }
+  fontSizeSelectEl.onchange = () => {
+    controller.focus();
+    setFontSize(editorState, dispatch, Number(fontSizeSelectEl.value));
+  };
   lineHeightSelectEl.onchange = () => {
     controller.focus();
     setLineHeight(editorState, dispatch, Number(lineHeightSelectEl.value));

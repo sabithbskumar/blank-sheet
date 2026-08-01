@@ -1,7 +1,8 @@
 import { EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
-import { Node as PMNode, type MarkType, type NodeType } from "prosemirror-model";
+import { Node as PMNode, type Mark, type MarkType, type NodeType } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
+import { HEADING_FONT_SIZES } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import { CellSelection } from "./cellSelection.js";
 import { buildEmptyCell, findTableLocationAt, posInCell, type TableLocation } from "./tableUtil.js";
@@ -212,6 +213,53 @@ export function toggleMark(state: EditorState, mark: MarkType): Transaction {
   if (active) tr.removeMark(from, to, mark);
   else tr.addMark(from, to, mark.create());
   return tr;
+}
+
+/**
+ * Sets font size on the selection — always *sets* (never toggles off), same
+ * "direct set" semantics as `setLineHeight`, not `toggleMark`'s on/off.
+ * Default mark exclusion (a mark type excludes other marks of its own name)
+ * makes `addMark`/`addStoredMark` automatically replace an old `fontSize`
+ * mark with this new one in range — no manual removal step needed, same as
+ * how `link` marks behave in a standard ProseMirror rich-text setup.
+ */
+export function setFontSize(state: EditorState, dispatch: (tr: Transaction) => void, size: number): void {
+  if (state.selection instanceof CellSelection) return; // see toggleMark's own comment on this guard
+  const mark = schema.marks["fontSize"]!.create({ size });
+  const { from, to, empty } = state.selection;
+  dispatch(empty ? state.tr.addStoredMark(mark) : state.tr.addMark(from, to, mark));
+}
+
+/**
+ * The effective font size at the selection — for toolbar control state,
+ * mirrors `lineHeightAt`. Shows the block's NATURAL rendered size (body
+ * default, or the heading-level default) when no explicit `fontSize` mark
+ * is present, not blank — a real font-size box always reflects the actual
+ * current size, and only goes blank ("mixed") when the selection genuinely
+ * spans differing rendered sizes, whether from mixed explicit marks or a
+ * selection spanning both a heading and body text.
+ */
+export function fontSizeAt(state: EditorState, bodyFontSizePt: number): number | "mixed" {
+  const effectiveSize = (marks: readonly Mark[], parent: PMNode): number => {
+    const mark = schema.marks["fontSize"]!.isInSet(marks);
+    if (mark) return mark.attrs["size"] as number;
+    const level = parent.type === schema.nodes["heading"] ? (parent.attrs["level"] as number) : 0;
+    return level > 0 ? (HEADING_FONT_SIZES[level] ?? bodyFontSizePt) : bodyFontSizePt;
+  };
+  const { $from, from, to, empty } = state.selection;
+  if (empty) return effectiveSize(state.storedMarks || $from.marks(), $from.parent);
+
+  let result: number | "mixed" | null = null; // null = nothing seen yet
+  state.doc.nodesBetween(from, to, (node, _pos, parent) => {
+    if (!node.isText || !parent) return;
+    const size = effectiveSize(node.marks, parent);
+    if (result === null) result = size;
+    else if (result !== size) result = "mixed";
+  });
+  // An empty-text range (e.g. the whole selection sits inside an empty
+  // paragraph) never visits the callback above — falls back to that
+  // block's own natural size via the same formula, read off $from.
+  return result ?? effectiveSize($from.marks(), $from.parent);
 }
 
 /**

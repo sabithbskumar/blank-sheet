@@ -52,5 +52,12 @@ export const schema = new Schema({
   marks: {
     strong: {},
     em: {},
+    // `size` is null when created without an explicit value (never happens
+    // in practice — every real `.create()` call passes one), points.
+    // Default mark exclusion (a mark type excludes other marks of its own
+    // name) makes tr.addMark/addStoredMark automatically replace an old
+    // fontSize mark with a new one in the same range — no manual "remove
+    // the old mark first" step needed anywhere.
+    fontSize: { attrs: { size: { default: null } } },
   },
 });

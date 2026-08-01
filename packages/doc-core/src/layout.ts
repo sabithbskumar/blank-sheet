@@ -14,13 +14,15 @@ export interface PageStyle {
   color: RGBA;
 }
 
-/** A maximal run of paragraph text sharing the same bold/italic state. */
+/** A maximal run of paragraph text sharing the same bold/italic/font-size state. */
 interface StyleRun {
   text: string;
   /** Character offset into the paragraph's full text where this run starts. */
   startOffset: number;
   bold: boolean;
   italic: boolean;
+  /** From an explicit fontSize mark; null means "inherit the block's own default size". */
+  fontSizePt: number | null;
 }
 
 /** A shaped glyph, still paragraph-relative (not yet placed on a line). */
@@ -31,6 +33,8 @@ interface ParagraphGlyph {
   /** X-advance in points, already scaled by this glyph's own font's unitsPerEm. */
   advance: number;
   fontId: string;
+  /** This glyph's own resolved size (run's fontSizePt, or the block default already substituted in). */
+  fontSizePt: number;
 }
 
 interface LineGlyph {
@@ -39,6 +43,7 @@ interface LineGlyph {
   advance: number;
   cluster: number;
   fontId: string;
+  fontSizePt: number;
 }
 
 interface Line {
@@ -48,9 +53,11 @@ interface Line {
   charEnd: number;
 }
 
-/** A maximal run of one line's glyphs sharing one font (a bold/italic boundary). */
+/** A maximal run of one line's glyphs sharing one font and size (a bold/italic/fontSize boundary). */
 interface CachedSubRun {
   fontId: string;
+  /** This sub-run's own resolved font size — may differ from a sibling sub-run on the same line. */
+  fontSizePt: number;
   /** Paragraph-relative char offset range (add the paragraph's contentStart at render time). */
   charStart: number;
   charEnd: number;
@@ -102,7 +109,10 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
     const subRuns: CachedSubRun[] = [];
     let subStart = 0;
     for (let i = 1; i <= line.glyphs.length; i++) {
-      const boundary = i === line.glyphs.length || line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId;
+      const boundary =
+        i === line.glyphs.length ||
+        line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId ||
+        line.glyphs[i]!.fontSizePt !== line.glyphs[subStart]!.fontSizePt;
       if (!boundary) continue;
 
       const subGlyphs = line.glyphs.slice(subStart, i);
@@ -111,6 +121,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
 
       subRuns.push({
         fontId: subGlyphs[0]!.fontId,
+        fontSizePt: subGlyphs[0]!.fontSizePt,
         charStart,
         charEnd,
         glyphs: subGlyphs.map((g) => ({
@@ -175,21 +186,27 @@ export function createLayoutCache(): LayoutCache {
   return { paragraphs: new WeakMap(), generation: "" };
 }
 
-// Bold/italic detection is convention-based (matches mark type names, not a
-// specific schema object) so doc-core doesn't need to depend on the app's
-// schema module — any schema naming its marks "strong"/"em" works.
+// Bold/italic/fontSize detection is convention-based (matches mark type
+// names, not a specific schema object) so doc-core doesn't need to depend
+// on the app's schema module — any schema naming its marks
+// "strong"/"em"/"fontSize" (the latter with a numeric `size` attr) works.
 function isBold(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "strong");
 }
 function isItalic(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "em");
 }
+function fontSizeOf(node: PMNode): number | null {
+  const mark = node.marks.find((m) => m.type.name === "fontSize");
+  return mark ? (mark.attrs["size"] as number) : null;
+}
 
 /**
  * Splits a paragraph's inline content into maximal runs of uniform
- * bold/italic state. Adjacent text nodes sharing the same style are merged
- * (ProseMirror doesn't guarantee same-mark text nodes stay joined across
- * edits), so typing doesn't fragment shaping into many tiny runs.
+ * bold/italic/font-size state. Adjacent text nodes sharing the same style
+ * are merged (ProseMirror doesn't guarantee same-mark text nodes stay
+ * joined across edits), so typing doesn't fragment shaping into many tiny
+ * runs.
  */
 function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
   const runs: StyleRun[] = [];
@@ -199,16 +216,17 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
     if (text.length > 0) {
       const bold = forceBold || isBold(child);
       const italic = isItalic(child);
+      const fontSizePt = fontSizeOf(child);
       const last = runs[runs.length - 1];
-      if (last && last.bold === bold && last.italic === italic) {
+      if (last && last.bold === bold && last.italic === italic && last.fontSizePt === fontSizePt) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic });
+        runs.push({ text, startOffset: offset, bold, italic, fontSizePt });
       }
     }
     offset += child.nodeSize;
   });
-  if (runs.length === 0) runs.push({ text: "", startOffset: 0, bold: false, italic: false });
+  if (runs.length === 0) runs.push({ text: "", startOffset: 0, bold: false, italic: false, fontSizePt: null });
   return runs;
 }
 
@@ -218,18 +236,22 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
  * stream. Cross-run kerning loss at a style boundary is correct, expected
  * behavior — there's no such thing as kerning between two different font
  * files. Each glyph's advance uses its own run's font's unitsPerEm, since
- * bold/italic variants of a family aren't guaranteed to share it with regular.
+ * bold/italic variants of a family aren't guaranteed to share it with
+ * regular — and, now, its own resolved size (an explicit fontSize mark, or
+ * the block's own default when the run doesn't have one).
  */
-function shapeParagraph(runs: StyleRun[], fontSet: FontSet, fontSizePt: number): ParagraphGlyph[] {
+function shapeParagraph(runs: StyleRun[], fontSet: FontSet, blockFontSizePt: number): ParagraphGlyph[] {
   const out: ParagraphGlyph[] = [];
   for (const run of runs) {
     if (run.text.length === 0) continue;
     const font = pickFont(fontSet, run.bold, run.italic);
-    const scale = fontSizePt / font.unitsPerEm;
+    const runFontSizePt = run.fontSizePt ?? blockFontSizePt;
+    const scale = runFontSizePt / font.unitsPerEm;
     for (const g of shapeText(font, run.text)) {
       out.push({
         glyphId: g.glyphId,
         cluster: run.startOffset + g.cluster,
+        fontSizePt: runFontSizePt,
         advance: g.xAdvance * scale,
         fontId: font.id,
       });
@@ -300,7 +322,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
       lastBreakX = 0;
     }
 
-    lineGlyphs.push({ glyphId: g.glyphId, x: cursorX, advance, cluster: g.cluster, fontId: g.fontId });
+    lineGlyphs.push({ glyphId: g.glyphId, x: cursorX, advance, cluster: g.cluster, fontId: g.fontId, fontSizePt: g.fontSizePt });
     cursorX += advance;
   }
   rawLines.push(lineGlyphs);
@@ -320,8 +342,14 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
 const INDENT_PT = 18;
 /** Gap between a list marker's own left edge and the indent stop it sits in front of. */
 const MARKER_GAP_PT = 4;
-/** Per-heading-level font size, fixed layout constants like INDENT_PT — line height is derived from these via the body style's own ratio, not a second hardcoded table. */
-const HEADING_FONT_SIZES: Record<number, number> = { 1: 24, 2: 20, 3: 17, 4: 14, 5: 12, 6: 11 };
+/**
+ * Per-heading-level font size, fixed layout constants like INDENT_PT — line
+ * height is derived from these via the body style's own ratio, not a second
+ * hardcoded table. Exported so app code (state.ts's `fontSizeAt`) can show
+ * a heading's real natural size in the font-size toolbar control instead of
+ * hand-duplicating this table.
+ */
+export const HEADING_FONT_SIZES: Record<number, number> = { 1: 24, 2: 20, 3: 17, 4: 14, 5: 12, 6: 11 };
 /** Inner padding between a table cell's border and its text, each side. */
 const CELL_PADDING_PT = 4;
 /** Table grid line thickness. */
@@ -415,6 +443,11 @@ export function layoutDocument(
    * inputs rather than risking two independently-maintained formulas
    * drifting apart.
    */
+  /** A single line's natural (multiplier-1) line height at an arbitrary font size, via the body style's own size-to-line-height ratio — generalizes the heading-specific ratio this function used to inline. */
+  function naturalLineHeightPt(fontSizePt: number): number {
+    return fontSizePt * (style.lineHeightPt / style.fontSizePt);
+  }
+
   function computeLineMetrics(node: PMNode, level: number): LineMetrics {
     const isHeading = level > 0;
     const fontSizePt = isHeading ? (HEADING_FONT_SIZES[level] ?? style.fontSizePt) : style.fontSizePt;
@@ -432,7 +465,7 @@ export function layoutDocument(
     // Exact for ordinary text at multiplier 1 — 11 * (15/11) !== 15 in
     // IEEE754 doubles, so only take the ratio-derived path when a heading
     // is actually involved.
-    const baseLineHeightPt = isHeading ? fontSizePt * (style.lineHeightPt / style.fontSizePt) : style.lineHeightPt;
+    const baseLineHeightPt = isHeading ? naturalLineHeightPt(fontSizePt) : style.lineHeightPt;
     const lineHeightPt = baseLineHeightPt * lineHeightMultiplier;
     // Split evenly above/below rather than added entirely below: keeps
     // multi-line text from looking top-heavy within its own taller line
@@ -451,11 +484,42 @@ export function layoutDocument(
   }
 
   /**
+   * A rendered LINE's effective metrics, widened to fit its tallest run —
+   * `computeLineMetrics` above is per-BLOCK (one nominal size for a whole
+   * paragraph/heading); this is what actually makes a line containing a
+   * larger font-size run visibly taller than its neighbors, the same way an
+   * inline element with a bigger font grows the CSS line box around it.
+   * `blockMetrics` still supplies the paragraph's own lineHeight multiplier
+   * and heading forceBold — both stay block-level, orthogonal to any one
+   * run's size.
+   */
+  function lineMetricsFor(line: CachedLine, blockMetrics: LineMetrics): LineMetrics {
+    if (line.subRuns.length === 0) return blockMetrics; // blank line — nothing to widen for
+    const maxSizePt = Math.max(...line.subRuns.map((r) => r.fontSizePt));
+    if (maxSizePt === blockMetrics.fontSizePt) return blockMetrics; // common case: no mixed sizes on this line
+    const lineHeightMultiplier = blockMetrics.lineHeightPt / naturalLineHeightPt(blockMetrics.fontSizePt);
+    const baseLineHeightPt = naturalLineHeightPt(maxSizePt);
+    const lineHeightPt = baseLineHeightPt * lineHeightMultiplier;
+    return {
+      fontSizePt: maxSizePt,
+      lineHeightPt,
+      extraLeadingPt: lineHeightPt - baseLineHeightPt,
+      ascenderPt: fontSet.regular.ascender * (maxSizePt / fontSet.regular.unitsPerEm),
+      forceBold: blockMetrics.forceBold,
+    };
+  }
+
+  /**
    * Pushes one cached line's glyph run(s) (plus an optional list marker on
    * its first line) into `items` at an already-computed baseline `originY`.
    * Extracted out of `emitParagraph` so `emitOversizedRow` can push lines
    * one at a time, interleaved across several cells, using the exact same
-   * item-shape logic instead of a second hand-maintained copy.
+   * item-shape logic instead of a second hand-maintained copy. `metrics`
+   * must be this specific LINE's own effective metrics (`lineMetricsFor`),
+   * not the block's nominal ones — its `lineHeightPt` is shared by every
+   * item pushed here (the line's common baseline slot), but each sub-run's
+   * OWN `fontSizePt` (not `metrics.fontSizePt`) drives that run's glyph
+   * scale, so mixed sizes on one line each render correctly.
    */
   function pushLineItems(
     line: CachedLine,
@@ -493,7 +557,12 @@ export function layoutDocument(
           originX: originXAtDepth,
           originY,
           fontId: subRun.fontId,
-          fontSizePt,
+          // This sub-run's OWN resolved size (may differ from a sibling
+          // sub-run sharing this line), not the line-level `fontSizePt`
+          // above — `lineHeightPt` (the line's shared height/baseline
+          // slot) stays uniform across every item on the line; the glyph
+          // scale doesn't.
+          fontSizePt: subRun.fontSizePt,
           lineHeightPt,
           color: style.color,
           // Reused by reference, unmodified — the entire point of caching
@@ -561,13 +630,19 @@ export function layoutDocument(
     override?: { originX: number; startY: number; widthPt: number; cellBounds?: GlyphRunItem["cellBounds"]; measureOnly: boolean },
   ): number {
     const metrics = computeLineMetrics(node, level);
-    const { lineHeightPt, extraLeadingPt, ascenderPt, forceBold } = metrics;
+    const { forceBold } = metrics;
     const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth;
     const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth;
     const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold);
     let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
+      // Widened to fit this line's own tallest run when it contains a
+      // larger font-size mark than the block's own nominal size — the
+      // common case (no mixed sizes) is just `metrics` again, no extra cost.
+      const lineMetrics = lineMetricsFor(line, metrics);
+      const { lineHeightPt, extraLeadingPt, ascenderPt } = lineMetrics;
+
       // Pagination bookkeeping is NOT part of the cache — a paragraph's own
       // shape never changes, but which page its lines fall on can (earlier
       // content may have grown/shrunk by whole lines), so this stays a
@@ -581,7 +656,7 @@ export function layoutDocument(
       const originY = y + extraLeadingPt / 2 + ascenderPt;
 
       if (!override?.measureOnly) {
-        pushLineItems(line, contentStart, lineIndex, originXAtDepth, originY, metrics, marker, depth, override?.cellBounds);
+        pushLineItems(line, contentStart, lineIndex, originXAtDepth, originY, lineMetrics, marker, depth, override?.cellBounds);
       }
 
       consumed += lineHeightPt;
@@ -738,7 +813,9 @@ export function layoutDocument(
             contentStart: paraContentStart,
             line,
             lineIndex,
-            metrics,
+            // Per-LINE, not the paragraph's flat nominal metrics — same
+            // mixed-size widening as emitParagraph's normal path.
+            metrics: lineMetricsFor(line, metrics),
             gapAfterPt: lineIndex === cachedLines.length - 1 ? style.paragraphSpacingPt : 0,
           });
         });

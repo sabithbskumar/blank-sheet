@@ -16,6 +16,8 @@ function renderTextNode(node: PMNode): string {
   let text = escapeHtml(node.text ?? "");
   if (schema.marks["strong"]!.isInSet(node.marks)) text = `<strong>${text}</strong>`;
   if (schema.marks["em"]!.isInSet(node.marks)) text = `<em>${text}</em>`;
+  const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
+  if (fontSizeMark) text = `<span style="font-size:${fontSizeMark.attrs["size"] as number}pt">${text}</span>`;
   return text;
 }
 
@@ -115,6 +117,15 @@ interface HtmlRun {
   text: string;
   strong: boolean;
   em: boolean;
+  fontSize: number | null;
+}
+
+/** Extracts `font-size:Npt` from an element's inline `style` attribute — the shape `renderTextNode`'s own `<span style="font-size:Npt">` emits, and what most modern clipboard sources (Google Docs included) already produce for size. */
+function parseFontSizePt(el: Element): number | null {
+  const style = el.getAttribute("style");
+  if (!style) return null;
+  const match = /font-size:\s*([\d.]+)pt/i.exec(style);
+  return match ? Number(match[1]) : null;
 }
 
 type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: Element };
@@ -142,12 +153,12 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [] });
   };
 
-  function visit(node: Node, strong: boolean, em: boolean, depth: number): void {
+  function visit(node: Node, strong: boolean, em: boolean, fontSize: number | null, depth: number): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em });
+      if (text && runs) runs.push({ text, strong, em, fontSize });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -165,12 +176,15 @@ function walkHtml(root: Node): HtmlBlock[] {
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
     const nextEm = em || el.tagName === "EM" || el.tagName === "I";
+    // Latest-wins (not OR'd like strong/em): a nested element's own explicit
+    // size overrides an ancestor's, matching real CSS font-size inheritance.
+    const nextFontSize = parseFontSizePt(el) ?? fontSize;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
-    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, depth + 1);
+    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextFontSize, depth + 1);
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, null, 0);
   return blocks.filter((b, i) => b.kind === "table" || b.runs.length > 0 || i === 0);
 }
 
@@ -200,6 +214,7 @@ function runsToParagraphNode(runs: HtmlRun[]): PMNode {
       const marks: Mark[] = [];
       if (r.strong) marks.push(schema.marks["strong"]!.create());
       if (r.em) marks.push(schema.marks["em"]!.create());
+      if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
       return schema.text(r.text, marks);
     });
   return schema.node("paragraph", null, children);
