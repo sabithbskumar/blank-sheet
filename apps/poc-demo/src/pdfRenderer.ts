@@ -24,6 +24,31 @@ export interface RenderToPdfOptions {
   signal?: AbortSignal;
 }
 
+// Same fractions of fontSizePt as canvasRenderer.ts's paintDecorations —
+// kept in sync by hand since the two renderers don't share a decoration
+// helper, matching how glyph painting itself is independently implemented
+// in each (Path2D fill vs. PDF text operators).
+const UNDERLINE_OFFSET_RATIO = 0.12;
+const STRIKE_OFFSET_RATIO = -0.3;
+const DECORATION_THICKNESS_RATIO = 0.06;
+
+interface DecoratableGlyphRun {
+  originX: number;
+  originY: number;
+  fontSizePt: number;
+  color: { r: number; g: number; b: number };
+  underline: boolean;
+  strike: boolean;
+  glyphs: { x: number; advance: number }[];
+}
+
+function runWidth(item: DecoratableGlyphRun): number {
+  const last = item.glyphs[item.glyphs.length - 1];
+  if (!last) return 0;
+  const first = item.glyphs[0]!;
+  return last.x + last.advance - first.x;
+}
+
 /**
  * Renders a DisplayList to PDF bytes as real, selectable/searchable text —
  * each font variant is embedded once (whole file, not subsetted: pdf-lib
@@ -114,6 +139,23 @@ export async function renderToPdf(
 
       ops.push(endText(), popGraphicsState());
       pdfPage.pushOperators(...ops);
+
+      if (item.underline || item.strike) {
+        const width = runWidth(item);
+        if (width > 0) {
+          const startX = item.originX + item.glyphs[0]!.x;
+          const thickness = item.fontSizePt * DECORATION_THICKNESS_RATIO;
+          const color = rgb(item.color.r, item.color.g, item.color.b);
+          if (item.underline) {
+            const yTop = item.originY + item.fontSizePt * UNDERLINE_OFFSET_RATIO - thickness / 2;
+            pdfPage.drawRectangle({ x: startX, y: pageHeight - yTop - thickness, width, height: thickness, color });
+          }
+          if (item.strike) {
+            const yTop = item.originY + item.fontSizePt * STRIKE_OFFSET_RATIO - thickness / 2;
+            pdfPage.drawRectangle({ x: startX, y: pageHeight - yTop - thickness, width, height: thickness, color });
+          }
+        }
+      }
     }
 
     options?.onProgress?.({ done: page.pageIndex + 1, total });

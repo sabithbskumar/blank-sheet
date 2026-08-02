@@ -84,5 +84,7 @@ export const schema = new Schema({
     // fontSize mark with a new one in the same range — no manual "remove
     // the old mark first" step needed anywhere.
     fontSize: { attrs: { size: { default: null } } },
+    underline: {},
+    strike: {},
   },
 });

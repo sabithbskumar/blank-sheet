@@ -77,6 +77,8 @@ const fontSizeSelectEl = document.getElementById("fontSizeSelect") as HTMLSelect
 const lineHeightSelectEl = document.getElementById("lineHeightSelect") as HTMLSelectElement;
 const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
+const underlineBtn = document.getElementById("underlineBtn") as HTMLButtonElement;
+const strikeBtn = document.getElementById("strikeBtn") as HTMLButtonElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
 const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
 const headingBtns: [number, HTMLButtonElement][] = [1, 2, 3, 4, 5, 6].map((level) => [
@@ -236,6 +238,8 @@ function render(): void {
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
+  underlineBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.underline));
+  strikeBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strike));
   bulletListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.bullet_list));
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
@@ -387,6 +391,14 @@ async function main(): Promise<void> {
   italicBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.em));
+  };
+  underlineBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.underline));
+  };
+  strikeBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.strike));
   };
   bulletListBtn.onclick = () => {
     controller.focus();

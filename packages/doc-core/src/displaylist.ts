@@ -54,6 +54,9 @@ interface GlyphRunFields {
   /** Final line height for this run's line, multiplier already applied — the single source of truth for its vertical extent; consumers must never re-derive it from fontSizePt. */
   lineHeightPt: number;
   color: RGBA;
+  /** Whether this whole run gets an underline/strikethrough line drawn under/through it — renderers derive the line's span from this run's own glyphs, not from font glyph outlines. */
+  underline: boolean;
+  strike: boolean;
   glyphs: PositionedGlyph[];
 }
 

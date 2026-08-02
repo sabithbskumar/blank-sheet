@@ -16,6 +16,8 @@ function renderTextNode(node: PMNode): string {
   let text = escapeHtml(node.text ?? "");
   if (schema.marks["strong"]!.isInSet(node.marks)) text = `<strong>${text}</strong>`;
   if (schema.marks["em"]!.isInSet(node.marks)) text = `<em>${text}</em>`;
+  if (schema.marks["underline"]!.isInSet(node.marks)) text = `<u>${text}</u>`;
+  if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
   if (fontSizeMark) text = `<span style="font-size:${fontSizeMark.attrs["size"] as number}pt">${text}</span>`;
   return text;
@@ -172,6 +174,8 @@ interface HtmlRun {
   text: string;
   strong: boolean;
   em: boolean;
+  underline: boolean;
+  strike: boolean;
   fontSize: number | null;
 }
 
@@ -226,12 +230,12 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
   };
 
-  function visit(node: Node, strong: boolean, em: boolean, fontSize: number | null, depth: number): void {
+  function visit(node: Node, strong: boolean, em: boolean, underline: boolean, strike: boolean, fontSize: number | null, depth: number): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, fontSize });
+      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -261,7 +265,7 @@ function walkHtml(root: Node): HtmlBlock[] {
       // THAT block (not the next one) as the heading before moving on.
       breakParagraph();
       const nextFontSize = parseFontSizePt(el) ?? fontSize;
-      for (const child of Array.from(el.childNodes)) visit(child, strong, em, nextFontSize, depth + 1);
+      for (const child of Array.from(el.childNodes)) visit(child, strong, em, underline, strike, nextFontSize, depth + 1);
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") current.headingLevel = headingLevel;
       blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
@@ -269,15 +273,17 @@ function walkHtml(root: Node): HtmlBlock[] {
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
     const nextEm = em || el.tagName === "EM" || el.tagName === "I";
+    const nextUnderline = underline || el.tagName === "U";
+    const nextStrike = strike || el.tagName === "S" || el.tagName === "STRIKE" || el.tagName === "DEL";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
     // size overrides an ancestor's, matching real CSS font-size inheritance.
     const nextFontSize = parseFontSizePt(el) ?? fontSize;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
-    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextFontSize, depth + 1);
+    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, depth + 1);
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, null, 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, 0);
   // `blocks` always starts pre-seeded with one empty paragraph placeholder
   // (so `currentRuns()` always has somewhere to push text before the first
   // real paragraph break is seen) — dropped here like any other empty
@@ -350,6 +356,8 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
       const marks: Mark[] = [];
       if (r.strong) marks.push(schema.marks["strong"]!.create());
       if (r.em) marks.push(schema.marks["em"]!.create());
+      if (r.underline) marks.push(schema.marks["underline"]!.create());
+      if (r.strike) marks.push(schema.marks["strike"]!.create());
       if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
       return schema.text(r.text, marks);
     });

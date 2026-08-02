@@ -133,6 +133,11 @@ export function setupInput(
       dispatch(toggleMark(state, schema.marks.em));
       return;
     }
+    if (mod && e.key.toLowerCase() === "u") {
+      e.preventDefault();
+      dispatch(toggleMark(state, schema.marks.underline));
+      return;
+    }
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       dispatch(selectAll(state));

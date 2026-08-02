@@ -33,13 +33,15 @@ const FOOTER_BOTTOM_GAP_PT = 6;
 /** Vertical space reserved for the footer, anchored a fixed distance from the physical page bottom. */
 const FOOTER_RESERVE_PT = FOOTER_LINE_HEIGHT_PT + FOOTER_BOTTOM_GAP_PT;
 
-/** A maximal run of paragraph text sharing the same bold/italic/font-size state. */
+/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike state. */
 interface StyleRun {
   text: string;
   /** Character offset into the paragraph's full text where this run starts. */
   startOffset: number;
   bold: boolean;
   italic: boolean;
+  underline: boolean;
+  strike: boolean;
   /** From an explicit fontSize mark; null means "inherit the block's own default size". */
   fontSizePt: number | null;
 }
@@ -54,6 +56,15 @@ interface ParagraphGlyph {
   fontId: string;
   /** This glyph's own resolved size (run's fontSizePt, or the block default already substituted in). */
   fontSizePt: number;
+  /**
+   * Carried straight through from the owning StyleRun (unlike bold/italic,
+   * which are consumed by font SELECTION and then dropped): underline/strike
+   * don't pick a font, they're a decoration the renderer draws separately,
+   * so they need to survive all the way to the GlyphRunItem the renderer
+   * actually reads.
+   */
+  underline: boolean;
+  strike: boolean;
 }
 
 interface LineGlyph {
@@ -63,6 +74,8 @@ interface LineGlyph {
   cluster: number;
   fontId: string;
   fontSizePt: number;
+  underline: boolean;
+  strike: boolean;
 }
 
 interface Line {
@@ -72,11 +85,13 @@ interface Line {
   charEnd: number;
 }
 
-/** A maximal run of one line's glyphs sharing one font and size (a bold/italic/fontSize boundary). */
+/** A maximal run of one line's glyphs sharing one font, size, underline, and strike state (a bold/italic/fontSize/underline/strike boundary). */
 interface CachedSubRun {
   fontId: string;
   /** This sub-run's own resolved font size — may differ from a sibling sub-run on the same line. */
   fontSizePt: number;
+  underline: boolean;
+  strike: boolean;
   /** Paragraph-relative char offset range (add the paragraph's contentStart at render time). */
   charStart: number;
   charEnd: number;
@@ -131,7 +146,9 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
       const boundary =
         i === line.glyphs.length ||
         line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId ||
-        line.glyphs[i]!.fontSizePt !== line.glyphs[subStart]!.fontSizePt;
+        line.glyphs[i]!.fontSizePt !== line.glyphs[subStart]!.fontSizePt ||
+        line.glyphs[i]!.underline !== line.glyphs[subStart]!.underline ||
+        line.glyphs[i]!.strike !== line.glyphs[subStart]!.strike;
       if (!boundary) continue;
 
       const subGlyphs = line.glyphs.slice(subStart, i);
@@ -141,6 +158,8 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
       subRuns.push({
         fontId: subGlyphs[0]!.fontId,
         fontSizePt: subGlyphs[0]!.fontSizePt,
+        underline: subGlyphs[0]!.underline,
+        strike: subGlyphs[0]!.strike,
         charStart,
         charEnd,
         glyphs: subGlyphs.map((g) => ({
@@ -231,15 +250,22 @@ export function createLayoutCache(): LayoutCache {
   return { paragraphs: new WeakMap(), generation: "" };
 }
 
-// Bold/italic/fontSize detection is convention-based (matches mark type
-// names, not a specific schema object) so doc-core doesn't need to depend
-// on the app's schema module — any schema naming its marks
-// "strong"/"em"/"fontSize" (the latter with a numeric `size` attr) works.
+// Bold/italic/underline/strike/fontSize detection is convention-based
+// (matches mark type names, not a specific schema object) so doc-core
+// doesn't need to depend on the app's schema module — any schema naming its
+// marks "strong"/"em"/"underline"/"strike"/"fontSize" (the latter with a
+// numeric `size` attr) works.
 function isBold(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "strong");
 }
 function isItalic(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "em");
+}
+function isUnderline(node: PMNode): boolean {
+  return node.marks.some((m) => m.type.name === "underline");
+}
+function isStrike(node: PMNode): boolean {
+  return node.marks.some((m) => m.type.name === "strike");
 }
 function fontSizeOf(node: PMNode): number | null {
   const mark = node.marks.find((m) => m.type.name === "fontSize");
@@ -248,10 +274,10 @@ function fontSizeOf(node: PMNode): number | null {
 
 /**
  * Splits a paragraph's inline content into maximal runs of uniform
- * bold/italic/font-size state. Adjacent text nodes sharing the same style
- * are merged (ProseMirror doesn't guarantee same-mark text nodes stay
- * joined across edits), so typing doesn't fragment shaping into many tiny
- * runs.
+ * bold/italic/underline/strike/font-size state. Adjacent text nodes sharing
+ * the same style are merged (ProseMirror doesn't guarantee same-mark text
+ * nodes stay joined across edits), so typing doesn't fragment shaping into
+ * many tiny runs.
  */
 function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
   const runs: StyleRun[] = [];
@@ -261,17 +287,28 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
     if (text.length > 0) {
       const bold = forceBold || isBold(child);
       const italic = isItalic(child);
+      const underline = isUnderline(child);
+      const strike = isStrike(child);
       const fontSizePt = fontSizeOf(child);
       const last = runs[runs.length - 1];
-      if (last && last.bold === bold && last.italic === italic && last.fontSizePt === fontSizePt) {
+      if (
+        last &&
+        last.bold === bold &&
+        last.italic === italic &&
+        last.underline === underline &&
+        last.strike === strike &&
+        last.fontSizePt === fontSizePt
+      ) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic, fontSizePt });
+        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt });
       }
     }
     offset += child.nodeSize;
   });
-  if (runs.length === 0) runs.push({ text: "", startOffset: 0, bold: false, italic: false, fontSizePt: null });
+  if (runs.length === 0) {
+    runs.push({ text: "", startOffset: 0, bold: false, italic: false, underline: false, strike: false, fontSizePt: null });
+  }
   return runs;
 }
 
@@ -299,6 +336,8 @@ function shapeParagraph(runs: StyleRun[], fontSet: FontSet, blockFontSizePt: num
         fontSizePt: runFontSizePt,
         advance: g.xAdvance * scale,
         fontId: font.id,
+        underline: run.underline,
+        strike: run.strike,
       });
     }
   }
@@ -353,6 +392,8 @@ function buildFooterItem(
     fontSizePt: FOOTER_FONT_SIZE_PT,
     lineHeightPt: FOOTER_LINE_HEIGHT_PT,
     color: style.color,
+    underline: false,
+    strike: false,
     glyphs,
   };
 }
@@ -437,7 +478,16 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
       lastBreakX = 0;
     }
 
-    lineGlyphs.push({ glyphId: g.glyphId, x: cursorX, advance, cluster: g.cluster, fontId: g.fontId, fontSizePt: g.fontSizePt });
+    lineGlyphs.push({
+      glyphId: g.glyphId,
+      x: cursorX,
+      advance,
+      cluster: g.cluster,
+      fontId: g.fontId,
+      fontSizePt: g.fontSizePt,
+      underline: g.underline,
+      strike: g.strike,
+    });
     cursorX += advance;
   }
   rawLines.push(lineGlyphs);
@@ -674,6 +724,9 @@ export function layoutDocument(
         fontSizePt,
         lineHeightPt,
         color: style.color,
+        // An empty line has no text to underline/strike through.
+        underline: false,
+        strike: false,
         glyphs: EMPTY_GLYPHS as PositionedGlyph[],
         docPosStart: contentStart + line.charStart,
         docPosEnd: contentStart + line.charEnd,
@@ -694,6 +747,8 @@ export function layoutDocument(
           fontSizePt: subRun.fontSizePt,
           lineHeightPt,
           color: style.color,
+          underline: subRun.underline,
+          strike: subRun.strike,
           // Reused by reference, unmodified — the entire point of caching
           // clusterOffset instead of an absolute docPos. Zero per-glyph
           // allocation on a shape-cache hit.
@@ -724,6 +779,9 @@ export function layoutDocument(
         fontSizePt,
         lineHeightPt,
         color: style.color,
+        // A list marker (bullet/number) is never underlined/struck through.
+        underline: false,
+        strike: false,
         glyphs: shapeMarkerGlyphs(marker, font, fontSizePt),
         docPosStart: contentStart,
         docPosEnd: contentStart,

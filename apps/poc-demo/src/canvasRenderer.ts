@@ -68,6 +68,41 @@ function addGlyphToPath(runPath: Path2D, font: LoadedFont, run: PaintableGlyphRu
   });
 }
 
+// Fractions of fontSizePt, the standard-ish offsets word processors use in
+// the absence of real font underline/strikethrough metrics (fonts.ts's
+// LoadedFont doesn't expose the post table's underlinePosition/Thickness) —
+// underlineY sits just below the baseline, strikeY roughly through
+// lowercase x-height.
+const UNDERLINE_OFFSET_RATIO = 0.12;
+const STRIKE_OFFSET_RATIO = -0.3;
+const DECORATION_THICKNESS_RATIO = 0.06;
+
+/** Runs the length of one glyph run (first glyph's x to last glyph's x+advance) — 0 for an empty run. */
+function runWidth(item: PaintableGlyphRun): number {
+  const last = item.glyphs[item.glyphs.length - 1];
+  if (!last) return 0;
+  const first = item.glyphs[0]!;
+  return last.x + last.advance - first.x;
+}
+
+/** Draws an underline and/or strikethrough line spanning one glyph run, if it has either. */
+function paintDecorations(ctx: CanvasRenderingContext2D, item: PaintableGlyphRun): void {
+  if (!item.underline && !item.strike) return;
+  const width = runWidth(item);
+  if (width <= 0) return;
+  const startX = item.originX + item.glyphs[0]!.x;
+  const thickness = item.fontSizePt * DECORATION_THICKNESS_RATIO;
+  ctx.fillStyle = rgbaToCss(item.color);
+  if (item.underline) {
+    const y = item.originY + item.fontSizePt * UNDERLINE_OFFSET_RATIO;
+    ctx.fillRect(startX, y - thickness / 2, width, thickness);
+  }
+  if (item.strike) {
+    const y = item.originY + item.fontSizePt * STRIKE_OFFSET_RATIO;
+    ctx.fillRect(startX, y - thickness / 2, width, thickness);
+  }
+}
+
 /** Paints one page's display list into a 2D context already scaled so 1 unit = 1pt. */
 export function paintPageToContext(
   ctx: CanvasRenderingContext2D,
@@ -96,6 +131,7 @@ export function paintPageToContext(
       addGlyphToPath(runPath, font, item, glyph);
     }
     ctx.fill(runPath);
+    paintDecorations(ctx, item);
   }
 }
 

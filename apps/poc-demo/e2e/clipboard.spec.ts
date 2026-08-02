@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, dispatchClipboard, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * All scenarios run as steps of ONE test, against one page, in order,
@@ -199,4 +199,43 @@ test("clipboard: pasting external HTML with a px font-size keeps its size, conve
   await expect(page.locator("#fontSizeSelect")).toHaveValue("18");
   const text = await getPdfText(page);
   expect(text).toContain("PxSizedText");
+});
+
+test("clipboard: underline/strike round-trip through copy -> paste, and external <u>/<s> parse to the same marks (regression)", async ({ page }) => {
+  await gotoEditor(page);
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("UnderStrike");
+  await waitForIdle(page);
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "Under".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.keyboard.press("Control+u");
+  await page.keyboard.press("ArrowRight");
+  for (let i = 0; i < "Strike".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#strikeBtn").click();
+  await waitForIdle(page);
+
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "UnderStrike".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  const copyResult = await dispatchClipboard(page, "copy");
+  expect(copyResult["text/html"], "html output includes <u> and <s>").toMatch(/<u>/);
+  expect(copyResult["text/html"]).toMatch(/<s>/);
+  expect(copyResult["text/plain"]).toBe("UnderStrike");
+
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await dispatchClipboard(page, "paste", copyResult);
+  await waitForIdle(page);
+  const text = await getPdfText(page);
+  expect(text.match(/UnderStrike/g)?.length, "both the original and the pasted copy appear").toBe(2);
+
+  // External HTML with <u>/<s> tags (e.g. copied from a web page, which
+  // never emits our own <span style="font-size:...pt"> shape) should parse
+  // to the same marks our own serializer round-trips.
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await dispatchClipboard(page, "paste", { "text/html": "<u>PastedUnderline</u>" });
+  await waitForIdle(page);
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "PastedUnderline".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await expect(page.locator("#underlineBtn"), "external <u> parses to the underline mark").toHaveClass(/active/);
 });
