@@ -175,15 +175,31 @@ interface HtmlRun {
   fontSize: number | null;
 }
 
-/** Extracts `font-size:Npt` from an element's inline `style` attribute — the shape `renderTextNode`'s own `<span style="font-size:Npt">` emits, and what most modern clipboard sources (Google Docs included) already produce for size. */
+const PX_PER_PT = 4 / 3;
+
+/**
+ * Extracts a font size from an element's inline `style` attribute, in
+ * points. `pt` is the shape `renderTextNode`'s own
+ * `<span style="font-size:Npt">` emits, and what Google Docs/Word also
+ * produce — but a plain webpage's "Copy" almost always carries computed
+ * styles in `px` instead (browsers report/serialize computed font-size in
+ * px, not pt), so without this branch pasting from an ordinary web page
+ * silently lost size every time.
+ */
 function parseFontSizePt(el: Element): number | null {
   const style = el.getAttribute("style");
   if (!style) return null;
-  const match = /font-size:\s*([\d.]+)pt/i.exec(style);
-  return match ? Number(match[1]) : null;
+  const ptMatch = /font-size:\s*([\d.]+)pt/i.exec(style);
+  if (ptMatch) return Number(ptMatch[1]);
+  const pxMatch = /font-size:\s*([\d.]+)px/i.exec(style);
+  if (pxMatch) return Number(pxMatch[1]) / PX_PER_PT;
+  return null;
 }
 
-type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: Element } | { kind: "list"; el: Element };
+type HtmlBlock =
+  | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number }
+  | { kind: "table"; el: Element }
+  | { kind: "list"; el: Element };
 
 /**
  * Walks a detached (never-attached-to-the-page) parsed HTML document into a
@@ -197,15 +213,17 @@ type HtmlBlock = { kind: "paragraph"; runs: HtmlRun[] } | { kind: "table"; el: E
  * tag but its text content is kept by default recursion — no
  * special-casing needed and nothing ever throws on unrecognized markup.
  */
+const HEADING_TAG_LEVEL: Record<string, number> = { H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6 };
+
 function walkHtml(root: Node): HtmlBlock[] {
-  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [] }];
+  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [], headingLevel: 0 }];
   const currentRuns = (): HtmlRun[] | null => {
     const last = blocks[blocks.length - 1]!;
     return last.kind === "paragraph" ? last.runs : null;
   };
   const breakParagraph = (): void => {
     const last = blocks[blocks.length - 1];
-    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [] });
+    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
   };
 
   function visit(node: Node, strong: boolean, em: boolean, fontSize: number | null, depth: number): void {
@@ -226,13 +244,27 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (el.tagName === "TABLE") {
       breakParagraph();
       blocks.push({ kind: "table", el });
-      blocks.push({ kind: "paragraph", runs: [] });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
       return;
     }
     if (el.tagName === "UL" || el.tagName === "OL") {
       breakParagraph();
       blocks.push({ kind: "list", el });
-      blocks.push({ kind: "paragraph", runs: [] });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      return;
+    }
+    const headingLevel = HEADING_TAG_LEVEL[el.tagName];
+    if (headingLevel) {
+      // A heading's own text is a block unto itself, never merged with
+      // whatever precedes or follows it — close out any pending paragraph
+      // first, visit this element's children into a fresh block, then tag
+      // THAT block (not the next one) as the heading before moving on.
+      breakParagraph();
+      const nextFontSize = parseFontSizePt(el) ?? fontSize;
+      for (const child of Array.from(el.childNodes)) visit(child, strong, em, nextFontSize, depth + 1);
+      const current = blocks[blocks.length - 1]!;
+      if (current.kind === "paragraph") current.headingLevel = headingLevel;
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
       return;
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
@@ -261,7 +293,7 @@ function walkHtml(root: Node): HtmlBlock[] {
 
 /** A cell's content is parsed the same way as top-level HTML, minus any (unsupported) nested table — table_cell's content model is "paragraph+" only. */
 function parseTableCell(cellEl: Element): PMNode {
-  const paragraphBlocks = walkHtml(cellEl).filter((b): b is { kind: "paragraph"; runs: HtmlRun[] } => b.kind === "paragraph" && b.runs.length > 0);
+  const paragraphBlocks = walkHtml(cellEl).filter((b): b is Extract<HtmlBlock, { kind: "paragraph" }> => b.kind === "paragraph" && b.runs.length > 0);
   const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs)) : [schema.node("paragraph")];
   return schema.node("table_cell", null, content);
 }
@@ -311,8 +343,8 @@ function parseListElement(listEl: Element): PMNode | null {
   return listEl.tagName === "OL" ? schema.node("ordered_list", null, items) : schema.node("bullet_list", null, items);
 }
 
-function runsToParagraphNode(runs: HtmlRun[]): PMNode {
-  const children = runs
+function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
+  return runs
     .filter((r) => r.text.length > 0)
     .map((r) => {
       const marks: Mark[] = [];
@@ -321,21 +353,36 @@ function runsToParagraphNode(runs: HtmlRun[]): PMNode {
       if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
       return schema.text(r.text, marks);
     });
+}
+
+/** Table cells and list items only ever hold plain paragraphs (their content models don't include heading) — any heading level walkHtml assigned in that context is deliberately dropped. */
+function runsToParagraphNode(runs: HtmlRun[]): PMNode {
+  return schema.node("paragraph", null, runsToTextNodes(runs));
+}
+
+/** Top-level (or nested-list-item-leading-text) content: a heading level > 0 produces a real `heading` node instead of a `paragraph`, so pasted `<h1>`-`<h6>` text keeps its level. */
+function runsToBlockNode(runs: HtmlRun[], headingLevel: number): PMNode {
+  const children = runsToTextNodes(runs);
+  if (headingLevel > 0) return schema.node("heading", { level: headingLevel }, children);
   return schema.node("paragraph", null, children);
 }
 
 /**
- * Only a paragraph/heading boundary should be "open" (merge with whatever
+ * Only a plain paragraph boundary should be "open" (merge with whatever
  * surrounds the paste point, e.g. inserting mid-sentence without splitting
- * it into a new block) — a table or list is already a complete, closed
- * structure, and marking that boundary open too is what let a select-all
- * paste-over-itself on a document that's nothing but one list confuse
- * ProseMirror's replace-fitting into leaving a stray leading empty
- * paragraph before the re-inserted list (regression: the list round-tripped
- * correctly, but with unwanted extra blank content in front of it).
+ * it into a new block) — a table, list, or heading is already a complete,
+ * closed structure, and marking that boundary open too risks ProseMirror's
+ * replace-fitting silently unwrapping it into the surrounding textblock
+ * instead of keeping it a distinct block. Concretely verified for both:
+ * marking a list boundary open let a select-all paste-over-itself on a
+ * document that's nothing but one list leave a stray leading empty
+ * paragraph before the re-inserted list; marking a heading boundary open
+ * let a pasted `<h2>` at a caret inside existing paragraph text get its
+ * text silently merged into that paragraph, losing its heading-ness
+ * entirely instead of becoming its own heading block.
  */
 function isMergeableBoundary(node: PMNode): boolean {
-  return node.type === schema.nodes["paragraph"] || node.type === schema.nodes["heading"];
+  return node.type === schema.nodes["paragraph"];
 }
 
 /** Returns null when the HTML contains no usable text (e.g. an empty clipboard payload). */
@@ -346,7 +393,7 @@ export function parseHtmlToSlice(html: string): Slice | null {
     .map((b) => {
       if (b.kind === "table") return parseTableElement(b.el);
       if (b.kind === "list") return parseListElement(b.el);
-      return runsToParagraphNode(b.runs);
+      return runsToBlockNode(b.runs, b.headingLevel);
     })
     .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;

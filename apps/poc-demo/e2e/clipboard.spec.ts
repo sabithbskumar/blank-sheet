@@ -159,3 +159,44 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
     expect(afterH, "second paste inserted after the first, not replacing it again").toContain("AAABBB");
   });
 });
+
+test("clipboard: pasting an external <h2> keeps its heading level (regression)", async ({ page }) => {
+  // walkHtml had no heading handling at all — an external <h1>-<h6> (e.g.
+  // copied from a web page) was silently flattened into a plain paragraph,
+  // losing the heading entirely.
+  await gotoEditor(page);
+  await clickAt(page, 0, 96, 110);
+  await page.keyboard.press("Home");
+  await dispatchClipboard(page, "paste", { "text/html": "<h2>PastedHeading</h2><p>PastedBody</p>" });
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await expect(page.locator("#h2Btn"), "pasted <h2> is a real heading, not a flattened paragraph").toHaveClass(/active/);
+  const text = await getPdfText(page);
+  expect(text).toContain("PastedHeading");
+  expect(text).toContain("PastedBody");
+});
+
+test("clipboard: pasting external HTML with a px font-size keeps its size, converted to pt (regression)", async ({ page }) => {
+  // parseFontSizePt only recognized "font-size:Npt" — the shape our own
+  // serializer emits — but an ordinary web page's "Copy" almost always
+  // carries computed styles in px instead, which silently lost size
+  // entirely on paste.
+  await gotoEditor(page);
+  await clickAt(page, 0, 96, 110);
+  await page.keyboard.press("Home");
+  await dispatchClipboard(page, "paste", { "text/html": '<span style="font-size:24px">PxSizedText</span>' });
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+Home");
+  // Select only the pasted run, not the whole (now-merged) line — it sits
+  // inline at the very start of the target paragraph, ahead of that
+  // paragraph's own differently-sized text.
+  for (let i = 0; i < "PxSizedText".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await waitForIdle(page);
+  // 24px / (4/3 px-per-pt) = 18pt.
+  await expect(page.locator("#fontSizeSelect")).toHaveValue("18");
+  const text = await getPdfText(page);
+  expect(text).toContain("PxSizedText");
+});
