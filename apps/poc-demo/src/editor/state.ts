@@ -111,6 +111,79 @@ export function deleteForward(state: EditorState): Transaction | null {
   return state.tr.delete(from, to + 1);
 }
 
+/**
+ * Delete at the very end of a list item's own last child (almost always
+ * its leading paragraph — see the childCount check below) merges the NEXT
+ * list item into it: the next item's leading paragraph's text is appended
+ * onto this one, and any further trailing content it had (e.g. a nested
+ * sublist) is kept, now as this item's own trailing content, and the next
+ * item itself is removed.
+ *
+ * `deleteForward`'s plain `tr.delete(from, to+1)` — which works for two
+ * plain sibling paragraphs, where the only thing between them is a single
+ * close/open boundary — isn't enough here: two sibling list_items add an
+ * extra wrapping layer (paragraph-close, list_item-close, list_item-open,
+ * paragraph-open), so deleting just one position lands inside that
+ * boundary instead of spanning it, and produces no visible change at all —
+ * exactly the bug this fixes.
+ *
+ * Rebuilds the whole list node and replaces it in one transaction, same
+ * "simple, direct Transform calls over incremental step surgery"
+ * convention as the table row/column mutation commands below.
+ *
+ * Scope limit, stated not hidden: only fires when the cursor sits at the
+ * end of the item's own LAST child. If the item already has trailing block
+ * content of its own (e.g. cursor at the end of "Text" in a list item
+ * shaped like [paragraph "Text", nested bullet_list]), this doesn't try to
+ * pull the sibling item's content in past that nested list — falls through
+ * to deleteForward's existing (no-op, unchanged) behavior instead of
+ * guessing at a more elaborate merge.
+ *
+ * Dispatch-optional (the moveToNextCell/liftListItem convention): omitting
+ * `dispatch` makes this a pure "is this applicable here" dry-run.
+ */
+export function mergeNextListItemForward(state: EditorState, dispatch: ((tr: Transaction) => void) | undefined): boolean {
+  const { $from, empty } = state.selection;
+  if (!empty || $from.parent.type !== schema.nodes["paragraph"] || $from.parentOffset !== $from.parent.content.size) return false;
+  const listItem = $from.node(-1);
+  if (!listItem || listItem.type !== schema.nodes["list_item"] || $from.index(-1) !== listItem.childCount - 1) return false;
+  const list = $from.node(-2);
+  if (!list) return false;
+  const itemIndex = $from.index(-2);
+  if (itemIndex + 1 >= list.childCount) return false; // no next item to merge from
+  const nextItem = list.child(itemIndex + 1);
+  const nextFirstChild = nextItem.firstChild;
+  if (!nextFirstChild || nextFirstChild.type !== schema.nodes["paragraph"]) return false;
+
+  if (!dispatch) return true;
+
+  const para = $from.parent;
+  const mergedPara = para.type.create(para.attrs, para.content.append(nextFirstChild.content), para.marks);
+  const remainingNextChildren: PMNode[] = [];
+  nextItem.forEach((child, _offset, i) => {
+    if (i > 0) remainingNextChildren.push(child);
+  });
+  const mergedItem = listItem.type.create(listItem.attrs, [mergedPara, ...remainingNextChildren]);
+
+  const listPos = $from.before(-2);
+  const items: PMNode[] = [];
+  list.forEach((item, _offset, i) => {
+    if (i === itemIndex) items.push(mergedItem);
+    else if (i !== itemIndex + 1) items.push(item); // itemIndex+1 (nextItem) is dropped — merged into itemIndex above
+  });
+  const newList = list.type.create(list.attrs, items);
+  const tr = state.tr.replaceWith(listPos, listPos + list.nodeSize, newList);
+  // $from.pos (the ORIGINAL, pre-edit position) is still exactly correct in
+  // the new doc: every item before itemIndex is untouched (same absolute
+  // positions), and item1's own paragraph content up to $from.pos is
+  // unchanged in mergedPara too — nothing before this position ever
+  // shifted, so no tr.mapping is needed, same reasoning deleteBackward's
+  // own comment already spells out for its own `from - 1`.
+  tr.setSelection(TextSelection.near(tr.doc.resolve($from.pos)));
+  dispatch(tr);
+  return true;
+}
+
 export function splitParagraph(state: EditorState): Transaction {
   const tr = state.tr.deleteSelection();
   return tr.split(tr.selection.from);

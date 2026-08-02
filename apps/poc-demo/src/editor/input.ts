@@ -10,6 +10,7 @@ import {
   deleteBackward,
   deleteForward,
   insertText,
+  mergeNextListItemForward,
   moveHorizontal,
   moveToNextCell,
   selectAll,
@@ -200,6 +201,11 @@ export function setupInput(
       }
       case "Delete": {
         e.preventDefault();
+        // At the very end of a list item's own last child, merge the next
+        // item into it — see mergeNextListItemForward's own comment for why
+        // deleteForward's generic single-position delete can't bridge the
+        // extra list_item wrapping layer between two sibling items.
+        if (mergeNextListItemForward(state, dispatch)) return;
         const tr = deleteForward(state);
         if (tr) dispatch(tr);
         return;

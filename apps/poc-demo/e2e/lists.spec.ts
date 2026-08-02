@@ -368,3 +368,85 @@ test("L13: selecting an entire document that is nothing but a list and copying i
   expect(text).toContain("ITEMONE");
   expect(text).toContain("ITEMTWO");
 });
+
+test("L14: Delete at the end of a list item merges the next item into it, keeping the caret at the merge point (regression)", async ({ page }) => {
+  // Regression test for a real bug: with two sibling list_items, the
+  // boundary between them is FOUR tokens (paragraph-close, list_item-close,
+  // list_item-open, paragraph-open), not the ONE-token boundary between two
+  // plain sibling paragraphs — deleteForward's naive tr.delete(from, from+1)
+  // only bridges a one-token boundary, so Delete at the end of the first
+  // item silently did nothing at all.
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- Item1");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Item2");
+  await waitForIdle(page);
+
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("End");
+  await waitForIdle(page);
+  const xBefore = await caretX(page);
+
+  await page.keyboard.press("Delete");
+  await waitForIdle(page);
+
+  const dump = await dumpDoc(page);
+  expect(countListItems(dump.finalDoc), "the two items merged into one").toBe(1);
+  const text = await getPdfText(page, "|");
+  expect(text, "both items' text survive, concatenated").toMatch(/Item1Item2/);
+
+  const xAfter = await caretX(page);
+  expect(xAfter, "caret stays at the merge point instead of jumping").toBeCloseTo(xBefore!, 0);
+
+  // Typing now continues right at the merge point, not somewhere else.
+  await page.keyboard.type("X");
+  await waitForIdle(page);
+  expect(await getPdfText(page)).toContain("Item1XItem2");
+});
+
+test("L15: Delete at the end of the last item in a list doesn't touch content outside the list (documents the current scope boundary)", async ({
+  page,
+}) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- OnlyItem");
+  await waitForIdle(page);
+  await page.keyboard.press("End");
+
+  await page.keyboard.press("Delete");
+  await waitForIdle(page);
+
+  const dump = await dumpDoc(page);
+  expect(countListItems(dump.finalDoc), "still exactly one item — nothing merged in from outside the list").toBe(1);
+  expect(await getPdfText(page)).toContain("OnlyItem");
+});
+
+test("L16: merging keeps the next item's own trailing content (e.g. a nested sublist) as the merged item's own trailing content", async ({
+  page,
+}) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("- Item1");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("Item2");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("NestedChild");
+  await page.keyboard.press("Tab"); // indent NestedChild under Item2
+  await waitForIdle(page);
+
+  await page.evaluate(() => document.querySelector("textarea")?.focus());
+  await page.keyboard.press("ArrowUp"); // NestedChild -> Item2
+  await page.keyboard.press("ArrowUp"); // Item2 -> Item1
+  await page.keyboard.press("End");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Delete");
+  await waitForIdle(page);
+
+  const dump = await dumpDoc(page);
+  expect(
+    countListItems(dump.finalDoc),
+    "Item1+Item2 merged into one item; NestedChild's own item survives, now nested under the merged item",
+  ).toBe(2);
+  const text = await getPdfText(page, "|");
+  expect(text).toMatch(/Item1Item2/);
+  expect(text).toContain("NestedChild");
+});
