@@ -78,7 +78,19 @@ export function insertText(state: EditorState, text: string): Transaction {
     state.selection.replace(tr);
     return tr.insertText(text, tr.selection.from, tr.selection.to);
   }
-  return state.tr.insertText(text, state.selection.from, state.selection.to);
+  // The explicit-position overload (`insertText(text, from, to)`) only
+  // re-collapses the selection when ITS OWN post-step selection still looks
+  // like a plain caret/range at exactly `from + text.length` — true for an
+  // ordinary TextSelection, but AllSelection.map() unconditionally re-wraps
+  // to "select the entire new document" no matter what the step did, so
+  // typing over a Ctrl+A selection left every following keystroke
+  // re-selecting (and overwriting) the whole doc again instead of
+  // appending. The no-position overload instead routes through
+  // `replaceSelectionWith`/`selectionToInsertionEnd`, which positions the
+  // resulting caret via the transaction's own step mapping rather than the
+  // selection's `.map()` — correct for every selection type, not just the
+  // common TextSelection case the explicit-position path assumed.
+  return state.tr.insertText(text);
 }
 
 export function deleteBackward(state: EditorState): Transaction | null {
