@@ -13,6 +13,7 @@ import {
   mergeNextListItemForward,
   moveHorizontal,
   moveToNextCell,
+  moveWordHorizontal,
   selectAll,
   setSelectionAt,
   splitHeadingToParagraph,
@@ -148,11 +149,11 @@ export function setupInput(
     switch (e.key) {
       case "ArrowLeft":
         e.preventDefault();
-        dispatch(moveHorizontal(state, -1, e.shiftKey));
+        dispatch(mod ? moveWordHorizontal(state, -1, e.shiftKey) : moveHorizontal(state, -1, e.shiftKey));
         return;
       case "ArrowRight":
         e.preventDefault();
-        dispatch(moveHorizontal(state, 1, e.shiftKey));
+        dispatch(mod ? moveWordHorizontal(state, 1, e.shiftKey) : moveHorizontal(state, 1, e.shiftKey));
         return;
       case "ArrowUp": {
         e.preventDefault();

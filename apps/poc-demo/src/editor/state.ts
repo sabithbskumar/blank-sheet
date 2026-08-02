@@ -805,3 +805,74 @@ export function moveHorizontal(state: EditorState, dir: 1 | -1, extend: boolean)
   const newSelection = extend ? TextSelection.create(state.doc, selection.anchor, near.head) : near;
   return state.tr.setSelection(newSelection);
 }
+
+type CharClass = "word" | "space" | "other";
+const WORD_CHAR = /[\p{L}\p{N}_]/u;
+
+function classify(ch: string): CharClass {
+  if (/\s/.test(ch)) return "space";
+  return WORD_CHAR.test(ch) ? "word" : "other";
+}
+
+/** Forward word-end search from `from` within `text`: skip any run of whitespace starting at `from`, then skip the one run of matching-class characters right after it — landing right past the end of the word/punctuation run that's next to the right. Mirrors the standard Ctrl+Right convention (stop at each word's end, absorbing any whitespace it had to cross to get there). */
+function wordBoundaryForward(text: string, from: number): number {
+  let i = from;
+  while (i < text.length && classify(text[i]!) === "space") i++;
+  if (i < text.length) {
+    const cls = classify(text[i]!);
+    while (i < text.length && classify(text[i]!) === cls) i++;
+  }
+  return i;
+}
+
+/** Mirror of `wordBoundaryForward` for Ctrl+Left: skips trailing whitespace immediately before `from`, then the one run of matching-class characters before that — landing at the start of the word/punctuation run that's next to the left. */
+function wordBoundaryBackward(text: string, from: number): number {
+  let i = from;
+  while (i > 0 && classify(text[i - 1]!) === "space") i--;
+  if (i > 0) {
+    const cls = classify(text[i - 1]!);
+    while (i > 0 && classify(text[i - 1]!) === cls) i--;
+  }
+  return i;
+}
+
+/**
+ * Ctrl/Cmd+Left/Right: word-at-a-time horizontal movement, same
+ * extend/collapse conventions as `moveHorizontal`. Word boundaries are
+ * found within the current textblock's own text (`doc.textBetween`, one
+ * placeholder char per non-text leaf so offsets still line up 1:1 with doc
+ * positions); when the scan is already sitting at that textblock's own
+ * edge — nothing left in `text` to classify — steps one raw position across
+ * the block boundary and retries there, the same "walk the gap one token at
+ * a time" approach `mergeNextListItemForward`'s neighbors rely on, so this
+ * naturally continues into an adjacent paragraph/list item/table cell
+ * without any schema-specific boundary-width knowledge.
+ */
+export function moveWordHorizontal(state: EditorState, dir: 1 | -1, extend: boolean): Transaction {
+  const { doc, selection } = state;
+  let pos = selection.head;
+  if (!extend && !selection.empty) {
+    pos = dir > 0 ? Math.max(selection.from, selection.to) : Math.min(selection.from, selection.to);
+  }
+
+  for (let guard = 0; guard < 1000 && pos > 0 && pos < doc.content.size; guard++) {
+    const $pos = doc.resolve(pos);
+    if ($pos.parent.isTextblock) {
+      const blockStart = $pos.start();
+      const blockEnd = $pos.end();
+      const offset = pos - blockStart;
+      const atEdge = dir > 0 ? offset >= blockEnd - blockStart : offset <= 0;
+      if (!atEdge) {
+        const text = doc.textBetween(blockStart, blockEnd, "￼", "￼");
+        pos = blockStart + (dir > 0 ? wordBoundaryForward(text, offset) : wordBoundaryBackward(text, offset));
+        break;
+      }
+    }
+    pos += dir;
+  }
+
+  pos = Math.max(0, Math.min(doc.content.size, pos));
+  const near = TextSelection.near(doc.resolve(pos), dir);
+  const newSelection = extend ? TextSelection.create(doc, selection.anchor, near.head) : near;
+  return state.tr.setSelection(newSelection);
+}
