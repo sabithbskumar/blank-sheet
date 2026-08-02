@@ -60,7 +60,7 @@ import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
-import { parseHtmlToSlice, parsePlainTextToSlice } from "./editor/clipboard.js";
+import { parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -71,6 +71,7 @@ const resultEl = document.getElementById("result") as HTMLSpanElement;
 const diffOutputEl = document.getElementById("diffOutput") as HTMLDivElement;
 const diffSummaryEl = document.getElementById("diffSummary") as HTMLDivElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
+const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
@@ -982,6 +983,18 @@ async function main(): Promise<void> {
       activeAbortController = null;
       setBusy(false);
     }
+  };
+
+  exportHtmlBtn.onclick = () => {
+    const html = serializeDocToHtml(editorState.doc);
+    const blob = new Blob([html], { type: "text/html" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poc-export.html";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Exported HTML (${html.length} bytes).`;
   };
 
   diffBtn.onclick = async () => {

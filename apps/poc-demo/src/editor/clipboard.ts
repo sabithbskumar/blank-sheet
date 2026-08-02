@@ -150,6 +150,20 @@ export function writeClipboard(clipboardData: DataTransfer, state: EditorState):
 }
 
 /**
+ * A standalone, double-click-openable HTML document for the whole doc —
+ * same slice-then-serialize pipeline `writeClipboard` uses for a full-doc
+ * copy (including `rewrapBareListItems`, needed for the same reason: a doc
+ * that's nothing but one list strips that list's own wrapper at the exact
+ * content boundary), just with an `<html>/<head>/<body>` shell around the
+ * result instead of handing it to the clipboard.
+ */
+export function serializeDocToHtml(doc: PMNode): string {
+  const slice = doc.slice(0, doc.content.size);
+  const body = serializeSliceToHtml(rewrapBareListItems(slice, doc, 0));
+  return `<!DOCTYPE html>\n<html>\n<head>\n<meta charset="utf-8">\n<title>Document</title>\n</head>\n<body>\n${body}\n</body>\n</html>\n`;
+}
+
+/**
  * `doc.slice()` strips a node's own wrapper whenever the selection's
  * boundary sits exactly at that node's content edge — the same mechanism
  * that already produces bare inline text nodes (no `<p>` wrapper) for a
