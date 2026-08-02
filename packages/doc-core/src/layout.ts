@@ -33,7 +33,7 @@ const FOOTER_BOTTOM_GAP_PT = 6;
 /** Vertical space reserved for the footer, anchored a fixed distance from the physical page bottom. */
 const FOOTER_RESERVE_PT = FOOTER_LINE_HEIGHT_PT + FOOTER_BOTTOM_GAP_PT;
 
-/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike/color state. */
+/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike/color/family state. */
 interface StyleRun {
   text: string;
   /** Character offset into the paragraph's full text where this run starts. */
@@ -46,6 +46,8 @@ interface StyleRun {
   fontSizePt: number | null;
   /** From an explicit color mark, a 6-digit lowercase hex string; null means "inherit the page's default color". */
   color: string | null;
+  /** From an explicit fontFamily mark, an app-defined family id (e.g. "source-serif-4"); null means "inherit the page's default font set". Resolved to an actual FontSet by `resolveFontSet` in `shapeParagraph` — nothing past that point needs to know it existed. */
+  family: string | null;
 }
 
 /** A shaped glyph, still paragraph-relative (not yet placed on a line). */
@@ -258,11 +260,12 @@ export function createLayoutCache(): LayoutCache {
   return { paragraphs: new WeakMap(), generation: "" };
 }
 
-// Bold/italic/underline/strike/fontSize detection is convention-based
-// (matches mark type names, not a specific schema object) so doc-core
-// doesn't need to depend on the app's schema module — any schema naming its
-// marks "strong"/"em"/"underline"/"strike"/"fontSize" (the latter with a
-// numeric `size` attr) works.
+// Bold/italic/underline/strike/fontSize/color/fontFamily detection is
+// convention-based (matches mark type names, not a specific schema object)
+// so doc-core doesn't need to depend on the app's schema module — any
+// schema naming its marks "strong"/"em"/"underline"/"strike"/"fontSize"
+// (numeric `size` attr)/"color" (`color` attr)/"fontFamily" (`family` attr)
+// works.
 function isBold(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "strong");
 }
@@ -282,6 +285,10 @@ function fontSizeOf(node: PMNode): number | null {
 function colorOf(node: PMNode): string | null {
   const mark = node.marks.find((m) => m.type.name === "color");
   return mark ? (mark.attrs["color"] as string | null) : null;
+}
+function familyOf(node: PMNode): string | null {
+  const mark = node.marks.find((m) => m.type.name === "fontFamily");
+  return mark ? (mark.attrs["family"] as string | null) : null;
 }
 
 /** A 6-digit lowercase hex string ("#rrggbb", the shape the `color` mark's attr and `<input type="color">` both always produce) to the renderer's own RGBA, 0-1 floats. */
@@ -314,6 +321,7 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       const strike = isStrike(child);
       const fontSizePt = fontSizeOf(child);
       const color = colorOf(child);
+      const family = familyOf(child);
       const last = runs[runs.length - 1];
       if (
         last &&
@@ -322,17 +330,28 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
         last.underline === underline &&
         last.strike === strike &&
         last.fontSizePt === fontSizePt &&
-        last.color === color
+        last.color === color &&
+        last.family === family
       ) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color });
+        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color, family });
       }
     }
     offset += child.nodeSize;
   });
   if (runs.length === 0) {
-    runs.push({ text: "", startOffset: 0, bold: false, italic: false, underline: false, strike: false, fontSizePt: null, color: null });
+    runs.push({
+      text: "",
+      startOffset: 0,
+      bold: false,
+      italic: false,
+      underline: false,
+      strike: false,
+      fontSizePt: null,
+      color: null,
+      family: null,
+    });
   }
   return runs;
 }
@@ -347,11 +366,11 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
  * regular — and, now, its own resolved size (an explicit fontSize mark, or
  * the block's own default when the run doesn't have one).
  */
-function shapeParagraph(runs: StyleRun[], fontSet: FontSet, blockFontSizePt: number): ParagraphGlyph[] {
+function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null) => FontSet, blockFontSizePt: number): ParagraphGlyph[] {
   const out: ParagraphGlyph[] = [];
   for (const run of runs) {
     if (run.text.length === 0) continue;
-    const font = pickFont(fontSet, run.bold, run.italic);
+    const font = pickFont(resolveFontSet(run.family), run.bold, run.italic);
     const runFontSizePt = run.fontSizePt ?? blockFontSizePt;
     const scale = runFontSizePt / font.unitsPerEm;
     for (const g of shapeText(font, run.text)) {
@@ -583,11 +602,19 @@ function cumulativeOffsets(widths: number[]): number[] {
   return offsets;
 }
 
+/** `family:` mark → FontSet, for runs carrying an explicit `fontFamily` mark. A family id absent from this map (or the mark itself absent) falls back to the page's own default `fontSet`. */
+export type FamilyFontSets = Record<string, FontSet>;
+
+function fontSetKey(fontSet: FontSet): string {
+  return `${fontSet.regular.id}:${fontSet.bold.id}:${fontSet.italic.id}:${fontSet.boldItalic.id}`;
+}
+
 export function layoutDocument(
   doc: PMNode,
   fontSet: FontSet,
   style: PageStyle,
   cache?: LayoutCache,
+  familyFontSets?: FamilyFontSets,
 ): DisplayList {
   const contentWidth = style.pageWidthPt - style.margin.left - style.margin.right;
   // The footer lives inside the existing bottom margin whenever the margin
@@ -598,10 +625,20 @@ export function layoutDocument(
   const effectiveBottomMargin = style.footerText ? Math.max(style.margin.bottom, FOOTER_RESERVE_PT) : style.margin.bottom;
   const contentHeight = style.pageHeightPt - style.margin.top - effectiveBottomMargin;
 
+  // A run with an explicit fontFamily mark not present (or not yet loaded)
+  // in familyFontSets silently falls back to the page's own default font —
+  // same "degrade gracefully rather than crash" convention as an unknown
+  // heading level falling back to bodyFontSizePt elsewhere in this file.
+  const resolveFontSet = (family: string | null): FontSet => (family && familyFontSets?.[family]) || fontSet;
+
   if (cache) {
-    const generation =
-      `${fontSet.regular.id}:${fontSet.bold.id}:${fontSet.italic.id}:${fontSet.boldItalic.id}:` +
-      `${style.fontSizePt}:${contentWidth}`;
+    const familyKeys = familyFontSets
+      ? Object.keys(familyFontSets)
+          .sort()
+          .map((id) => `${id}=${fontSetKey(familyFontSets[id]!)}`)
+          .join(",")
+      : "";
+    const generation = `${fontSetKey(fontSet)}:${style.fontSizePt}:${contentWidth}:${familyKeys}`;
     if (cache.generation !== generation) {
       cache.paragraphs = new WeakMap();
       cache.generation = generation;
@@ -635,7 +672,7 @@ export function layoutDocument(
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
-    const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, fontSizePt);
+    const paragraphGlyphs = shapeParagraph(styleRuns, resolveFontSet, fontSizePt);
     const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify");
     const built = buildCachedLines(lines);
     cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, lines: built });

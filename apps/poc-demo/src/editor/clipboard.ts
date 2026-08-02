@@ -2,6 +2,7 @@ import { Fragment, Slice, type Mark, type Node as PMNode } from "prosemirror-mod
 import type { EditorState } from "prosemirror-state";
 import { CellSelection, cellSelectionPlainText } from "./cellSelection.js";
 import { schema } from "./schema.js";
+import { FONT_OPTIONS } from "../fixture.js";
 
 const MAX_HTML_DEPTH = 50;
 
@@ -20,9 +21,18 @@ function renderTextNode(node: PMNode): string {
   if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
   const colorMark = schema.marks["color"]!.isInSet(node.marks);
+  const fontFamilyMark = schema.marks["fontFamily"]!.isInSet(node.marks);
   const styleParts: string[] = [];
   if (fontSizeMark) styleParts.push(`font-size:${fontSizeMark.attrs["size"] as number}pt`);
   if (colorMark) styleParts.push(`color:${colorMark.attrs["color"] as string}`);
+  // Written as the real, human-readable family name (not the mark's own
+  // FontOption id) so pasting into another app carries a font-family an
+  // ordinary browser can actually use — parseFontFamilyId reverses this by
+  // matching the name back against FONT_OPTIONS on the way in.
+  if (fontFamilyMark) {
+    const option = FONT_OPTIONS.find((o) => o.id === fontFamilyMark.attrs["family"]);
+    if (option) styleParts.push(`font-family:"${option.family}"`);
+  }
   if (styleParts.length > 0) text = `<span style="${styleParts.join(";")}">${text}</span>`;
   return text;
 }
@@ -196,6 +206,7 @@ interface HtmlRun {
   strike: boolean;
   fontSize: number | null;
   color: string | null;
+  fontFamily: string | null;
 }
 
 const PX_PER_PT = 4 / 3;
@@ -250,6 +261,28 @@ function parseColorHex(el: Element): string | null {
   return null;
 }
 
+/**
+ * Extracts a font family from an element's inline `style` attribute and
+ * resolves it to one of fixture.ts's FontOption ids by matching the CSS
+ * value against each option's real family name (case-insensitive; quotes
+ * and a trailing generic-family fallback like `, serif` are stripped
+ * first). A family this app doesn't have loaded — pasted from elsewhere,
+ * or the first item of a `font-family` stack naming a font we don't
+ * ship — has no id to resolve to, so it's silently dropped rather than
+ * guessed at; the pasted text just inherits the document's default font,
+ * same "unknown value falls back to default" convention layout.ts's own
+ * `resolveFontSet` uses.
+ */
+function parseFontFamilyId(el: Element): string | null {
+  const style = el.getAttribute("style");
+  if (!style) return null;
+  const match = /(?:^|;)\s*font-family:\s*([^;]+)/i.exec(style);
+  if (!match) return null;
+  const firstName = match[1]!.split(",")[0]!.trim().replace(/^["']|["']$/g, "");
+  const option = FONT_OPTIONS.find((o) => o.family.toLowerCase() === firstName.toLowerCase());
+  return option ? option.id : null;
+}
+
 type HtmlBlock =
   | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number }
   | { kind: "table"; el: Element }
@@ -288,13 +321,14 @@ function walkHtml(root: Node): HtmlBlock[] {
     strike: boolean,
     fontSize: number | null,
     color: string | null,
+    fontFamily: string | null,
     depth: number,
   ): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color });
+      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -325,7 +359,9 @@ function walkHtml(root: Node): HtmlBlock[] {
       breakParagraph();
       const nextFontSize = parseFontSizePt(el) ?? fontSize;
       const nextColor = parseColorHex(el) ?? color;
-      for (const child of Array.from(el.childNodes)) visit(child, strong, em, underline, strike, nextFontSize, nextColor, depth + 1);
+      const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
+      for (const child of Array.from(el.childNodes))
+        visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, depth + 1);
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") current.headingLevel = headingLevel;
       blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
@@ -336,15 +372,17 @@ function walkHtml(root: Node): HtmlBlock[] {
     const nextUnderline = underline || el.tagName === "U";
     const nextStrike = strike || el.tagName === "S" || el.tagName === "STRIKE" || el.tagName === "DEL";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
-    // size/color overrides an ancestor's, matching real CSS inheritance.
+    // size/color/family overrides an ancestor's, matching real CSS inheritance.
     const nextFontSize = parseFontSizePt(el) ?? fontSize;
     const nextColor = parseColorHex(el) ?? color;
+    const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
-    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, depth + 1);
+    for (const child of Array.from(el.childNodes))
+      visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, depth + 1);
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, null, 0);
   // `blocks` always starts pre-seeded with one empty paragraph placeholder
   // (so `currentRuns()` always has somewhere to push text before the first
   // real paragraph break is seen) — dropped here like any other empty
@@ -421,6 +459,7 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
       if (r.strike) marks.push(schema.marks["strike"]!.create());
       if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
       if (r.color !== null) marks.push(schema.marks["color"]!.create({ color: r.color }));
+      if (r.fontFamily !== null) marks.push(schema.marks["fontFamily"]!.create({ family: r.fontFamily }));
       return schema.text(r.text, marks);
     });
 }

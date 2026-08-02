@@ -4,6 +4,7 @@ import {
   loadFont,
   MIN_TABLE_COLUMN_WIDTH_PT,
   type DisplayList,
+  type FamilyFontSets,
   type FontSet,
   type LoadedFont,
 } from "@blank-sheet/doc-core";
@@ -24,6 +25,7 @@ import {
   deleteRow,
   deleteTable,
   findTableLocationAt,
+  fontFamilyAt,
   fontSizeAt,
   footerTextAt,
   headingLevelAt,
@@ -40,6 +42,7 @@ import {
   setCellSelection,
   setColor,
   setColumnWidths,
+  setFontFamily,
   setFontSize,
   setFooterText,
   setLineHeight,
@@ -152,13 +155,16 @@ const BODY_COLOR_HEX = `#${[TYPOGRAPHY_STYLE.color.r, TYPOGRAPHY_STYLE.color.g, 
 /** Bumped whenever the shape Save writes (and Open must accept) changes in a non-backwards-compatible way. */
 const SAVE_FORMAT_VERSION = 1;
 
-function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
-  return {
-    [fontSet.regular.id]: fontSet.regular,
-    [fontSet.bold.id]: fontSet.bold,
-    [fontSet.italic.id]: fontSet.italic,
-    [fontSet.boldItalic.id]: fontSet.boldItalic,
-  };
+/** Flattens every loaded family's four faces into one lookup, keyed by the font id each GlyphRunItem/FooterGlyphRunItem carries — renderers/exporters never need to know which family a given fontId belongs to, only that it's in here. */
+function fontsRecord(fontSets: FamilyFontSets): Record<string, LoadedFont> {
+  const out: Record<string, LoadedFont> = {};
+  for (const fontSet of Object.values(fontSets)) {
+    out[fontSet.regular.id] = fontSet.regular;
+    out[fontSet.bold.id] = fontSet.bold;
+    out[fontSet.italic.id] = fontSet.italic;
+    out[fontSet.boldItalic.id] = fontSet.boldItalic;
+  }
+  return out;
 }
 
 const fontSetCache = new Map<string, Promise<FontSet>>();
@@ -182,8 +188,13 @@ function getFontSet(option: FontOption): Promise<FontSet> {
 const firstFontOption = FONT_OPTIONS[0];
 if (!firstFontOption) throw new Error("No font options configured");
 
-let currentFontOption: FontOption = firstFontOption;
-let currentFontSet: FontSet | null = null;
+/** The document's default font family (unmarked text) — fixed, like TYPOGRAPHY_STYLE.fontSizePt/color, and overridden per-selection only via the `fontFamily` mark (setFontFamily/fontFamilyAt), the same "fixed body default + mark override" shape font size and color already use. */
+const BODY_FONT_OPTION: FontOption = firstFontOption;
+// All of FONT_OPTIONS, loaded eagerly and kept loaded for the rest of the
+// session — there are only a couple of them, so eager beats the added
+// complexity of loading a family lazily the first time a mark references
+// it (and having nothing to paint with in the meantime).
+let familyFontSets: FamilyFontSets = {};
 let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
 const layoutCache = createLayoutCache();
@@ -250,11 +261,11 @@ declare global {
 window.__blankSheetLoadDebugState = (doc, selection) => loadDocument(createStateFromJSON(doc, selection));
 
 function render(): void {
-  const fontSet = currentFontSet;
-  if (!fontSet) return;
-  const fonts = fontsRecord(fontSet);
+  const bodyFontSet = familyFontSets[BODY_FONT_OPTION.id];
+  if (!bodyFontSet) return;
+  const fonts = fontsRecord(familyFontSets);
   const pageStyle = buildPageStyle(editorState.doc, TYPOGRAPHY_STYLE);
-  const displayList = layoutDocument(editorState.doc, fontSet, pageStyle, layoutCache);
+  const displayList = layoutDocument(editorState.doc, bodyFontSet, pageStyle, layoutCache, familyFontSets);
   currentDisplayList = displayList;
 
   // Repaints only the page(s) actually on screen synchronously; pages
@@ -308,6 +319,8 @@ function render(): void {
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
   const activeAlign = alignAt(editorState);
   for (const [align, btn] of alignBtns) btn.classList.toggle("active", activeAlign === align);
+  const currentFontFamily = fontFamilyAt(editorState, BODY_FONT_OPTION.id);
+  fontSelectEl.value = currentFontFamily === "mixed" ? "" : currentFontFamily;
   const currentFontSize = fontSizeAt(editorState, TYPOGRAPHY_STYLE.fontSizePt);
   fontSizeSelectEl.value = currentFontSize === "mixed" ? "" : String(currentFontSize);
   lineHeightSelectEl.value = String(lineHeightAt(editorState));
@@ -318,7 +331,7 @@ function render(): void {
   deleteColumnBtn.disabled = !inTable;
   deleteTableBtn.disabled = !inTable;
 
-  resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
+  resultEl.textContent = `${displayList.pages.length} page(s) — body font "${BODY_FONT_OPTION.family}".`;
 }
 
 function updateFindUI(): void {
@@ -399,18 +412,10 @@ async function main(): Promise<void> {
     el.textContent = `${option.family} — ${option.flavor}`;
     fontSelectEl.appendChild(el);
   }
-  fontSelectEl.value = currentFontOption.id;
 
-  fontSelectEl.onchange = async () => {
-    const option = FONT_OPTIONS.find((o) => o.id === fontSelectEl.value);
-    if (!option) return;
-    currentFontOption = option;
-    resultEl.textContent = `Loading "${option.family}"…`;
-    currentFontSet = await getFontSet(option);
-    render();
-  };
-
-  currentFontSet = await getFontSet(currentFontOption);
+  familyFontSets = Object.fromEntries(
+    await Promise.all(FONT_OPTIONS.map(async (option) => [option.id, await getFontSet(option)] as const)),
+  );
 
   const controller = setupInput(
     () => editorState,
@@ -514,6 +519,10 @@ async function main(): Promise<void> {
       setAlign(editorState, dispatch, align);
     };
   }
+  fontSelectEl.onchange = () => {
+    controller.focus();
+    setFontFamily(editorState, dispatch, fontSelectEl.value);
+  };
   fontSizeSelectEl.onchange = () => {
     controller.focus();
     setFontSize(editorState, dispatch, Number(fontSizeSelectEl.value));
@@ -997,12 +1006,12 @@ async function main(): Promise<void> {
   };
 
   exportBtn.onclick = async () => {
-    if (!currentDisplayList || !currentFontSet) return;
+    if (!currentDisplayList || Object.keys(familyFontSets).length === 0) return;
     const controller = new AbortController();
     activeAbortController = controller;
     setBusy(true);
     try {
-      const fonts = fontsRecord(currentFontSet);
+      const fonts = fontsRecord(familyFontSets);
       const pdfBytes = await renderToPdf(currentDisplayList, fonts, {
         signal: controller.signal,
         onProgress: ({ done, total }) => {
@@ -1042,7 +1051,7 @@ async function main(): Promise<void> {
   };
 
   diffBtn.onclick = async () => {
-    if (!currentDisplayList || !currentFontSet) return;
+    if (!currentDisplayList || Object.keys(familyFontSets).length === 0) return;
     const displayList = currentDisplayList;
     const controller = new AbortController();
     activeAbortController = controller;
@@ -1050,7 +1059,7 @@ async function main(): Promise<void> {
     diffOutputEl.innerHTML = "";
     diffSummaryEl.textContent = "";
     try {
-      const fonts = fontsRecord(currentFontSet);
+      const fonts = fontsRecord(familyFontSets);
       const pdfBytes = await renderToPdf(displayList, fonts, {
         signal: controller.signal,
         onProgress: ({ done, total }) => {

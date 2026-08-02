@@ -409,6 +409,44 @@ export function fontSizeAt(state: EditorState, bodyFontSizePt: number): number |
 }
 
 /**
+ * Sets the font family on the selection — always *sets* (never toggles
+ * off), same "direct set" semantics as `setFontSize`/`setColor`. `family`
+ * is one of fixture.ts's FontOption ids, not a raw font-family string — see
+ * the schema's own `fontFamily` mark comment for why.
+ */
+export function setFontFamily(state: EditorState, dispatch: (tr: Transaction) => void, family: string): void {
+  if (state.selection instanceof CellSelection) return; // see toggleMark's own comment on this guard
+  const mark = schema.marks["fontFamily"]!.create({ family });
+  const { from, to, empty } = state.selection;
+  dispatch(empty ? state.tr.addStoredMark(mark) : state.tr.addMark(from, to, mark));
+}
+
+/**
+ * The effective font family at the selection, as a FontOption id — for
+ * toolbar control state, mirrors `colorAt` exactly (including the
+ * `bodyFamilyId` parameter for the same reason: the "no explicit mark"
+ * default lives in the app's own font configuration, not in this
+ * schema-only module).
+ */
+export function fontFamilyAt(state: EditorState, bodyFamilyId: string): string | "mixed" {
+  const effectiveFamily = (marks: readonly Mark[]): string => {
+    const mark = schema.marks["fontFamily"]!.isInSet(marks);
+    return mark ? (mark.attrs["family"] as string) : bodyFamilyId;
+  };
+  const { $from, from, to, empty } = state.selection;
+  if (empty) return effectiveFamily(state.storedMarks || $from.marks());
+
+  let result: string | "mixed" | null = null; // null = nothing seen yet
+  state.doc.nodesBetween(from, to, (node) => {
+    if (!node.isText) return;
+    const family = effectiveFamily(node.marks);
+    if (result === null) result = family;
+    else if (result !== family) result = "mixed";
+  });
+  return result ?? effectiveFamily($from.marks());
+}
+
+/**
  * Whether the selection is currently inside `listType` at any ancestor
  * depth — for toolbar button state, mirroring `isMarkActive`'s pattern.
  */

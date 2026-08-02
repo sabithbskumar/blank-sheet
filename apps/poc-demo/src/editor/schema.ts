@@ -91,5 +91,11 @@ export const schema = new Schema({
     // the document's default text color" rather than any particular color,
     // same "null = inherit" convention as fontSize's `size`.
     color: { attrs: { color: { default: null } } },
+    // `family` is one of fixture.ts's FontOption ids (e.g. "source-serif-4")
+    // — an indirection, not a raw font-family string, since doc-core needs
+    // an already-loaded FontSet (four real font files) to render one, not
+    // just a CSS-style family name. null means "inherit the document's
+    // default font", same "null = inherit" convention as fontSize/color.
+    fontFamily: { attrs: { family: { default: null } } },
   },
 });
