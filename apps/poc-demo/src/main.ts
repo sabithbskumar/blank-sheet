@@ -70,6 +70,9 @@ const pagesEl = document.getElementById("pages") as HTMLDivElement;
 const resultEl = document.getElementById("result") as HTMLSpanElement;
 const diffOutputEl = document.getElementById("diffOutput") as HTMLDivElement;
 const diffSummaryEl = document.getElementById("diffSummary") as HTMLDivElement;
+const saveBtn = document.getElementById("saveBtn") as HTMLButtonElement;
+const openBtn = document.getElementById("openBtn") as HTMLButtonElement;
+const openFileInput = document.getElementById("openFileInput") as HTMLInputElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
@@ -145,6 +148,9 @@ const BODY_COLOR_HEX = `#${[TYPOGRAPHY_STYLE.color.r, TYPOGRAPHY_STYLE.color.g, 
       .padStart(2, "0"),
   )
   .join("")}`;
+
+/** Bumped whenever the shape Save writes (and Open must accept) changes in a non-backwards-compatible way. */
+const SAVE_FORMAT_VERSION = 1;
 
 function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
   return {
@@ -938,6 +944,44 @@ async function main(): Promise<void> {
 
   stressTestBtn.onclick = () => {
     loadDocument(createInitialState(buildStressTestParagraphs()));
+  };
+
+  saveBtn.onclick = () => {
+    const save = { version: SAVE_FORMAT_VERSION, doc: editorState.doc.toJSON(), selection: editorState.selection.toJSON() };
+    const blob = new Blob([JSON.stringify(save)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "document.json";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = "Saved document.json.";
+  };
+
+  openBtn.onclick = () => {
+    openFileInput.click();
+  };
+
+  openFileInput.onchange = () => {
+    const file = openFileInput.files?.[0];
+    // Cleared up front, not just on success — lets picking the SAME file
+    // again after a failed open still fire this same "change" handler.
+    openFileInput.value = "";
+    if (!file) return;
+    file
+      .text()
+      .then((text) => {
+        const parsed: unknown = JSON.parse(text);
+        if (typeof parsed !== "object" || parsed === null || !("doc" in parsed)) {
+          throw new Error("not a Blank Sheet document (missing a top-level 'doc' field)");
+        }
+        const save = parsed as { doc: unknown; selection?: unknown };
+        loadDocument(createStateFromJSON(save.doc, save.selection));
+        resultEl.textContent = `Opened ${file.name}.`;
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't open ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+      });
   };
 
   dumpActionsBtn.onclick = () => {
