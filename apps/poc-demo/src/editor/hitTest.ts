@@ -95,9 +95,26 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
   const lineRuns = runs.filter((r) => r.originY === bestY);
 
   for (const run of lineRuns) {
-    for (const glyph of run.glyphs) {
-      const center = run.originX + glyph.x + glyph.advance / 2;
-      if (xPt < center) return run.docPosStart + glyph.clusterOffset;
+    for (let i = 0; i < run.glyphs.length; i++) {
+      const glyph = run.glyphs[i]!;
+      // A ligature (e.g. "ff", "fi") shapes to a single glyph whose
+      // clusterOffset is only its first source character's offset — it
+      // absorbed more than one character into one advance width. Without
+      // this, a click anywhere on that glyph could only resolve to the
+      // position right before or right after the WHOLE ligature, even
+      // though arrow-key navigation can already land strictly between the
+      // characters it absorbed. Subdividing the glyph's advance evenly
+      // across the characters its cluster spans (unknown individual widths,
+      // but an even split reproduces the plain non-ligature case exactly
+      // when span is 1) makes a click resolve to the nearest of those
+      // in-between positions too, same granularity as the keyboard.
+      const nextClusterOffset = run.glyphs[i + 1]?.clusterOffset ?? run.docPosEnd - run.docPosStart;
+      const span = Math.max(1, nextClusterOffset - glyph.clusterOffset);
+      const subWidth = glyph.advance / span;
+      for (let s = 0; s < span; s++) {
+        const center = run.originX + glyph.x + subWidth * (s + 0.5);
+        if (xPt < center) return run.docPosStart + glyph.clusterOffset + s;
+      }
     }
   }
 

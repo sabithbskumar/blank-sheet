@@ -61,9 +61,29 @@ export function findRunContaining(displayList: DisplayList, pos: number): RunLoc
   return runs[runs.length - 1] ?? null;
 }
 
+/**
+ * A ligature (e.g. "ff", "fi") shapes to a single glyph whose `clusterOffset`
+ * is its FIRST source character's offset — the glyph itself doesn't carry a
+ * separate entry for the character(s) it absorbed. A doc position can still
+ * land strictly between those absorbed characters (arrow-key navigation, and
+ * `hitTestPoint`'s own per-character click subdivision below, are both
+ * per-character; shaping is per-glyph), so no glyph's clusterOffset ever
+ * equals `pos` exactly in that case. HarfBuzz gives no sub-glyph metrics for
+ * how the absorbed characters would have individually measured, so each is
+ * approximated as an equal fraction of the whole glyph's advance width —
+ * the same even split `hitTestPoint` assumes, so a click there and the
+ * caret it places land at the same pixel.
+ */
 function xForPosInRun(run: GlyphRunItem, pos: number): number {
-  for (const glyph of run.glyphs) {
-    if (run.docPosStart + glyph.clusterOffset === pos) return run.originX + glyph.x;
+  for (let i = 0; i < run.glyphs.length; i++) {
+    const glyph = run.glyphs[i]!;
+    const start = run.docPosStart + glyph.clusterOffset;
+    if (start === pos) return run.originX + glyph.x;
+    const nextClusterOffset = run.glyphs[i + 1]?.clusterOffset ?? run.docPosEnd - run.docPosStart;
+    const span = nextClusterOffset - glyph.clusterOffset;
+    if (span > 1 && pos > start && pos < run.docPosStart + nextClusterOffset) {
+      return run.originX + glyph.x + glyph.advance * ((pos - start) / span);
+    }
   }
   const last = run.glyphs[run.glyphs.length - 1];
   if (last && pos >= run.docPosEnd) return run.originX + last.x + last.advance;
