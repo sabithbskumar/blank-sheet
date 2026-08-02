@@ -1,5 +1,7 @@
-import type { GlyphRunItem, PageDisplayList, RGBA } from "@blank-sheet/doc-core";
+import type { FooterGlyphRunItem, GlyphRunItem, PageDisplayList, RGBA } from "@blank-sheet/doc-core";
 import { glyphPath, type LoadedFont } from "@blank-sheet/doc-core";
+
+type PaintableGlyphRun = GlyphRunItem | FooterGlyphRunItem;
 
 function rgbaToCss(c: RGBA): string {
   return `rgba(${Math.round(c.r * 255)}, ${Math.round(c.g * 255)}, ${Math.round(c.b * 255)}, ${c.a})`;
@@ -53,7 +55,7 @@ function getGlyphShape(font: LoadedFont, glyphId: number): Path2D {
  * y-up — the flip that used to happen per-point inside `resolveGlyphOutline`
  * is folded into this transform instead.
  */
-function addGlyphToPath(runPath: Path2D, font: LoadedFont, run: GlyphRunItem, glyph: GlyphRunItem["glyphs"][number]): void {
+function addGlyphToPath(runPath: Path2D, font: LoadedFont, run: PaintableGlyphRun, glyph: PaintableGlyphRun["glyphs"][number]): void {
   const scale = run.fontSizePt / font.unitsPerEm;
   const shape = getGlyphShape(font, glyph.glyphId);
   runPath.addPath(shape, {

@@ -10,7 +10,22 @@ import { Schema } from "prosemirror-model";
 // project has custom clipboard code in editor/clipboard.ts).
 export const schema = new Schema({
   nodes: {
-    doc: { content: "block+" },
+    // Page setup lives on the doc node so it travels with the document
+    // through undo/redo and the debug JSON round-trip for free, the same
+    // way any other node attr does — no separate persistence mechanism
+    // needed. Defaults reproduce today's hardcoded PAGE_STYLE exactly
+    // (apps/poc-demo/src/fixture.ts) so every existing doc/recorder dump,
+    // none of which carry these attrs, gets identical geometry via
+    // ProseMirror's own default-filling.
+    doc: {
+      content: "block+",
+      attrs: {
+        pageSize: { default: "a4", validate: "string" },
+        orientation: { default: "portrait", validate: "string" },
+        margin: { default: { top: 72, right: 72, bottom: 72, left: 72 } },
+        footerText: { default: "", validate: "string" },
+      },
+    },
     // lineHeight is a spacing multiplier (1 = single, matching today's
     // exact geometry) — present on both paragraph and heading with
     // identical meaning, which is what lets list items (whose leading

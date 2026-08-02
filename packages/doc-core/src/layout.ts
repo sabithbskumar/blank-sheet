@@ -2,7 +2,16 @@ import type { Node as PMNode } from "prosemirror-model";
 import { pickFont, type FontSet, type LoadedFont } from "./fonts.js";
 import { shapeText } from "./shape.js";
 import { findBreakOpportunities } from "./linebreak.js";
-import type { DisplayItem, DisplayList, FontRef, GlyphRunItem, PageDisplayList, PositionedGlyph, RGBA } from "./displaylist.js";
+import type {
+  DisplayItem,
+  DisplayList,
+  FontRef,
+  FooterGlyphRunItem,
+  GlyphRunItem,
+  PageDisplayList,
+  PositionedGlyph,
+  RGBA,
+} from "./displaylist.js";
 
 export interface PageStyle {
   pageWidthPt: number;
@@ -12,7 +21,17 @@ export interface PageStyle {
   lineHeightPt: number;
   paragraphSpacingPt: number;
   color: RGBA;
+  /** Footer template rendered on every page, e.g. "Page {page} of {pages}". Undefined/empty = no footer. */
+  footerText?: string;
 }
+
+// Fixed footer typography — not user-configurable in v1, kept simple and
+// small relative to body text.
+const FOOTER_FONT_SIZE_PT = 9;
+const FOOTER_LINE_HEIGHT_PT = 12;
+const FOOTER_BOTTOM_GAP_PT = 6;
+/** Vertical space reserved for the footer, anchored a fixed distance from the physical page bottom. */
+const FOOTER_RESERVE_PT = FOOTER_LINE_HEIGHT_PT + FOOTER_BOTTOM_GAP_PT;
 
 /** A maximal run of paragraph text sharing the same bold/italic/font-size state. */
 interface StyleRun {
@@ -280,6 +299,39 @@ function shapeMarkerGlyphs(text: string, font: LoadedFont, fontSizePt: number): 
 }
 
 /**
+ * Builds one page's footer item, substituting {page}/{pages} tokens and
+ * centering the result horizontally. Uses shapeMarkerGlyphs rather than the
+ * full shapeParagraph/splitIntoStyleRuns machinery — footer text carries no
+ * marks, since it isn't document content at all.
+ */
+function buildFooterItem(
+  pageNumber: number,
+  totalPages: number,
+  style: PageStyle,
+  fontSet: FontSet,
+  contentWidth: number,
+): FooterGlyphRunItem {
+  const text = style
+    .footerText!.replace(/\{page\}/g, String(pageNumber))
+    .replace(/\{pages\}/g, String(totalPages));
+  const font = fontSet.regular;
+  const glyphs = shapeMarkerGlyphs(text, font, FOOTER_FONT_SIZE_PT);
+  const last = glyphs[glyphs.length - 1];
+  const textWidth = last ? last.x + last.advance : 0;
+  const ascenderPt = font.ascender * (FOOTER_FONT_SIZE_PT / font.unitsPerEm);
+  return {
+    type: "footer-glyphs",
+    originX: style.margin.left + (contentWidth - textWidth) / 2,
+    originY: style.pageHeightPt - FOOTER_RESERVE_PT + ascenderPt,
+    fontId: font.id,
+    fontSizePt: FOOTER_FONT_SIZE_PT,
+    lineHeightPt: FOOTER_LINE_HEIGHT_PT,
+    color: style.color,
+    glyphs,
+  };
+}
+
+/**
  * Greedy line breaking over an already-shaped, paragraph-relative glyph
  * stream (see shapeParagraph): walk the glyphs against UAX #14 break
  * opportunities, cutting at the last legal break whenever the next glyph
@@ -397,7 +449,13 @@ export function layoutDocument(
   cache?: LayoutCache,
 ): DisplayList {
   const contentWidth = style.pageWidthPt - style.margin.left - style.margin.right;
-  const contentHeight = style.pageHeightPt - style.margin.top - style.margin.bottom;
+  // The footer lives inside the existing bottom margin whenever the margin
+  // is generous enough (default 72pt: enabling a footer reflows nothing);
+  // contentHeight only shrinks when a smaller bottom margin can't hold it,
+  // guaranteeing the footer can never visually collide with the last body
+  // line.
+  const effectiveBottomMargin = style.footerText ? Math.max(style.margin.bottom, FOOTER_RESERVE_PT) : style.margin.bottom;
+  const contentHeight = style.pageHeightPt - style.margin.top - effectiveBottomMargin;
 
   if (cache) {
     const generation =
@@ -1023,6 +1081,15 @@ export function layoutDocument(
 
   layoutBlockChildren(doc, 0, 0);
   flushPage();
+
+  // Two-pass: the footer's {pages} token needs the FINAL page count, only
+  // known once every flushPage() above has run.
+  if (style.footerText) {
+    const totalPages = pages.length;
+    for (const page of pages) {
+      page.items.push(buildFooterItem(page.pageIndex + 1, totalPages, style, fontSet, contentWidth));
+    }
+  }
 
   const fonts: Record<string, FontRef> = {};
   const allFonts: LoadedFont[] = [fontSet.regular, fontSet.bold, fontSet.italic, fontSet.boldItalic];

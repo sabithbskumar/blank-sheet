@@ -1,4 +1,4 @@
-import type { DisplayList, GlyphRunItem, LoadedFont, PageDisplayList } from "@blank-sheet/doc-core";
+import type { DisplayList, FooterGlyphRunItem, GlyphRunItem, LoadedFont, PageDisplayList } from "@blank-sheet/doc-core";
 import { createPageCanvas } from "./canvasRenderer.js";
 import { yieldToBrowser } from "./async.js";
 
@@ -23,7 +23,7 @@ const CHUNK_BUDGET_MS = 8;
 // DisplayList regardless of whether a page's canvas gets repainted.
 // Comparing them here would make almost every edit anywhere in the
 // document mark almost every later page dirty, defeating the point.
-function glyphRunsEqual(a: GlyphRunItem, b: GlyphRunItem): boolean {
+function glyphFieldsEqual(a: GlyphRunItem | FooterGlyphRunItem, b: GlyphRunItem | FooterGlyphRunItem): boolean {
   if (
     a.fontId !== b.fontId ||
     a.fontSizePt !== b.fontSizePt ||
@@ -60,7 +60,8 @@ function pagesEqual(a: PageDisplayList, b: PageDisplayList): boolean {
     const x = a.items[i]!;
     const y = b.items[i]!;
     if (x.type !== y.type) return false;
-    if (x.type === "glyphs" && y.type === "glyphs" && !glyphRunsEqual(x, y)) return false;
+    if (x.type === "glyphs" && y.type === "glyphs" && !glyphFieldsEqual(x, y)) return false;
+    if (x.type === "footer-glyphs" && y.type === "footer-glyphs" && !glyphFieldsEqual(x, y)) return false;
   }
   return true;
 }

@@ -1,10 +1,9 @@
-import type { PageStyle } from "@blank-sheet/doc-core";
+import type { TypographyStyle } from "./pageSettings.js";
 
-// A4 in points.
-export const PAGE_STYLE: PageStyle = {
-  pageWidthPt: 595.28,
-  pageHeightPt: 841.89,
-  margin: { top: 72, right: 72, bottom: 72, left: 72 },
+// Page geometry (size/orientation/margin/footer) is now per-document, read
+// from the doc node's own attrs via pageSettings.ts's buildPageStyle() —
+// only the typography fields, which stay app-fixed, live here.
+export const TYPOGRAPHY_STYLE: TypographyStyle = {
   fontSizePt: 11,
   lineHeightPt: 15,
   paragraphSpacingPt: 10,

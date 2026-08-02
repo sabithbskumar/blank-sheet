@@ -141,6 +141,48 @@
         border-top: 1px solid #e5e5e5;
         margin: 4px 0;
       }
+      #pageSettingsPanel {
+        display: none;
+        position: fixed;
+        background: white;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        padding: 12px 16px;
+        min-width: 260px;
+        z-index: 1000;
+        font-size: 13px;
+      }
+      #pageSettingsPanel h2 {
+        font-size: 13px;
+        margin: 0 0 10px;
+      }
+      #pageSettingsPanel label {
+        display: block;
+        margin: 8px 0 2px;
+      }
+      #pageSettingsPanel fieldset {
+        border: 1px solid #ddd;
+        border-radius: 4px;
+        margin: 8px 0 0;
+        padding: 6px 10px 10px;
+      }
+      #pageSettingsPanel fieldset label {
+        display: inline-block;
+        width: 40px;
+        margin: 4px 4px 0 0;
+      }
+      #pageSettingsPanel fieldset input {
+        width: 56px;
+      }
+      #pageSettingsPanel input[type="text"] {
+        width: 100%;
+        box-sizing: border-box;
+      }
+      #pageSettingsPanel .panel-footer {
+        margin-top: 12px;
+        text-align: right;
+      }
       #diffOutput {
         display: flex;
         gap: 16px;
@@ -215,6 +257,7 @@
       <button id="deleteRowBtn" title="Delete current row">-Row</button>
       <button id="deleteColumnBtn" title="Delete current column">-Col</button>
       <button id="deleteTableBtn" title="Delete table">Delete Table</button>
+      <button id="pageSettingsBtn" title="Page settings">Page Setup</button>
       <button id="exportBtn" data-recorder-skip>Export PDF</button>
       <button id="diffBtn" data-recorder-skip>Run Diff Check</button>
       <button id="cancelBtn" data-recorder-skip hidden>Cancel</button>
@@ -244,6 +287,32 @@
       <button id="ctxDeleteRowBtn">Delete row</button>
       <button id="ctxDeleteColumnBtn">Delete column</button>
       <button id="ctxDeleteTableBtn">Delete table</button>
+    </div>
+    <div id="pageSettingsPanel">
+      <h2>Page Settings</h2>
+      <label for="pageSizeSelect">Page size</label>
+      <select id="pageSizeSelect">
+        <option value="a4">A4</option>
+        <option value="letter">Letter</option>
+        <option value="legal">Legal</option>
+      </select>
+      <label for="orientationSelect">Orientation</label>
+      <select id="orientationSelect">
+        <option value="portrait">Portrait</option>
+        <option value="landscape">Landscape</option>
+      </select>
+      <fieldset>
+        <legend>Margins (pt)</legend>
+        <label for="marginTopInput">Top</label><input id="marginTopInput" type="number" min="0" step="1" /><br />
+        <label for="marginRightInput">Right</label><input id="marginRightInput" type="number" min="0" step="1" /><br />
+        <label for="marginBottomInput">Bottom</label><input id="marginBottomInput" type="number" min="0" step="1" /><br />
+        <label for="marginLeftInput">Left</label><input id="marginLeftInput" type="number" min="0" step="1" />
+      </fieldset>
+      <label for="footerTextInput">Footer text (tokens: <code>{page}</code>, <code>{pages}</code>)</label>
+      <input id="footerTextInput" type="text" placeholder="e.g. Page {page} of {pages}" />
+      <div class="panel-footer">
+        <button id="pageSettingsCloseBtn">Done</button>
+      </div>
     </div>
     <div id="diffSummary" style="font-size: 12px; margin-top: 8px; white-space: pre-wrap"></div>
     <div id="diffOutput"></div>

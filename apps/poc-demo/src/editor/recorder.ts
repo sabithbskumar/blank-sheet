@@ -22,6 +22,7 @@ export type RecorderEntry =
   | { type: "pointermove"; seq: number; t: number; pageIndex: number; xPt: number; yPt: number }
   | { type: "click"; seq: number; t: number; elementId: string }
   | { type: "select"; seq: number; t: number; elementId: string; value: string }
+  | { type: "input"; seq: number; t: number; elementId: string; value: string }
   | { type: "focus"; seq: number; t: number; targetDescription: string }
   | { type: "transaction"; seq: number; t: number; steps: unknown[]; selectionBefore: unknown; selectionAfter: unknown }
   | { type: "docReset"; seq: number; t: number; doc: unknown; selection: unknown };
@@ -124,6 +125,11 @@ export class Recorder {
   /** Unlike a button click, a <select>'s value can't be replayed by clicking it in a browser-driven test (that just opens/closes the native dropdown) — e2e/replay-recording.spec.ts needs the actual chosen value, hence a distinct entry type from "click". */
   recordSelect(elementId: string, value: string): void {
     this.push({ type: "select", seq: this.nextSeq(), t: Date.now(), elementId, value });
+  }
+
+  /** Same reasoning as recordSelect, for <input> controls (e.g. the page-settings margin/footer-text fields) — the recorded value drives a Playwright .fill() on replay, not a click. */
+  recordInput(elementId: string, value: string): void {
+    this.push({ type: "input", seq: this.nextSeq(), t: Date.now(), elementId, value });
   }
 
   recordTransaction(tr: Transaction, selectionBefore: unknown, stateAfter: EditorState): void {

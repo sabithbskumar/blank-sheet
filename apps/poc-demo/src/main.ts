@@ -10,7 +10,8 @@ import {
 import type { EditorState, Transaction } from "prosemirror-state";
 import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
-import { buildStressTestParagraphs, FONT_OPTIONS, PAGE_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
+import { buildStressTestParagraphs, FONT_OPTIONS, TYPOGRAPHY_STYLE, PARAGRAPHS, type FontOption } from "./fixture.js";
+import { buildPageStyle, clampMargin, type Orientation, type PageSizeId } from "./pageSettings.js";
 import { schema } from "./editor/schema.js";
 import {
   addColumnAfter,
@@ -22,17 +23,25 @@ import {
   deleteTable,
   findTableLocationAt,
   fontSizeAt,
+  footerTextAt,
   headingLevelAt,
   insertTable,
   isInTable,
   isListActive,
   isMarkActive,
   lineHeightAt,
+  marginAt,
+  orientationAt,
+  pageSizeAt,
   paragraphRangeAt,
   setCellSelection,
   setColumnWidths,
   setFontSize,
+  setFooterText,
   setLineHeight,
+  setMargin,
+  setOrientation,
+  setPageSize,
   setSelectionAt,
   toggleHeading,
   toggleList,
@@ -91,6 +100,16 @@ const ctxDeleteRowBtn = document.getElementById("ctxDeleteRowBtn") as HTMLButton
 const ctxDeleteColumnBtn = document.getElementById("ctxDeleteColumnBtn") as HTMLButtonElement;
 const ctxDeleteTableBtn = document.getElementById("ctxDeleteTableBtn") as HTMLButtonElement;
 const ctxTableBtns = [ctxAddRowBtn, ctxAddColumnBtn, ctxDeleteRowBtn, ctxDeleteColumnBtn, ctxDeleteTableBtn];
+const pageSettingsBtn = document.getElementById("pageSettingsBtn") as HTMLButtonElement;
+const pageSettingsPanelEl = document.getElementById("pageSettingsPanel") as HTMLDivElement;
+const pageSettingsCloseBtn = document.getElementById("pageSettingsCloseBtn") as HTMLButtonElement;
+const pageSizeSelectEl = document.getElementById("pageSizeSelect") as HTMLSelectElement;
+const orientationSelectEl = document.getElementById("orientationSelect") as HTMLSelectElement;
+const marginTopInputEl = document.getElementById("marginTopInput") as HTMLInputElement;
+const marginRightInputEl = document.getElementById("marginRightInput") as HTMLInputElement;
+const marginBottomInputEl = document.getElementById("marginBottomInput") as HTMLInputElement;
+const marginLeftInputEl = document.getElementById("marginLeftInput") as HTMLInputElement;
+const footerTextInputEl = document.getElementById("footerTextInput") as HTMLInputElement;
 
 function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
   return {
@@ -184,7 +203,8 @@ function render(): void {
   const fontSet = currentFontSet;
   if (!fontSet) return;
   const fonts = fontsRecord(fontSet);
-  const displayList = layoutDocument(editorState.doc, fontSet, PAGE_STYLE, layoutCache);
+  const pageStyle = buildPageStyle(editorState.doc, TYPOGRAPHY_STYLE);
+  const displayList = layoutDocument(editorState.doc, fontSet, pageStyle, layoutCache);
   currentDisplayList = displayList;
 
   // Repaints only the page(s) actually on screen synchronously; pages
@@ -211,7 +231,7 @@ function render(): void {
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
-  const currentFontSize = fontSizeAt(editorState, PAGE_STYLE.fontSizePt);
+  const currentFontSize = fontSizeAt(editorState, TYPOGRAPHY_STYLE.fontSizePt);
   fontSizeSelectEl.value = currentFontSize === "mixed" ? "" : String(currentFontSize);
   lineHeightSelectEl.value = String(lineHeightAt(editorState));
   const inTable = isInTable(editorState);
@@ -315,32 +335,39 @@ async function main(): Promise<void> {
   // show. data-recorder-skip is a blocklist, not an allowlist — a missed
   // exclusion just adds one harmless extra entry; a missed inclusion would
   // silently create a replay gap, a worse failure mode.
-  document.getElementById("toolbar")!.addEventListener(
-    "click",
-    (e) => {
-      const target = e.target as HTMLElement;
-      if (target.closest("[data-recorder-skip]")) return;
-      if (target.id) recorder.recordClick(target.id);
-    },
-    { capture: true },
-  );
-  // Companion to the click listener above, for <select> controls that are
-  // real document state (lineHeight) rather than app-only UI state (font).
-  // A <select> can't be replayed by clicking it in a browser-driven test
-  // (that just opens/closes the native dropdown) — it needs its chosen
-  // value, hence a distinct "select" entry/method rather than reusing
-  // recordClick. Same capture-phase-on-the-ancestor reasoning as the click
-  // listener: fires before the select's own onchange, so the recorded
-  // entry precedes the transaction it caused.
-  document.getElementById("toolbar")!.addEventListener(
-    "change",
-    (e) => {
-      const target = e.target as HTMLElement;
-      if (target.closest("[data-recorder-skip]")) return;
-      if (target instanceof HTMLSelectElement && target.id) recorder.recordSelect(target.id, target.value);
-    },
-    { capture: true },
-  );
+  // Companion "change" listener records <select>/<input> controls that are
+  // real document state (lineHeight, page settings) rather than app-only UI
+  // state (font). A <select> can't be replayed by clicking it in a
+  // browser-driven test (that just opens/closes the native dropdown) — it
+  // needs its chosen value, hence distinct "select"/"input" entry types
+  // rather than reusing recordClick. Same capture-phase-on-the-ancestor
+  // reasoning as the click listener: fires before the control's own
+  // onchange, so the recorded entry precedes the transaction it caused.
+  // Applied to both #toolbar and #pageSettingsPanel — a panel outside the
+  // toolbar would otherwise get no recorder coverage at all.
+  function attachRecorderListeners(container: HTMLElement): void {
+    container.addEventListener(
+      "click",
+      (e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest("[data-recorder-skip]")) return;
+        if (target.id) recorder.recordClick(target.id);
+      },
+      { capture: true },
+    );
+    container.addEventListener(
+      "change",
+      (e) => {
+        const target = e.target as HTMLElement;
+        if (target.closest("[data-recorder-skip]")) return;
+        if (target instanceof HTMLSelectElement && target.id) recorder.recordSelect(target.id, target.value);
+        else if (target instanceof HTMLInputElement && target.id) recorder.recordInput(target.id, target.value);
+      },
+      { capture: true },
+    );
+  }
+  attachRecorderListeners(document.getElementById("toolbar")!);
+  attachRecorderListeners(pageSettingsPanelEl);
 
   boldBtn.onclick = () => {
     controller.focus();
@@ -382,6 +409,74 @@ async function main(): Promise<void> {
     pageScheduler.setPixelRatios(getCssPxPerPt(), getOnScreenPxPerPt());
     render();
   };
+  function openPageSettingsPanel(): void {
+    pageSizeSelectEl.value = pageSizeAt(editorState);
+    orientationSelectEl.value = orientationAt(editorState);
+    const m = marginAt(editorState);
+    marginTopInputEl.value = String(m.top);
+    marginRightInputEl.value = String(m.right);
+    marginBottomInputEl.value = String(m.bottom);
+    marginLeftInputEl.value = String(m.left);
+    footerTextInputEl.value = footerTextAt(editorState);
+    pageSettingsPanelEl.style.display = "block";
+    // Measure after making it visible (a hidden element has a zero-size
+    // bounding rect) and anchor just below the trigger button, clamped so
+    // it never renders partly off-screen — same approach as
+    // showContextMenu below, minus the click-position input (this one's
+    // anchor is always the same button).
+    const btnRect = pageSettingsBtn.getBoundingClientRect();
+    const panelRect = pageSettingsPanelEl.getBoundingClientRect();
+    pageSettingsPanelEl.style.left = `${Math.max(0, Math.min(btnRect.left, window.innerWidth - panelRect.width - 4))}px`;
+    pageSettingsPanelEl.style.top = `${Math.max(0, Math.min(btnRect.bottom + 4, window.innerHeight - panelRect.height - 4))}px`;
+  }
+  function closePageSettingsPanel(): void {
+    pageSettingsPanelEl.style.display = "none";
+  }
+  pageSettingsBtn.onclick = () => {
+    controller.focus();
+    openPageSettingsPanel();
+  };
+  pageSettingsCloseBtn.onclick = () => {
+    closePageSettingsPanel();
+    controller.focus();
+  };
+  document.addEventListener("mousedown", (e) => {
+    if (
+      pageSettingsPanelEl.style.display !== "none" &&
+      !pageSettingsPanelEl.contains(e.target as Node) &&
+      e.target !== pageSettingsBtn
+    ) {
+      closePageSettingsPanel();
+    }
+  });
+  pageSizeSelectEl.onchange = () => {
+    controller.focus();
+    setPageSize(editorState, dispatch, pageSizeSelectEl.value as PageSizeId);
+  };
+  orientationSelectEl.onchange = () => {
+    controller.focus();
+    setOrientation(editorState, dispatch, orientationSelectEl.value as Orientation);
+  };
+  function commitMargin(): void {
+    controller.focus();
+    const raw = {
+      top: Number(marginTopInputEl.value) || 0,
+      right: Number(marginRightInputEl.value) || 0,
+      bottom: Number(marginBottomInputEl.value) || 0,
+      left: Number(marginLeftInputEl.value) || 0,
+    };
+    const pageStyle = buildPageStyle(editorState.doc, TYPOGRAPHY_STYLE);
+    setMargin(editorState, dispatch, clampMargin(pageStyle, raw));
+  }
+  marginTopInputEl.onchange = commitMargin;
+  marginRightInputEl.onchange = commitMargin;
+  marginBottomInputEl.onchange = commitMargin;
+  marginLeftInputEl.onchange = commitMargin;
+  footerTextInputEl.onchange = () => {
+    controller.focus();
+    setFooterText(editorState, dispatch, footerTextInputEl.value);
+  };
+
   insertTableBtn.onclick = () => {
     controller.focus();
     insertTable(editorState, dispatch);

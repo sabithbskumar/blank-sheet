@@ -6,6 +6,15 @@ import { HEADING_FONT_SIZES } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import { CellSelection } from "./cellSelection.js";
 import { buildEmptyCell, findTableLocationAt, posInCell, type TableLocation } from "./tableUtil.js";
+import {
+  footerTextAt as pageSettingsFooterTextAt,
+  marginAt as pageSettingsMarginAt,
+  orientationAt as pageSettingsOrientationAt,
+  pageSizeAt as pageSettingsPageSizeAt,
+  type Orientation,
+  type PageMargin,
+  type PageSizeId,
+} from "../pageSettings.js";
 
 export type { TableLocation };
 export { findTableLocationAt };
@@ -366,6 +375,39 @@ export function setLineHeight(state: EditorState, dispatch: (tr: Transaction) =>
     if (node.isTextblock) tr.setNodeAttribute(pos, "lineHeight", multiplier);
   });
   dispatch(tr);
+}
+
+// --- Page settings ----------------------------------------------------------
+// Stored on the doc node's own attrs (not app-global state, unlike zoom) so
+// they travel with the document through undo/redo and the debug JSON
+// round-trip for free. `Transform.setDocAttribute` (not
+// `setNodeAttribute(pos, ...)`) is the correct API here since the doc node
+// has no addressable content position of its own.
+
+export function pageSizeAt(state: EditorState): PageSizeId {
+  return pageSettingsPageSizeAt(state.doc);
+}
+export function orientationAt(state: EditorState): Orientation {
+  return pageSettingsOrientationAt(state.doc);
+}
+export function marginAt(state: EditorState): PageMargin {
+  return pageSettingsMarginAt(state.doc);
+}
+export function footerTextAt(state: EditorState): string {
+  return pageSettingsFooterTextAt(state.doc);
+}
+
+export function setPageSize(state: EditorState, dispatch: (tr: Transaction) => void, pageSize: PageSizeId): void {
+  dispatch(state.tr.setDocAttribute("pageSize", pageSize));
+}
+export function setOrientation(state: EditorState, dispatch: (tr: Transaction) => void, orientation: Orientation): void {
+  dispatch(state.tr.setDocAttribute("orientation", orientation));
+}
+export function setMargin(state: EditorState, dispatch: (tr: Transaction) => void, margin: PageMargin): void {
+  dispatch(state.tr.setDocAttribute("margin", margin));
+}
+export function setFooterText(state: EditorState, dispatch: (tr: Transaction) => void, footerText: string): void {
+  dispatch(state.tr.setDocAttribute("footerText", footerText));
 }
 
 /**

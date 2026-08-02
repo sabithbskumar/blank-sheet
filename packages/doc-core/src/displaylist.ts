@@ -44,8 +44,8 @@ export interface PositionedGlyph {
   clusterOffset: number;
 }
 
-export interface GlyphRunItem {
-  type: "glyphs";
+/** Fields shared by any paintable run of glyphs, real document content or not. */
+interface GlyphRunFields {
   /** Baseline origin, page-local, points. */
   originX: number;
   originY: number;
@@ -55,6 +55,10 @@ export interface GlyphRunItem {
   lineHeightPt: number;
   color: RGBA;
   glyphs: PositionedGlyph[];
+}
+
+export interface GlyphRunItem extends GlyphRunFields {
+  type: "glyphs";
   /** PM position at the start of this line. */
   docPosStart: number;
   /** PM position immediately after this line's last character. */
@@ -70,6 +74,18 @@ export interface GlyphRunItem {
   cellBounds?: { x: number; y: number; w: number; h: number; row: number; col: number };
 }
 
+/**
+ * A footer line — same paintable shape as GlyphRunItem, but deliberately
+ * carries no docPosStart/docPosEnd: it isn't real document content, and a
+ * distinct `type` (rather than reusing "glyphs" with sentinel positions)
+ * makes it structurally impossible for it to leak into hitTest.ts/
+ * caretGeometry.ts's position-based logic, both of which filter strictly on
+ * `type === "glyphs"`.
+ */
+export interface FooterGlyphRunItem extends GlyphRunFields {
+  type: "footer-glyphs";
+}
+
 export interface RectItem {
   type: "rect";
   x: number;
@@ -79,7 +95,7 @@ export interface RectItem {
   fill: RGBA;
 }
 
-export type DisplayItem = GlyphRunItem | RectItem;
+export type DisplayItem = GlyphRunItem | RectItem | FooterGlyphRunItem;
 
 export interface PageDisplayList {
   pageIndex: number;
