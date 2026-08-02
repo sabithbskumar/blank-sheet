@@ -16,6 +16,7 @@ import { schema } from "./editor/schema.js";
 import {
   addColumnAfter,
   addRowAfter,
+  alignAt,
   createInitialState,
   createStateFromJSON,
   deleteColumn,
@@ -34,6 +35,7 @@ import {
   orientationAt,
   pageSizeAt,
   paragraphRangeAt,
+  setAlign,
   setCellSelection,
   setColumnWidths,
   setFontSize,
@@ -47,6 +49,7 @@ import {
   toggleList,
   toggleMark,
   wordRangeAt,
+  type AlignValue,
   type TableLocation,
 } from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
@@ -80,6 +83,12 @@ const headingBtns: [number, HTMLButtonElement][] = [1, 2, 3, 4, 5, 6].map((level
   level,
   document.getElementById(`h${level}Btn`) as HTMLButtonElement,
 ]);
+const alignBtns: [AlignValue, HTMLButtonElement][] = [
+  ["left", document.getElementById("alignLeftBtn") as HTMLButtonElement],
+  ["center", document.getElementById("alignCenterBtn") as HTMLButtonElement],
+  ["right", document.getElementById("alignRightBtn") as HTMLButtonElement],
+  ["justify", document.getElementById("alignJustifyBtn") as HTMLButtonElement],
+];
 const insertTableBtn = document.getElementById("insertTableBtn") as HTMLButtonElement;
 const addRowBtn = document.getElementById("addRowBtn") as HTMLButtonElement;
 const addColumnBtn = document.getElementById("addColumnBtn") as HTMLButtonElement;
@@ -231,6 +240,8 @@ function render(): void {
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
   for (const [level, btn] of headingBtns) btn.classList.toggle("active", activeHeadingLevel === level);
+  const activeAlign = alignAt(editorState);
+  for (const [align, btn] of alignBtns) btn.classList.toggle("active", activeAlign === align);
   const currentFontSize = fontSizeAt(editorState, TYPOGRAPHY_STYLE.fontSizePt);
   fontSizeSelectEl.value = currentFontSize === "mixed" ? "" : String(currentFontSize);
   lineHeightSelectEl.value = String(lineHeightAt(editorState));
@@ -389,6 +400,12 @@ async function main(): Promise<void> {
     btn.onclick = () => {
       controller.focus();
       toggleHeading(editorState, dispatch, level);
+    };
+  }
+  for (const [align, btn] of alignBtns) {
+    btn.onclick = () => {
+      controller.focus();
+      setAlign(editorState, dispatch, align);
     };
   }
   fontSizeSelectEl.onchange = () => {

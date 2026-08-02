@@ -172,7 +172,33 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
 interface CachedParagraph {
   depth: number;
   width: number;
+  /** Part of the key for the same reason `width` is (see above): "justify" bakes its inter-word stretch directly into cached glyph x positions, so switching a paragraph between align modes at the same width/depth must still bust the cache, or it would keep serving glyph positions shaped for the OLD align value. */
+  align: AlignValue;
   lines: CachedLine[];
+}
+
+type AlignValue = "left" | "center" | "right" | "justify";
+const VALID_ALIGNS = new Set<string>(["left", "center", "right", "justify"]);
+
+/** A block's horizontal text alignment, read directly off its own node attrs — same "read straight from the node, no threaded parameter" convention as lineHeight (see computeLineMetrics). Defaults to "left" for anything missing/invalid (e.g. a hand-crafted debug doc). */
+function alignOf(node: PMNode): AlignValue {
+  const raw = node.attrs["align"] as string | undefined;
+  return raw && VALID_ALIGNS.has(raw) ? (raw as AlignValue) : "left";
+}
+
+/** A cached line's own shaped width — 0 for a blank line. */
+function lineWidthOf(line: CachedLine): number {
+  if (line.subRuns.length === 0) return 0;
+  const lastRun = line.subRuns[line.subRuns.length - 1]!;
+  const lastGlyph = lastRun.glyphs[lastRun.glyphs.length - 1];
+  return lastGlyph ? lastGlyph.x + lastGlyph.advance : 0;
+}
+
+/** Extra left-offset for one line's own originX. "left" and "justify" need none — justify's stretch is already baked into each glyph's own x by applyJustify; "center"/"right" shift the whole (unstretched) line within its available width. */
+function alignOffsetFor(align: AlignValue, availableWidthPt: number, line: CachedLine): number {
+  if (align === "center") return Math.max(0, (availableWidthPt - lineWidthOf(line)) / 2);
+  if (align === "right") return Math.max(0, availableWidthPt - lineWidthOf(line));
+  return 0;
 }
 
 /**
@@ -332,13 +358,50 @@ function buildFooterItem(
 }
 
 /**
+ * Stretches every line except the last to fill maxWidthPt exactly, by
+ * distributing the shortfall evenly across each inter-word space on that
+ * line — the standard "justify" convention (a paragraph's final line stays
+ * left-aligned, and a line with no internal spaces can't be stretched at
+ * all, so it's left as-is too). Runs on the raw, not-yet-cached glyph
+ * arrays, before buildCachedLines copies them into the shared LayoutCache —
+ * safe to mutate in place here since these arrays are still exclusively
+ * owned by this one call.
+ */
+function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number): void {
+  for (let i = 0; i < rawLines.length - 1; i++) {
+    const line = rawLines[i]!;
+    if (line.length === 0) continue;
+    const lastGlyph = line[line.length - 1]!;
+    const extra = maxWidthPt - (lastGlyph.x + lastGlyph.advance);
+    if (extra <= 0) continue;
+
+    const gapIndices: number[] = [];
+    for (let g = 0; g < line.length; g++) {
+      if (text[line[g]!.cluster] === " ") gapIndices.push(g);
+    }
+    if (gapIndices.length === 0) continue;
+
+    const perGap = extra / gapIndices.length;
+    let shift = 0;
+    let gapPtr = 0;
+    for (let g = 0; g < line.length; g++) {
+      line[g]!.x += shift;
+      if (gapPtr < gapIndices.length && gapIndices[gapPtr] === g) {
+        shift += perGap;
+        gapPtr++;
+      }
+    }
+  }
+}
+
+/**
  * Greedy line breaking over an already-shaped, paragraph-relative glyph
  * stream (see shapeParagraph): walk the glyphs against UAX #14 break
  * opportunities, cutting at the last legal break whenever the next glyph
  * would overflow maxWidthPt. Run boundaries (style changes) don't affect
  * this — it's unaware of which font any glyph came from.
  */
-function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt: number): Line[] {
+function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt: number, justify: boolean): Line[] {
   if (text.length === 0) return [{ glyphs: [], charStart: 0, charEnd: 0 }];
 
   const breakPositions = new Set(findBreakOpportunities(text).map((b) => b.position));
@@ -378,6 +441,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
     cursorX += advance;
   }
   rawLines.push(lineGlyphs);
+  if (justify) applyJustify(rawLines, text, maxWidthPt);
 
   // charStart/charEnd are derived from character offsets, not glyph count, so
   // ligatures (one glyph covering multiple source characters) don't corrupt
@@ -481,16 +545,23 @@ export function layoutDocument(
     cursorY = 0;
   };
 
-  function getCachedLines(node: PMNode, depth: number, widthAtDepth: number, fontSizePt: number, forceBold: boolean): CachedLine[] {
+  function getCachedLines(
+    node: PMNode,
+    depth: number,
+    widthAtDepth: number,
+    fontSizePt: number,
+    forceBold: boolean,
+    align: AlignValue,
+  ): CachedLine[] {
     const existing = cache?.paragraphs.get(node);
-    if (existing && existing.depth === depth && existing.width === widthAtDepth) return existing.lines;
+    if (existing && existing.depth === depth && existing.width === widthAtDepth && existing.align === align) return existing.lines;
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
     const paragraphGlyphs = shapeParagraph(styleRuns, fontSet, fontSizePt);
-    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth);
+    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify");
     const built = buildCachedLines(lines);
-    cache?.paragraphs.set(node, { depth, width: widthAtDepth, lines: built });
+    cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, lines: built });
     return built;
   }
 
@@ -691,7 +762,8 @@ export function layoutDocument(
     const { forceBold } = metrics;
     const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth;
     const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth;
-    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold);
+    const align = alignOf(node);
+    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align);
     let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
@@ -712,9 +784,10 @@ export function layoutDocument(
       }
       const y = override ? override.startY + consumed : style.margin.top + cursorY;
       const originY = y + extraLeadingPt / 2 + ascenderPt;
+      const lineOriginX = originXAtDepth + alignOffsetFor(align, widthAtDepth, line);
 
       if (!override?.measureOnly) {
-        pushLineItems(line, contentStart, lineIndex, originXAtDepth, originY, lineMetrics, marker, depth, override?.cellBounds);
+        pushLineItems(line, contentStart, lineIndex, lineOriginX, originY, lineMetrics, marker, depth, override?.cellBounds);
       }
 
       consumed += lineHeightPt;
@@ -853,19 +926,22 @@ export function layoutDocument(
       lineIndex: number;
       metrics: LineMetrics;
       gapAfterPt: number;
+      /** Already includes this line's own align offset — computed here (where innerColWidth/align are in scope) rather than at push time. */
+      originX: number;
     }
 
     const colOffsets = cumulativeOffsets(colWidths);
     const cellStreams: FlatLine[][] = [];
-    const cellXs: number[] = [];
     row.forEach((cell, cellOffset, colIndex) => {
       const cellContentStart = rowContentStart + cellOffset + 1;
       const innerColWidth = colWidths[colIndex]! - CELL_PADDING_PT * 2;
+      const cellX = originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT;
       const stream: FlatLine[] = [];
       cell.forEach((para, paraOffset) => {
         const paraContentStart = cellContentStart + paraOffset + 1;
         const metrics = computeLineMetrics(para, 0);
-        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold);
+        const align = alignOf(para);
+        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold, align);
         cachedLines.forEach((line, lineIndex) => {
           stream.push({
             contentStart: paraContentStart,
@@ -875,11 +951,11 @@ export function layoutDocument(
             // mixed-size widening as emitParagraph's normal path.
             metrics: lineMetricsFor(line, metrics),
             gapAfterPt: lineIndex === cachedLines.length - 1 ? style.paragraphSpacingPt : 0,
+            originX: cellX + alignOffsetFor(align, innerColWidth, line),
           });
         });
       });
       cellStreams.push(stream);
-      cellXs.push(originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT);
     });
 
     const cursors: number[] = cellStreams.map(() => 0);
@@ -958,7 +1034,7 @@ export function layoutDocument(
           const fl = stream[idx]!;
           const y = style.margin.top + rowTopY + segY;
           const originY = y + fl.metrics.extraLeadingPt / 2 + fl.metrics.ascenderPt;
-          pushLineItems(fl.line, fl.contentStart, fl.lineIndex, cellXs[c]!, originY, fl.metrics, null, depth, segCellBounds[c]);
+          pushLineItems(fl.line, fl.contentStart, fl.lineIndex, fl.originX, originY, fl.metrics, null, depth, segCellBounds[c]);
           cursors[c] = idx + 1;
         }
         segY += maxStep;

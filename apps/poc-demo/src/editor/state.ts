@@ -377,6 +377,30 @@ export function setLineHeight(state: EditorState, dispatch: (tr: Transaction) =>
   dispatch(tr);
 }
 
+export type AlignValue = "left" | "center" | "right" | "justify";
+
+/** The text alignment at the selection's anchor — for toolbar button state, mirrors headingLevelAt. */
+export function alignAt(state: EditorState): AlignValue {
+  const { $from } = state.selection;
+  return ($from.parent.attrs["align"] as AlignValue | undefined) ?? "left";
+}
+
+/**
+ * Sets align on every textblock touching [from, to] — always a direct set,
+ * never a toggle: unlike heading (where re-clicking the active level has a
+ * meaningful "back to plain paragraph" off-state), every paragraph always
+ * has SOME alignment, so there's nothing to toggle off to. Same
+ * nodesBetween + setNodeAttribute mechanics as setLineHeight.
+ */
+export function setAlign(state: EditorState, dispatch: (tr: Transaction) => void, align: AlignValue): void {
+  const { from, to } = state.selection;
+  const tr = state.tr;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.isTextblock) tr.setNodeAttribute(pos, "align", align);
+  });
+  dispatch(tr);
+}
+
 // --- Page settings ----------------------------------------------------------
 // Stored on the doc node's own attrs (not app-global state, unlike zoom) so
 // they travel with the document through undo/redo and the debug JSON

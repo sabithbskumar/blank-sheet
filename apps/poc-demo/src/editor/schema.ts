@@ -31,8 +31,14 @@ export const schema = new Schema({
     // identical meaning, which is what lets list items (whose leading
     // child is literally this same paragraph type) and the layout engine
     // (layout.ts's emitParagraph) both support it for free, with no
-    // list- or heading-specific code.
-    paragraph: { content: "text*", group: "block", attrs: { lineHeight: { default: 1, validate: "number" } } },
+    // list- or heading-specific code. `align` ("left"/"center"/"right"/
+    // "justify") follows the same present-on-both convention for the same
+    // reason.
+    paragraph: {
+      content: "text*",
+      group: "block",
+      attrs: { lineHeight: { default: 1, validate: "number" }, align: { default: "left", validate: "string" } },
+    },
     bullet_list: { content: "list_item+", group: "block" },
     ordered_list: { content: "list_item+", group: "block", attrs: { order: { default: 1, validate: "number" } } },
     list_item: { content: "paragraph block*", defining: true },
@@ -44,7 +50,11 @@ export const schema = new Schema({
     heading: {
       content: "text*",
       group: "block",
-      attrs: { level: { default: 1, validate: "number" }, lineHeight: { default: 1, validate: "number" } },
+      attrs: {
+        level: { default: 1, validate: "number" },
+        lineHeight: { default: 1, validate: "number" },
+        align: { default: "left", validate: "string" },
+      },
     },
     // Minimal table support: no rectangular multi-cell selection.
     // table_cell's content is "paragraph+" (not just "paragraph") so Enter
