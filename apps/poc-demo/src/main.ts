@@ -55,6 +55,7 @@ import {
   type TableLocation,
 } from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
+import { findMatches, type TextMatch } from "./editor/find.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
@@ -124,6 +125,16 @@ const marginRightInputEl = document.getElementById("marginRightInput") as HTMLIn
 const marginBottomInputEl = document.getElementById("marginBottomInput") as HTMLInputElement;
 const marginLeftInputEl = document.getElementById("marginLeftInput") as HTMLInputElement;
 const footerTextInputEl = document.getElementById("footerTextInput") as HTMLInputElement;
+const findBtn = document.getElementById("findBtn") as HTMLButtonElement;
+const findBarEl = document.getElementById("findBar") as HTMLDivElement;
+const findInputEl = document.getElementById("findInput") as HTMLInputElement;
+const findCountEl = document.getElementById("findCount") as HTMLSpanElement;
+const findPrevBtn = document.getElementById("findPrevBtn") as HTMLButtonElement;
+const findNextBtn = document.getElementById("findNextBtn") as HTMLButtonElement;
+const replaceInputEl = document.getElementById("replaceInput") as HTMLInputElement;
+const replaceBtn = document.getElementById("replaceBtn") as HTMLButtonElement;
+const replaceAllBtn = document.getElementById("replaceAllBtn") as HTMLButtonElement;
+const findCloseBtn = document.getElementById("findCloseBtn") as HTMLButtonElement;
 
 /** TYPOGRAPHY_STYLE.color (0-1 float RGBA) to the 6-digit lowercase hex `<input type="color">` needs — the body default `colorAt`/setColor's mark attr never has to represent, since "no mark" already means this. */
 const BODY_COLOR_HEX = `#${[TYPOGRAPHY_STYLE.color.r, TYPOGRAPHY_STYLE.color.g, TYPOGRAPHY_STYLE.color.b]
@@ -169,6 +180,15 @@ let currentFontSet: FontSet | null = null;
 let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
 const layoutCache = createLayoutCache();
+
+// --- Find & replace ---------------------------------------------------------
+// Kept as plain module state (not doc/selection-derived) since a search
+// query isn't document content — mirrors zoom's own app-global-state
+// treatment, not the doc-attr treatment page settings use.
+let searchMatches: TextMatch[] = [];
+let currentMatchIndex = -1;
+/** The caret position when the find bar was last opened (or the query last typed from scratch) — lets "jump to nearest match" search forward from where the user actually was, instead of always restarting at the top of the document. */
+let searchAnchorPos = 0;
 const overlay = new EditorOverlay();
 const pageScheduler = new PageScheduler(pagesEl, getCssPxPerPt(), getOnScreenPxPerPt());
 recorder.init(() => editorState);
@@ -246,6 +266,23 @@ function render(): void {
   const caret = editorState.selection instanceof CellSelection ? null : caretRectFor(displayList, head);
   const selections =
     editorState.selection instanceof CellSelection ? cellSelectionRectsFor(displayList, editorState.selection) : selectionRectsFor(displayList, from, to);
+
+  // Re-derived on every render (not just when the query changes) so the
+  // find bar stays correct if the user clicks back into the document and
+  // keeps editing while it's still open — searchMatches is a cache of doc
+  // positions, and any edit anywhere can invalidate it. A full linear text
+  // scan is negligible next to the shaping/layout work this function
+  // already redoes on every keystroke regardless.
+  if (findBarEl.style.display !== "none") {
+    searchMatches = findMatches(editorState.doc, findInputEl.value);
+    if (currentMatchIndex >= searchMatches.length) currentMatchIndex = searchMatches.length - 1;
+  }
+  // Rendered BEFORE the real selection below, so the current match's own
+  // rect — also present in searchMatches — ends up with the ordinary blue
+  // selection drawn on top of its yellow search highlight, reading as "this
+  // one" without needing a third highlight color.
+  overlay.renderSearchHighlights(searchMatches.flatMap((m) => selectionRectsFor(displayList, m.from, m.to)));
+  updateFindUI();
   overlay.render(caret, selections);
 
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
@@ -275,6 +312,33 @@ function render(): void {
   deleteTableBtn.disabled = !inTable;
 
   resultEl.textContent = `${displayList.pages.length} page(s) — "${fontSet.regular.family}" (${currentFontOption.flavor}).`;
+}
+
+function updateFindUI(): void {
+  const has = searchMatches.length > 0;
+  findCountEl.textContent = findInputEl.value ? (has ? `${currentMatchIndex + 1}/${searchMatches.length}` : "0/0") : "";
+  findPrevBtn.disabled = !has;
+  findNextBtn.disabled = !has;
+  replaceBtn.disabled = !has;
+  replaceAllBtn.disabled = !has;
+}
+
+/**
+ * Moves the real ProseMirror selection onto `searchMatches[index]`,
+ * wrapping in both directions (`((index % n) + n) % n`, not a plain clamp)
+ * so Next past the last match cycles to the first and Prev before the
+ * first cycles to the last — standard find-bar behavior. Deliberately
+ * doesn't call `controller.focus()` the way toolbar buttons do: focus stays
+ * in the find bar's own input so repeated Enter/Next keeps navigating
+ * without needing to click back into it, matching a browser's native
+ * find-in-page. `dispatch`'s own `render()` re-derives `searchMatches` and
+ * redraws highlights, so no separate UI refresh is needed here.
+ */
+function goToMatch(index: number): void {
+  if (searchMatches.length === 0) return;
+  currentMatchIndex = ((index % searchMatches.length) + searchMatches.length) % searchMatches.length;
+  const m = searchMatches[currentMatchIndex]!;
+  dispatch(setSelectionAt(editorState, m.from, m.to), { scrollCaret: true });
 }
 
 interface PageRelativePoint {
@@ -401,6 +465,7 @@ async function main(): Promise<void> {
   }
   attachRecorderListeners(document.getElementById("toolbar")!);
   attachRecorderListeners(pageSettingsPanelEl);
+  attachRecorderListeners(findBarEl);
 
   boldBtn.onclick = () => {
     controller.focus();
@@ -527,6 +592,90 @@ async function main(): Promise<void> {
     controller.focus();
     setFooterText(editorState, dispatch, footerTextInputEl.value);
   };
+
+  /** Jumps to the first match at/after searchAnchorPos, wrapping to the very first match if none qualifies (e.g. the anchor is past every match). */
+  function jumpToNearestMatch(): void {
+    if (searchMatches.length === 0) {
+      currentMatchIndex = -1;
+      updateFindUI();
+      return;
+    }
+    const idx = searchMatches.findIndex((m) => m.from >= searchAnchorPos);
+    goToMatch(idx === -1 ? 0 : idx);
+  }
+  function openFindBar(): void {
+    findBarEl.style.display = "flex";
+    searchAnchorPos = editorState.selection.from;
+    searchMatches = findMatches(editorState.doc, findInputEl.value);
+    jumpToNearestMatch();
+    findInputEl.focus();
+    findInputEl.select();
+  }
+  function closeFindBar(): void {
+    findBarEl.style.display = "none";
+    // Collapses to a caret at the current match's end rather than leaving it
+    // selected — otherwise the very next keystroke after dismissing the
+    // find bar would silently delete whatever was still selected (ordinary
+    // "typing over a selection replaces it" behavior, surprising here since
+    // the user's last real action was closing a dialog, not selecting text).
+    const collapseTo = currentMatchIndex >= 0 ? searchMatches[currentMatchIndex] : null;
+    searchMatches = [];
+    currentMatchIndex = -1;
+    updateFindUI();
+    overlay.renderSearchHighlights([]);
+    if (collapseTo) dispatch(setSelectionAt(editorState, collapseTo.to, collapseTo.to));
+    controller.focus();
+  }
+  findBtn.onclick = () => openFindBar();
+  findCloseBtn.onclick = () => closeFindBar();
+  findPrevBtn.onclick = () => goToMatch(currentMatchIndex - 1);
+  findNextBtn.onclick = () => goToMatch(currentMatchIndex + 1);
+  findInputEl.addEventListener("input", () => {
+    searchMatches = findMatches(editorState.doc, findInputEl.value);
+    jumpToNearestMatch();
+  });
+  findInputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      goToMatch(currentMatchIndex + (e.shiftKey ? -1 : 1));
+    }
+  });
+  replaceBtn.onclick = () => {
+    if (searchMatches.length === 0) return;
+    const idx = currentMatchIndex;
+    const match = searchMatches[idx]!;
+    dispatch(editorState.tr.insertText(replaceInputEl.value, match.from, match.to));
+    // dispatch's own render() already re-derived searchMatches against the
+    // now-edited doc — idx now names whichever occurrence took this one's
+    // place (or wraps to the first, if this was the last match).
+    if (searchMatches.length > 0) goToMatch(idx);
+  };
+  replaceAllBtn.onclick = () => {
+    if (searchMatches.length === 0) return;
+    const tr = editorState.tr;
+    // Reverse order: replacing a later match first never shifts the
+    // positions of earlier ones still to be processed, so no position
+    // remapping is needed between insertText calls on the same transaction.
+    for (let i = searchMatches.length - 1; i >= 0; i--) {
+      const m = searchMatches[i]!;
+      tr.insertText(replaceInputEl.value, m.from, m.to);
+    }
+    dispatch(tr);
+  };
+  document.addEventListener("mousedown", (e) => {
+    if (findBarEl.style.display !== "none" && !findBarEl.contains(e.target as Node) && e.target !== findBtn) {
+      closeFindBar();
+    }
+  });
+  // Global, not scoped to the editor textarea: Ctrl+F should open the find
+  // bar regardless of what currently has focus, and preventDefault here is
+  // what suppresses the browser's own native find-in-page.
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      openFindBar();
+    }
+  });
 
   insertTableBtn.onclick = () => {
     controller.focus();
@@ -716,7 +865,10 @@ async function main(): Promise<void> {
     if (contextMenuEl.style.display !== "none" && !contextMenuEl.contains(e.target as Node)) hideContextMenu();
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape") hideContextMenu();
+    if (e.key === "Escape") {
+      hideContextMenu();
+      if (findBarEl.style.display !== "none") closeFindBar();
+    }
   });
 
   /** Closes the menu, restores focus to the hidden textarea (same sequencing every toolbar onclick already uses), then performs the action. */

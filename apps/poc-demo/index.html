@@ -93,6 +93,11 @@
         background: rgba(61, 133, 242, 0.35);
         pointer-events: none;
       }
+      .search-highlight {
+        position: absolute;
+        background: rgba(255, 214, 0, 0.5);
+        pointer-events: none;
+      }
       @keyframes caret-blink {
         0%,
         50% {
@@ -183,6 +188,31 @@
         margin-top: 12px;
         text-align: right;
       }
+      #findBar {
+        display: none;
+        position: fixed;
+        top: 64px;
+        right: 24px;
+        background: white;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        padding: 8px 10px;
+        z-index: 1000;
+        font-size: 13px;
+        align-items: center;
+        gap: 6px;
+      }
+      #findBar input[type="text"] {
+        font: inherit;
+        width: 130px;
+      }
+      #findCount {
+        min-width: 44px;
+        display: inline-block;
+        color: #555;
+        text-align: center;
+      }
       #diffOutput {
         display: flex;
         gap: 16px;
@@ -266,6 +296,7 @@
       <button id="deleteColumnBtn" title="Delete current column">-Col</button>
       <button id="deleteTableBtn" title="Delete table">Delete Table</button>
       <button id="pageSettingsBtn" title="Page settings">Page Setup</button>
+      <button id="findBtn" title="Find & Replace (Ctrl+F)">Find</button>
       <button id="exportBtn" data-recorder-skip>Export PDF</button>
       <button id="diffBtn" data-recorder-skip>Run Diff Check</button>
       <button id="cancelBtn" data-recorder-skip hidden>Cancel</button>
@@ -321,6 +352,16 @@
       <div class="panel-footer">
         <button id="pageSettingsCloseBtn">Done</button>
       </div>
+    </div>
+    <div id="findBar">
+      <input type="text" id="findInput" placeholder="Find" />
+      <span id="findCount"></span>
+      <button id="findPrevBtn" title="Previous match">&uarr;</button>
+      <button id="findNextBtn" title="Next match">&darr;</button>
+      <input type="text" id="replaceInput" placeholder="Replace with" />
+      <button id="replaceBtn">Replace</button>
+      <button id="replaceAllBtn">Replace All</button>
+      <button id="findCloseBtn" title="Close">&times;</button>
     </div>
     <div id="diffSummary" style="font-size: 12px; margin-top: 8px; white-space: pre-wrap"></div>
     <div id="diffOutput"></div>

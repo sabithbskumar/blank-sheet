@@ -12,6 +12,7 @@ export class EditorOverlay {
   private pageWrappers: HTMLDivElement[] = [];
   private readonly caretEl: HTMLDivElement;
   private selectionEls: HTMLDivElement[] = [];
+  private searchHighlightEls: HTMLDivElement[] = [];
   private lastCaret: CaretRect | null = null;
   // Starts false: the hidden textarea isn't focused until the user clicks
   // in (or Playwright explicitly focuses it), so the caret shouldn't
@@ -55,6 +56,35 @@ export class EditorOverlay {
 
     this.lastCaret = caret;
     this.applyCaret();
+  }
+
+  /**
+   * The find bar's "all matches" highlight layer — same rect-to-div
+   * mechanics as `render()`'s own selection highlighting (reuses the exact
+   * same `SelectionRect`s `selectionRectsFor` already produces), kept in a
+   * separate tracked element array so redrawing matches never touches the
+   * real text-selection elements. The current match gets no distinct
+   * styling here: the caller already moves the real ProseMirror selection
+   * onto it, so the ordinary blue `.editor-selection` rect (painted after
+   * these, later in DOM order) already reads as "this one" without a third
+   * highlight color.
+   */
+  renderSearchHighlights(rects: SelectionRect[]): void {
+    for (const el of this.searchHighlightEls) el.remove();
+    this.searchHighlightEls = [];
+    const ptToCssPx = getCssPxPerPt();
+    for (const rect of rects) {
+      const wrapper = this.pageWrappers[rect.pageIndex];
+      if (!wrapper) continue;
+      const el = document.createElement("div");
+      el.className = "search-highlight";
+      el.style.left = `${rect.x * ptToCssPx}px`;
+      el.style.top = `${rect.top * ptToCssPx}px`;
+      el.style.width = `${rect.width * ptToCssPx}px`;
+      el.style.height = `${rect.height * ptToCssPx}px`;
+      wrapper.appendChild(el);
+      this.searchHighlightEls.push(el);
+    }
   }
 
   private applyCaret(): void {
