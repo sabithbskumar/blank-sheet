@@ -17,6 +17,7 @@ import {
   addColumnAfter,
   addRowAfter,
   alignAt,
+  colorAt,
   createInitialState,
   createStateFromJSON,
   deleteColumn,
@@ -37,6 +38,7 @@ import {
   paragraphRangeAt,
   setAlign,
   setCellSelection,
+  setColor,
   setColumnWidths,
   setFontSize,
   setFooterText,
@@ -79,6 +81,7 @@ const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
 const underlineBtn = document.getElementById("underlineBtn") as HTMLButtonElement;
 const strikeBtn = document.getElementById("strikeBtn") as HTMLButtonElement;
+const colorInputEl = document.getElementById("colorInput") as HTMLInputElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
 const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
 const headingBtns: [number, HTMLButtonElement][] = [1, 2, 3, 4, 5, 6].map((level) => [
@@ -121,6 +124,15 @@ const marginRightInputEl = document.getElementById("marginRightInput") as HTMLIn
 const marginBottomInputEl = document.getElementById("marginBottomInput") as HTMLInputElement;
 const marginLeftInputEl = document.getElementById("marginLeftInput") as HTMLInputElement;
 const footerTextInputEl = document.getElementById("footerTextInput") as HTMLInputElement;
+
+/** TYPOGRAPHY_STYLE.color (0-1 float RGBA) to the 6-digit lowercase hex `<input type="color">` needs — the body default `colorAt`/setColor's mark attr never has to represent, since "no mark" already means this. */
+const BODY_COLOR_HEX = `#${[TYPOGRAPHY_STYLE.color.r, TYPOGRAPHY_STYLE.color.g, TYPOGRAPHY_STYLE.color.b]
+  .map((c) =>
+    Math.round(c * 255)
+      .toString(16)
+      .padStart(2, "0"),
+  )
+  .join("")}`;
 
 function fontsRecord(fontSet: FontSet): Record<string, LoadedFont> {
   return {
@@ -240,6 +252,12 @@ function render(): void {
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
   underlineBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.underline));
   strikeBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strike));
+  const currentColor = colorAt(editorState, BODY_COLOR_HEX);
+  // "mixed" has no honest single-swatch representation on a native color
+  // input — leave it showing whatever it last displayed, same tradeoff
+  // fontSizeSelectEl accepts (it at least has a blank-value affordance;
+  // <input type="color"> has none) rather than force it to some arbitrary color.
+  if (currentColor !== "mixed") colorInputEl.value = currentColor;
   bulletListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.bullet_list));
   orderedListBtn.classList.toggle("active", isListActive(editorState, schema.nodes.ordered_list));
   const activeHeadingLevel = headingLevelAt(editorState);
@@ -399,6 +417,10 @@ async function main(): Promise<void> {
   strikeBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.strike));
+  };
+  colorInputEl.onchange = () => {
+    controller.focus();
+    setColor(editorState, dispatch, colorInputEl.value);
   };
   bulletListBtn.onclick = () => {
     controller.focus();

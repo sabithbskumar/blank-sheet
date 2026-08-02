@@ -86,5 +86,10 @@ export const schema = new Schema({
     fontSize: { attrs: { size: { default: null } } },
     underline: {},
     strike: {},
+    // `color` is a 6-digit lowercase hex string (e.g. "#ff0000"), the exact
+    // shape `<input type="color">` produces/accepts — null means "inherit
+    // the document's default text color" rather than any particular color,
+    // same "null = inherit" convention as fontSize's `size`.
+    color: { attrs: { color: { default: null } } },
   },
 });

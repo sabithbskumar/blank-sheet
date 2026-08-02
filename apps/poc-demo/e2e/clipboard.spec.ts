@@ -239,3 +239,39 @@ test("clipboard: underline/strike round-trip through copy -> paste, and external
   for (let i = 0; i < "PastedUnderline".length; i++) await page.keyboard.press("Shift+ArrowRight");
   await expect(page.locator("#underlineBtn"), "external <u> parses to the underline mark").toHaveClass(/active/);
 });
+
+test("clipboard: text color round-trips through copy -> paste, and external rgb()/hex styles parse to the same mark (regression)", async ({ page }) => {
+  await gotoEditor(page);
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("RedText");
+  await waitForIdle(page);
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "RedText".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await page.locator("#colorInput").fill("#ff0000");
+  await page.locator("#colorInput").dispatchEvent("change");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "RedText".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  const copyResult = await dispatchClipboard(page, "copy");
+  expect(copyResult["text/html"], "html output includes the color style").toMatch(/color:#ff0000/);
+  expect(copyResult["text/plain"]).toBe("RedText");
+
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await dispatchClipboard(page, "paste", copyResult);
+  await waitForIdle(page);
+  const text = await getPdfText(page);
+  expect(text.match(/RedText/g)?.length, "both the original and the pasted copy appear").toBe(2);
+
+  // External HTML using rgb() (what a plain webpage's computed-style "Copy"
+  // actually produces, never our own hex shape) should parse to the same
+  // color mark our own serializer round-trips.
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await dispatchClipboard(page, "paste", { "text/html": '<span style="color: rgb(0, 128, 0)">PastedGreen</span>' });
+  await waitForIdle(page);
+  await page.keyboard.press("Home");
+  for (let i = 0; i < "PastedGreen".length; i++) await page.keyboard.press("Shift+ArrowRight");
+  await expect(page.locator("#colorInput"), "external rgb() style parses to the color mark").toHaveValue("#008000");
+});

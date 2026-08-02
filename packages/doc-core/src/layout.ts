@@ -33,7 +33,7 @@ const FOOTER_BOTTOM_GAP_PT = 6;
 /** Vertical space reserved for the footer, anchored a fixed distance from the physical page bottom. */
 const FOOTER_RESERVE_PT = FOOTER_LINE_HEIGHT_PT + FOOTER_BOTTOM_GAP_PT;
 
-/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike state. */
+/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike/color state. */
 interface StyleRun {
   text: string;
   /** Character offset into the paragraph's full text where this run starts. */
@@ -44,6 +44,8 @@ interface StyleRun {
   strike: boolean;
   /** From an explicit fontSize mark; null means "inherit the block's own default size". */
   fontSizePt: number | null;
+  /** From an explicit color mark, a 6-digit lowercase hex string; null means "inherit the page's default color". */
+  color: string | null;
 }
 
 /** A shaped glyph, still paragraph-relative (not yet placed on a line). */
@@ -65,6 +67,8 @@ interface ParagraphGlyph {
    */
   underline: boolean;
   strike: boolean;
+  /** Same carried-through-unmodified treatment as underline/strike (see above) — color doesn't pick a font either, it's a paint-time field the renderer reads straight off the eventual GlyphRunItem. */
+  color: string | null;
 }
 
 interface LineGlyph {
@@ -76,6 +80,7 @@ interface LineGlyph {
   fontSizePt: number;
   underline: boolean;
   strike: boolean;
+  color: string | null;
 }
 
 interface Line {
@@ -85,13 +90,14 @@ interface Line {
   charEnd: number;
 }
 
-/** A maximal run of one line's glyphs sharing one font, size, underline, and strike state (a bold/italic/fontSize/underline/strike boundary). */
+/** A maximal run of one line's glyphs sharing one font, size, underline, strike, and color state (a bold/italic/fontSize/underline/strike/color boundary). */
 interface CachedSubRun {
   fontId: string;
   /** This sub-run's own resolved font size — may differ from a sibling sub-run on the same line. */
   fontSizePt: number;
   underline: boolean;
   strike: boolean;
+  color: string | null;
   /** Paragraph-relative char offset range (add the paragraph's contentStart at render time). */
   charStart: number;
   charEnd: number;
@@ -148,7 +154,8 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
         line.glyphs[i]!.fontId !== line.glyphs[subStart]!.fontId ||
         line.glyphs[i]!.fontSizePt !== line.glyphs[subStart]!.fontSizePt ||
         line.glyphs[i]!.underline !== line.glyphs[subStart]!.underline ||
-        line.glyphs[i]!.strike !== line.glyphs[subStart]!.strike;
+        line.glyphs[i]!.strike !== line.glyphs[subStart]!.strike ||
+        line.glyphs[i]!.color !== line.glyphs[subStart]!.color;
       if (!boundary) continue;
 
       const subGlyphs = line.glyphs.slice(subStart, i);
@@ -160,6 +167,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
         fontSizePt: subGlyphs[0]!.fontSizePt,
         underline: subGlyphs[0]!.underline,
         strike: subGlyphs[0]!.strike,
+        color: subGlyphs[0]!.color,
         charStart,
         charEnd,
         glyphs: subGlyphs.map((g) => ({
@@ -271,6 +279,21 @@ function fontSizeOf(node: PMNode): number | null {
   const mark = node.marks.find((m) => m.type.name === "fontSize");
   return mark ? (mark.attrs["size"] as number) : null;
 }
+function colorOf(node: PMNode): string | null {
+  const mark = node.marks.find((m) => m.type.name === "color");
+  return mark ? (mark.attrs["color"] as string | null) : null;
+}
+
+/** A 6-digit lowercase hex string ("#rrggbb", the shape the `color` mark's attr and `<input type="color">` both always produce) to the renderer's own RGBA, 0-1 floats. */
+function parseHexColor(hex: string): RGBA {
+  const clean = hex.replace("#", "");
+  return {
+    r: parseInt(clean.slice(0, 2), 16) / 255,
+    g: parseInt(clean.slice(2, 4), 16) / 255,
+    b: parseInt(clean.slice(4, 6), 16) / 255,
+    a: 1,
+  };
+}
 
 /**
  * Splits a paragraph's inline content into maximal runs of uniform
@@ -290,6 +313,7 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       const underline = isUnderline(child);
       const strike = isStrike(child);
       const fontSizePt = fontSizeOf(child);
+      const color = colorOf(child);
       const last = runs[runs.length - 1];
       if (
         last &&
@@ -297,17 +321,18 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
         last.italic === italic &&
         last.underline === underline &&
         last.strike === strike &&
-        last.fontSizePt === fontSizePt
+        last.fontSizePt === fontSizePt &&
+        last.color === color
       ) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt });
+        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color });
       }
     }
     offset += child.nodeSize;
   });
   if (runs.length === 0) {
-    runs.push({ text: "", startOffset: 0, bold: false, italic: false, underline: false, strike: false, fontSizePt: null });
+    runs.push({ text: "", startOffset: 0, bold: false, italic: false, underline: false, strike: false, fontSizePt: null, color: null });
   }
   return runs;
 }
@@ -338,6 +363,7 @@ function shapeParagraph(runs: StyleRun[], fontSet: FontSet, blockFontSizePt: num
         fontId: font.id,
         underline: run.underline,
         strike: run.strike,
+        color: run.color,
       });
     }
   }
@@ -487,6 +513,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
       fontSizePt: g.fontSizePt,
       underline: g.underline,
       strike: g.strike,
+      color: g.color,
     });
     cursorX += advance;
   }
@@ -746,7 +773,7 @@ export function layoutDocument(
           // scale doesn't.
           fontSizePt: subRun.fontSizePt,
           lineHeightPt,
-          color: style.color,
+          color: subRun.color ? parseHexColor(subRun.color) : style.color,
           underline: subRun.underline,
           strike: subRun.strike,
           // Reused by reference, unmodified — the entire point of caching

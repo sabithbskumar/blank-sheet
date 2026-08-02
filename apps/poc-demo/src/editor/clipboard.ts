@@ -19,7 +19,11 @@ function renderTextNode(node: PMNode): string {
   if (schema.marks["underline"]!.isInSet(node.marks)) text = `<u>${text}</u>`;
   if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
-  if (fontSizeMark) text = `<span style="font-size:${fontSizeMark.attrs["size"] as number}pt">${text}</span>`;
+  const colorMark = schema.marks["color"]!.isInSet(node.marks);
+  const styleParts: string[] = [];
+  if (fontSizeMark) styleParts.push(`font-size:${fontSizeMark.attrs["size"] as number}pt`);
+  if (colorMark) styleParts.push(`color:${colorMark.attrs["color"] as string}`);
+  if (styleParts.length > 0) text = `<span style="${styleParts.join(";")}">${text}</span>`;
   return text;
 }
 
@@ -177,6 +181,7 @@ interface HtmlRun {
   underline: boolean;
   strike: boolean;
   fontSize: number | null;
+  color: string | null;
 }
 
 const PX_PER_PT = 4 / 3;
@@ -197,6 +202,37 @@ function parseFontSizePt(el: Element): number | null {
   if (ptMatch) return Number(ptMatch[1]);
   const pxMatch = /font-size:\s*([\d.]+)px/i.exec(style);
   if (pxMatch) return Number(pxMatch[1]) / PX_PER_PT;
+  return null;
+}
+
+/**
+ * Extracts a text color from an element's inline `style` attribute, as a
+ * 6-digit lowercase hex string — the exact shape `renderTextNode`'s own
+ * `<span style="color:#rrggbb">` emits, and what the `color` mark's attr
+ * always holds. The `(?:^|;)` anchor keeps a bare substring search from
+ * matching "background-color:" too. Browsers report/serialize computed
+ * color as `rgb(r, g, b)`, not hex, so a plain webpage's "Copy" needs that
+ * form handled too — same reason parseFontSizePt also accepts px.
+ */
+function parseColorHex(el: Element): string | null {
+  const style = el.getAttribute("style");
+  if (!style) return null;
+  const match = /(?:^|;)\s*color:\s*([^;]+)/i.exec(style);
+  if (!match) return null;
+  const value = match[1]!.trim();
+  const hexMatch = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.exec(value);
+  if (hexMatch) {
+    const hex = hexMatch[1]!;
+    const full = hex.length === 3 ? hex.split("").map((c) => c + c).join("") : hex;
+    return `#${full.toLowerCase()}`;
+  }
+  const rgbMatch = /^rgba?\(([^)]+)\)$/i.exec(value);
+  if (rgbMatch) {
+    const [r, g, b] = rgbMatch[1]!.split(",").map((s) => Number(s.trim()));
+    if (r === undefined || g === undefined || b === undefined || [r, g, b].some((n) => Number.isNaN(n))) return null;
+    const toHex = (n: number) => Math.max(0, Math.min(255, Math.round(n))).toString(16).padStart(2, "0");
+    return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+  }
   return null;
 }
 
@@ -230,12 +266,21 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
   };
 
-  function visit(node: Node, strong: boolean, em: boolean, underline: boolean, strike: boolean, fontSize: number | null, depth: number): void {
+  function visit(
+    node: Node,
+    strong: boolean,
+    em: boolean,
+    underline: boolean,
+    strike: boolean,
+    fontSize: number | null,
+    color: string | null,
+    depth: number,
+  ): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize });
+      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -265,7 +310,8 @@ function walkHtml(root: Node): HtmlBlock[] {
       // THAT block (not the next one) as the heading before moving on.
       breakParagraph();
       const nextFontSize = parseFontSizePt(el) ?? fontSize;
-      for (const child of Array.from(el.childNodes)) visit(child, strong, em, underline, strike, nextFontSize, depth + 1);
+      const nextColor = parseColorHex(el) ?? color;
+      for (const child of Array.from(el.childNodes)) visit(child, strong, em, underline, strike, nextFontSize, nextColor, depth + 1);
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") current.headingLevel = headingLevel;
       blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
@@ -276,14 +322,15 @@ function walkHtml(root: Node): HtmlBlock[] {
     const nextUnderline = underline || el.tagName === "U";
     const nextStrike = strike || el.tagName === "S" || el.tagName === "STRIKE" || el.tagName === "DEL";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
-    // size overrides an ancestor's, matching real CSS font-size inheritance.
+    // size/color overrides an ancestor's, matching real CSS inheritance.
     const nextFontSize = parseFontSizePt(el) ?? fontSize;
+    const nextColor = parseColorHex(el) ?? color;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
-    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, depth + 1);
+    for (const child of Array.from(el.childNodes)) visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, depth + 1);
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, 0);
   // `blocks` always starts pre-seeded with one empty paragraph placeholder
   // (so `currentRuns()` always has somewhere to push text before the first
   // real paragraph break is seen) — dropped here like any other empty
@@ -359,6 +406,7 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
       if (r.underline) marks.push(schema.marks["underline"]!.create());
       if (r.strike) marks.push(schema.marks["strike"]!.create());
       if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
+      if (r.color !== null) marks.push(schema.marks["color"]!.create({ color: r.color }));
       return schema.text(r.text, marks);
     });
 }

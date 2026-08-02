@@ -254,6 +254,44 @@ export function setFontSize(state: EditorState, dispatch: (tr: Transaction) => v
 }
 
 /**
+ * Sets text color on the selection — always *sets* (never toggles off),
+ * same "direct set" semantics as `setFontSize`. Default mark exclusion
+ * (a mark type excludes other marks of its own name) replaces an old
+ * `color` mark with this new one in range automatically, mirroring
+ * `setFontSize`.
+ */
+export function setColor(state: EditorState, dispatch: (tr: Transaction) => void, hex: string): void {
+  if (state.selection instanceof CellSelection) return; // see toggleMark's own comment on this guard
+  const mark = schema.marks["color"]!.create({ color: hex });
+  const { from, to, empty } = state.selection;
+  dispatch(empty ? state.tr.addStoredMark(mark) : state.tr.addMark(from, to, mark));
+}
+
+/**
+ * The effective text color at the selection, as a hex string — for toolbar
+ * control state, mirrors `fontSizeAt` exactly (including the `bodyColorHex`
+ * parameter for the same reason: the "no explicit mark" default lives in
+ * the app's TypographyStyle, not in this schema-only module).
+ */
+export function colorAt(state: EditorState, bodyColorHex: string): string | "mixed" {
+  const effectiveColor = (marks: readonly Mark[]): string => {
+    const mark = schema.marks["color"]!.isInSet(marks);
+    return mark ? (mark.attrs["color"] as string) : bodyColorHex;
+  };
+  const { $from, from, to, empty } = state.selection;
+  if (empty) return effectiveColor(state.storedMarks || $from.marks());
+
+  let result: string | "mixed" | null = null; // null = nothing seen yet
+  state.doc.nodesBetween(from, to, (node) => {
+    if (!node.isText) return;
+    const color = effectiveColor(node.marks);
+    if (result === null) result = color;
+    else if (result !== color) result = "mixed";
+  });
+  return result ?? effectiveColor($from.marks());
+}
+
+/**
  * The effective font size at the selection — for toolbar control state,
  * mirrors `lineHeightAt`. Shows the block's NATURAL rendered size (body
  * default, or the heading-level default) when no explicit `fontSize` mark
