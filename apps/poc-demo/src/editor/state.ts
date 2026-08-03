@@ -74,6 +74,24 @@ export function createStateFromJSON(docJSON: unknown, selectionJSON?: unknown): 
   return EditorState.create({ doc, selection, plugins: [history(), ensureTrailingParagraphAfterTable] });
 }
 
+/**
+ * Builds an EditorState from an already-constructed array of top-level block
+ * nodes — the shape a foreign-format import (docx via mammoth, parsed to
+ * HTML then to nodes via clipboard.ts's `parseHtmlToNodes`) produces, as
+ * opposed to createInitialState's plain paragraph strings or
+ * createStateFromJSON's serialized JSON. An empty array (e.g. a docx with no
+ * recognizable text) falls back to a single empty paragraph, same as `doc`'s
+ * `"block+"` content model requires everywhere else.
+ */
+export function createStateFromNodes(nodes: PMNode[]): EditorState {
+  const doc = schema.node("doc", null, nodes.length ? nodes : [schema.node("paragraph")]);
+  return EditorState.create({
+    doc,
+    selection: TextSelection.create(doc, 1),
+    plugins: [history(), ensureTrailingParagraphAfterTable],
+  });
+}
+
 // Editing operations are hand-written directly against `state.tr` rather than
 // pulled from prosemirror-commands: with a schema this small (doc/paragraph/
 // text only), the generic node-type-aware logic there buys nothing over a

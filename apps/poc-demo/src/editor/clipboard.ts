@@ -575,6 +575,21 @@ export function parseHtmlToSlice(html: string): Slice | null {
   return new Slice(Fragment.from(nodes), openStart, openEnd);
 }
 
+/**
+ * Same HTML-to-doc-nodes walk as `parseHtmlToSlice`, minus the Slice
+ * wrapper — used for whole-document import (docx-via-mammoth) rather than
+ * paste-into-a-selection, where openStart/openEnd boundary-merging has no
+ * meaning (there's no surrounding document to merge into). A Slice's
+ * `content` is the same fully-formed top-level nodes regardless of its
+ * openStart/openEnd, so this just re-flattens that Fragment into an array.
+ */
+export function parseHtmlToNodes(html: string): PMNode[] {
+  const slice = parseHtmlToSlice(html);
+  const nodes: PMNode[] = [];
+  slice?.content.forEach((n) => nodes.push(n));
+  return nodes;
+}
+
 export function parsePlainTextToSlice(text: string, marks: readonly Mark[]): Slice {
   const nodes = text
     .split(/\r\n|\r|\n/)

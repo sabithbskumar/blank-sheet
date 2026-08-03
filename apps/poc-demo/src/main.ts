@@ -8,6 +8,7 @@ import {
   type FontSet,
   type LoadedFont,
 } from "@blank-sheet/doc-core";
+import mammoth from "mammoth";
 import type { EditorState, Transaction } from "prosemirror-state";
 import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
@@ -21,6 +22,7 @@ import {
   colorAt,
   createInitialState,
   createStateFromJSON,
+  createStateFromNodes,
   deleteColumn,
   deleteRow,
   deleteTable,
@@ -68,7 +70,7 @@ import { EditorOverlay } from "./editor/overlay.js";
 import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
-import { parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
+import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -81,6 +83,8 @@ const diffSummaryEl = document.getElementById("diffSummary") as HTMLDivElement;
 const saveBtn = document.getElementById("saveBtn") as HTMLButtonElement;
 const openBtn = document.getElementById("openBtn") as HTMLButtonElement;
 const openFileInput = document.getElementById("openFileInput") as HTMLInputElement;
+const importDocxBtn = document.getElementById("importDocxBtn") as HTMLButtonElement;
+const importDocxFileInput = document.getElementById("importDocxFileInput") as HTMLInputElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
@@ -1175,6 +1179,37 @@ async function main(): Promise<void> {
       })
       .catch((err: unknown) => {
         resultEl.textContent = `Couldn't open ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+      });
+  };
+
+  importDocxBtn.onclick = () => {
+    importDocxFileInput.click();
+  };
+
+  /**
+   * Converts the picked .docx to HTML via mammoth (style/list/table-aware,
+   * but one-way and lossy — mammoth targets clean semantic HTML, not exact
+   * Word layout, and this app re-paginates everything with its own layout
+   * engine regardless), then feeds that HTML through the exact same
+   * HTML-to-doc-nodes walk `Ctrl+V` paste already uses (`parseHtmlToNodes`),
+   * so headings/bold/italic/lists/tables/colors carry over the same way a
+   * paste from Word would. Replaces the whole document, same as Open.
+   */
+  importDocxFileInput.onchange = () => {
+    const file = importDocxFileInput.files?.[0];
+    importDocxFileInput.value = "";
+    if (!file) return;
+    file
+      .arrayBuffer()
+      .then((arrayBuffer) => mammoth.convertToHtml({ arrayBuffer }))
+      .then((result) => {
+        const nodes = parseHtmlToNodes(result.value);
+        loadDocument(createStateFromNodes(nodes));
+        const note = result.messages.length > 0 ? ` (${result.messages.length} formatting note(s) — some styling may not have carried over)` : "";
+        resultEl.textContent = `Imported ${file.name}${note}.`;
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
       });
   };
 
