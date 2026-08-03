@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { caretHeight, clickAt, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { caretHeight, clickAtText, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Each scenario gets its own fresh page (the default per-`test()`
@@ -38,7 +38,7 @@ test("LH2: two paragraphs at the identical font size can have independently diff
   await waitForIdle(page);
   const heightParaTwo = await caretHeight(page);
 
-  await clickAt(page, 0, 96, 110); // back into ParaOne, left at Single
+  await clickAtText(page, "ParaOne"); // back into ParaOne, left at Single
   await waitForIdle(page);
   const heightParaOne = await caretHeight(page);
 

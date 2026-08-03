@@ -65,7 +65,7 @@ import { setupInput, type EditorController } from "./editor/input.js";
 import { findMatches, type TextMatch } from "./editor/find.js";
 import { buildToc } from "./editor/toc.js";
 import { EditorOverlay } from "./editor/overlay.js";
-import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
@@ -273,13 +273,65 @@ function loadDocument(state: EditorState): void {
   editorController?.syncSelection();
 }
 
+export interface DebugPoint {
+  pageIndex: number;
+  xPt: number;
+  yPt: number;
+}
+
 declare global {
   interface Window {
     /** Loads an arbitrary document/selection, bypassing the transaction pipeline. Used by e2e/replay-recording.spec.ts to seed a fresh instance from a recorder dump's checkpoint. */
     __blankSheetLoadDebugState: (doc: unknown, selection?: unknown) => void;
+    /** Page-local point (points, not CSS px) for a doc position, straight off the last-rendered display list — lets e2e specs click "at position N" instead of guessing pixel offsets that assume today's margins/font size. */
+    __blankSheetPointForPos: (pos: number) => DebugPoint | null;
+    /**
+     * Page-local point for the START of the `occurrence`-th (0-based) match
+     * of `query` in the document text — the click-target equivalent of
+     * `getPdfText(...).toContain(...)` assertions, so e2e specs can target
+     * "click into the paragraph containing this text" by content instead of
+     * by coordinates that break the moment layout/margins/font size change.
+     * Reuses the same case-insensitive substring search the find bar uses.
+     */
+    __blankSheetPointForText: (query: string, occurrence?: number) => DebugPoint | null;
+    /**
+     * Page-local point at the CENTER of grid cell (row, col) of the
+     * `tableOccurrence`-th (0-based, doc order) table — read off each
+     * glyph run's own `cellBounds`, which every cell has at least one of
+     * (even empty ones, per hitTest.ts's own comment) — so e2e specs can
+     * target "click into this table cell" without duplicating the table's
+     * column-width/row-height math (column widths in particular can differ
+     * per table once resizing/Add Column are involved).
+     */
+    __blankSheetPointForCell: (row: number, col: number, tableOccurrence?: number) => DebugPoint | null;
   }
 }
 window.__blankSheetLoadDebugState = (doc, selection) => loadDocument(createStateFromJSON(doc, selection));
+window.__blankSheetPointForPos = (pos) => {
+  if (!currentDisplayList) return null;
+  const rect = caretRectFor(currentDisplayList, pos);
+  if (!rect) return null;
+  return { pageIndex: rect.pageIndex, xPt: rect.x, yPt: rect.top + rect.height / 2 };
+};
+window.__blankSheetPointForText = (query, occurrence = 0) => {
+  const match = findMatches(editorState.doc, query)[occurrence];
+  if (!match) return null;
+  return window.__blankSheetPointForPos(match.from);
+};
+window.__blankSheetPointForCell = (row, col, tableOccurrence = 0) => {
+  if (!currentDisplayList) return null;
+  const seenTables: number[] = [];
+  for (const { pageIndex, run } of allRunsInOrder(currentDisplayList)) {
+    const cb = run.cellBounds;
+    if (!cb || cb.row !== row || cb.col !== col) continue;
+    const loc = findTableLocationAt(editorState.doc.resolve(run.docPosStart));
+    if (!loc) continue;
+    if (!seenTables.includes(loc.tablePos)) seenTables.push(loc.tablePos);
+    if (seenTables.indexOf(loc.tablePos) !== tableOccurrence) continue;
+    return { pageIndex, xPt: cb.x + cb.w / 2, yPt: cb.y + cb.h / 2 };
+  }
+  return null;
+};
 
 function render(): void {
   const bodyFontSet = familyFontSets[BODY_FONT_OPTION.id];

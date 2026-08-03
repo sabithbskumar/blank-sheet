@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAtText, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Covers the recorder mechanism itself (index.html's "Dump Last Actions" —
@@ -11,7 +11,7 @@ import { clickAt, gotoEditor, waitForIdle } from "./helpers.js";
  */
 test("dumping produces a well-formed recording after a mix of actions", async ({ page }) => {
   await gotoEditor(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Home");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowLeft");
@@ -48,7 +48,7 @@ test("dumping produces a well-formed recording after a mix of actions", async ({
 
 test("loading the stress-test doc mid-session force-refreshes the checkpoint (docReset)", async ({ page }) => {
   await gotoEditor(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Home");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowLeft");

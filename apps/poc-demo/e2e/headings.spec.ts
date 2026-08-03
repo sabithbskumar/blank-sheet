@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { caretHeight, clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { caretHeight, clickAtText, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Each scenario gets its own fresh page (the default per-`test()`
@@ -12,7 +12,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("H1: toolbar creates and toggles a heading", async ({ page }) => {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#h1Btn").click();
   await waitForIdle(page);
@@ -26,7 +26,7 @@ test("H1: toolbar creates and toggles a heading", async ({ page }) => {
 });
 
 test("H2: clicking a different level's button switches directly, no toggle-off first", async ({ page }) => {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#h1Btn").click();
   await waitForIdle(page);

@@ -93,7 +93,7 @@ export async function clickAt(
 
 /** Splits right at the very start of the doc, then steps back into the resulting genuinely-empty first paragraph. */
 export async function goToEmptyParagraph(page: Page): Promise<void> {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Home");
   await page.keyboard.press("Enter");
   await page.keyboard.press("ArrowLeft");
@@ -182,4 +182,69 @@ export async function pointEntryToViewport(page: Page, pageIndex: number, xPt: n
   const box = await wrapper.boundingBox();
   if (!box) throw new Error(`page-wrapper[${pageIndex}] has no bounding box`);
   return { x: box.x + xPt * CSS_PX_PER_PT, y: box.y + yPt * CSS_PX_PER_PT };
+}
+
+/**
+ * Page-local point (in points) for the START of the `occurrence`-th (0-based)
+ * match of `query` in the document's text, read straight off the app's own
+ * live layout via `window.__blankSheetPointForText`. Content-addressed, so
+ * it stays correct across margin/font-size/page-size changes — unlike a
+ * hand-picked (x, y) pixel offset, which silently assumes today's geometry.
+ */
+export async function pointForText(page: Page, query: string, occurrence = 0): Promise<{ pageIndex: number; xPt: number; yPt: number }> {
+  const point = await page.evaluate(
+    ({ query, occurrence }) => window.__blankSheetPointForText(query, occurrence),
+    { query, occurrence },
+  );
+  if (!point) throw new Error(`pointForText: no match for ${JSON.stringify(query)} (occurrence ${occurrence})`);
+  return point;
+}
+
+/**
+ * Clicks at the START of the `occurrence`-th match of `query` in the
+ * document's text — the content-addressed counterpart of `clickAt`'s raw
+ * pixel offsets, for the common case of "land the caret in/near this text"
+ * rather than exercising exact click geometry (word/line hit-testing,
+ * ligature sub-glyph width, etc. — those still want real coordinates).
+ */
+export async function clickAtText(
+  page: Page,
+  query: string,
+  occurrence = 0,
+  opts?: Parameters<Page["mouse"]["click"]>[2],
+): Promise<void> {
+  const { pageIndex, xPt, yPt } = await pointForText(page, query, occurrence);
+  const { x, y } = await pointEntryToViewport(page, pageIndex, xPt, yPt);
+  await page.mouse.click(x, y, opts);
+  await waitForIdle(page);
+}
+
+/**
+ * Page-local point at the center of table grid cell (row, col), via
+ * `window.__blankSheetPointForCell` — reads the cell's real, current
+ * `cellBounds` off the live layout instead of recomputing column widths by
+ * hand, so it stays correct across page-size/margin changes and after
+ * Add/Delete Column or column-boundary resizing (which a hardcoded
+ * equal-width assumption would not survive).
+ */
+export async function pointForCell(page: Page, row: number, col: number, tableOccurrence = 0): Promise<{ pageIndex: number; xPt: number; yPt: number }> {
+  const point = await page.evaluate(
+    ({ row, col, tableOccurrence }) => window.__blankSheetPointForCell(row, col, tableOccurrence),
+    { row, col, tableOccurrence },
+  );
+  if (!point) throw new Error(`pointForCell: no cell at (${row}, ${col}), table occurrence ${tableOccurrence}`);
+  return point;
+}
+
+/** Clicks the center of table grid cell (row, col) — see `pointForCell`. */
+export async function clickCell(
+  page: Page,
+  row: number,
+  col: number,
+  opts?: Parameters<Page["mouse"]["click"]>[2],
+): Promise<void> {
+  const { pageIndex, xPt, yPt } = await pointForCell(page, row, col);
+  const { x, y } = await pointEntryToViewport(page, pageIndex, xPt, yPt);
+  await page.mouse.click(x, y, opts);
+  await waitForIdle(page);
 }

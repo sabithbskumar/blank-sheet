@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAt, clickAtText, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * All scenarios run as steps of ONE test, against one page, in order,
@@ -18,7 +18,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   await gotoEditor(page);
 
   await test.step("A: bold/italic round-trip through copy -> paste", async () => {
-    await clickAt(page, 0, 96, 110);
+    await clickAtText(page, "This");
     await dispatchClipboard(page, "paste", { "text/plain": "BOLDITAL" }); // cursor now right after "BOLDITAL"
     for (let i = 0; i < 8; i++) await page.keyboard.press("ArrowLeft"); // back to just before "BOLDITAL"
     for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight"); // select "BOLD"
@@ -35,7 +35,11 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
     expect(copyResult["text/html"]).toMatch(/<em>/);
     expect(copyResult["text/plain"]).toBe("BOLDITAL");
 
-    await clickAt(page, 0, 96, 150);
+    // Content-addressed, not a hand-picked (x, y) — click into real,
+    // not-yet-edited fixture text further into the paragraph, so it stays
+    // valid regardless of how far scenario A's own edits above reflowed
+    // the first few lines.
+    await clickAtText(page, "Instead of relying");
     await dispatchClipboard(page, "paste", copyResult);
     await waitForIdle(page);
 
@@ -44,7 +48,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   });
 
   await test.step("B: cut removes content and can be pasted back", async () => {
-    await clickAt(page, 0, 96, 190);
+    await clickAtText(page, "every paragraph in this fixture");
     await page.keyboard.press("Home");
     for (let i = 0; i < 8; i++) await page.keyboard.press("Shift+ArrowRight");
     const beforeCutText = await getPdfText(page);
@@ -59,7 +63,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   });
 
   await test.step("C: multi-line plain text paste creates multiple paragraphs", async () => {
-    await clickAt(page, 0, 96, 230);
+    await clickAtText(page, "shaped once with HarfBuzz");
     await page.keyboard.press("Home");
     const beforeC = await getPdfText(page);
     await dispatchClipboard(page, "paste", { "text/plain": "AlphaLineOne\nAlphaLineTwo\nAlphaLineThree" });
@@ -71,7 +75,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   });
 
   await test.step("D: paste with active (non-collapsed) selection replaces it", async () => {
-    await clickAt(page, 0, 96, 270);
+    await clickAtText(page, "broken into lines using the Unicode");
     await page.keyboard.press("Home");
     for (let i = 0; i < 6; i++) await page.keyboard.press("Shift+ArrowRight");
     const selectedBeforeD = await page.evaluate(() => (document.querySelector("textarea") as HTMLTextAreaElement).value);
@@ -83,6 +87,11 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   });
 
   await test.step("E: multi-paragraph HTML paste into the middle of a paragraph", async () => {
+    // Deliberately coordinate-based, not content-addressed: this wants
+    // "whatever real fixture text now starts page 2" (content pushed there
+    // by scenarios A-D's own edits growing page 1), not any particular
+    // string — there's no single phrase to search for since which
+    // paragraph lands here depends on how much A-D grew page 1.
     await clickAt(page, 1, 96, 110);
     await page.keyboard.press("Home");
     for (let i = 0; i < 4; i++) await page.keyboard.press("ArrowRight");
@@ -119,10 +128,11 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
   });
 
   await test.step("G: literal <, >, & round-trip via copy/paste", async () => {
-    // Reuse the click spot already proven reliable in scenario A rather than
-    // a fresh coordinate — by this point the doc has grown/reflowed from
-    // prior scenarios, so untested coordinates risk landing outside content.
-    await clickAt(page, 0, 96, 110);
+    // Reuse the click spot already proven reliable in scenario A — the
+    // "BOLDITAL" it typed at the very start of the doc — by content instead
+    // of a coordinate, so it stays correct regardless of how far the doc
+    // has grown/reflowed from prior scenarios.
+    await clickAtText(page, "BOLDITAL");
     const literalText = "XY a < b && c > d YX";
     await dispatchClipboard(page, "paste", { "text/plain": literalText }); // cursor now right after literalText
     for (let i = 0; i < literalText.length; i++) await page.keyboard.press("ArrowLeft");
@@ -151,7 +161,7 @@ test("clipboard: copy/cut/paste round-trips bold/italic rich text", async ({ pag
     // doesn't know about that). Symptom: every subsequent paste just
     // re-replaced the freshly-pasted selection with itself, appearing to
     // do nothing.
-    await clickAt(page, 0, 96, 110);
+    await clickAtText(page, "XY a < b");
     for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight"); // any real selection to paste over
     await dispatchClipboard(page, "paste", { "text/plain": "AAA" });
     await dispatchClipboard(page, "paste", { "text/plain": "BBB" });
@@ -165,7 +175,7 @@ test("clipboard: pasting an external <h2> keeps its heading level (regression)",
   // copied from a web page) was silently flattened into a plain paragraph,
   // losing the heading entirely.
   await gotoEditor(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Home");
   await dispatchClipboard(page, "paste", { "text/html": "<h2>PastedHeading</h2><p>PastedBody</p>" });
   await waitForIdle(page);
@@ -184,7 +194,7 @@ test("clipboard: pasting external HTML with a px font-size keeps its size, conve
   // carries computed styles in px instead, which silently lost size
   // entirely on paste.
   await gotoEditor(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Home");
   await dispatchClipboard(page, "paste", { "text/html": '<span style="font-size:24px">PxSizedText</span>' });
   await waitForIdle(page);

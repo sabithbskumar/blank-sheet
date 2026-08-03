@@ -1,6 +1,17 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { caretX, clickAt, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import {
+  caretX,
+  clickAt,
+  clickAtText,
+  dispatchClipboard,
+  getPdfText,
+  goToEmptyParagraph,
+  gotoEditor,
+  pointEntryToViewport,
+  pointForText,
+  waitForIdle,
+} from "./helpers.js";
 
 interface DumpNode {
   type: string;
@@ -38,7 +49,7 @@ test.beforeEach(async ({ page }) => {
 });
 
 test("L1: toolbar creates and toggles a bullet list", async ({ page }) => {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#bulletListBtn").click();
   await waitForIdle(page);
@@ -52,7 +63,7 @@ test("L1: toolbar creates and toggles a bullet list", async ({ page }) => {
 });
 
 test("L2: Enter inside a list creates a new sibling item", async ({ page }) => {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#bulletListBtn").click();
   await waitForIdle(page);
@@ -78,7 +89,7 @@ test("L2b: Enter on an empty last list item exits the list instead of leaving a 
   // layoutList (packages/doc-core/src/layout.ts) silently dropped, so
   // every further keystroke kept editing the document correctly while the
   // canvas/PDF showed nothing — exactly "cursor stuck, no input works."
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#orderedListBtn").click();
   await waitForIdle(page);
@@ -185,7 +196,7 @@ test("L7: Backspace at the very start of a list item's text lifts it out", async
 test("L8: Ctrl+Home doesn't throw when the document's first block is a list", async ({ page }) => {
   const logs: string[] = [];
   page.on("pageerror", (err) => logs.push("[pageerror] " + err.message));
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   for (let i = 0; i < 4; i++) await page.keyboard.press("Shift+ArrowRight");
   await page.locator("#bulletListBtn").click();
   await waitForIdle(page);
@@ -206,16 +217,15 @@ test("L9: double-click / triple-click work correctly on text inside a NESTED (de
   expect(text).toContain("NestedWordHere");
   expect((text.match(/•/g) || []).length, "two bullet levels present").toBeGreaterThanOrEqual(2);
 
-  // Re-locate the nested line by clicking near where the nested (indented)
-  // line should be (second bullet line, ~1 line below the first).
-  const box = await page.locator(".page-wrapper").nth(0).boundingBox();
-  if (!box) throw new Error("page-wrapper has no bounding box");
-  await page.mouse.click(box.x + 160, box.y + 128, { clickCount: 3 });
+  // Re-locate the nested line by content instead of a guessed pixel offset.
+  const { pageIndex, xPt, yPt } = await pointForText(page, "NestedWordHere");
+  const { x, y } = await pointEntryToViewport(page, pageIndex, xPt, yPt);
+  await page.mouse.click(x, y, { clickCount: 3 });
   await waitForIdle(page);
   const tripleCopy = await dispatchClipboard(page, "copy");
   expect(tripleCopy["text/plain"], "triple-click selects the nested item's full paragraph text").toContain("NestedWordHere");
 
-  await page.mouse.click(box.x + 160, box.y + 128, { clickCount: 2 });
+  await page.mouse.click(x, y, { clickCount: 2 });
   await waitForIdle(page);
   const dblCopy = await dispatchClipboard(page, "copy");
   expect(dblCopy["text/plain"], "double-click selects a single word (no crash, no depth-1 bug)").toMatch(/^\S+$/);
@@ -330,7 +340,7 @@ test("L13: selecting an entire document that is nothing but a list and copying i
   // clipboard (Ctrl+C/Ctrl+V), not dispatchClipboard, since that's the
   // only path that exercises writeClipboard's actual native "copy" event.
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
   await waitForIdle(page);

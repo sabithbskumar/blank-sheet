@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAtText, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
 
 test.beforeEach(async ({ page }) => {
   await gotoEditor(page);
@@ -13,7 +13,7 @@ test.beforeEach(async ({ page }) => {
  * also a substring of "compared"/"shared" in it).
  */
 async function clearDocument(page: import("@playwright/test").Page): Promise<void> {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
   await waitForIdle(page);

@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { caretX, clickAt, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { caretX, clickAtText, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 /**
  * Each scenario gets its own fresh page, matching headings.spec.ts's/
@@ -104,7 +104,7 @@ test("TA4: two paragraphs can have independently different alignments", async ({
   await waitForIdle(page);
   await expect(page.locator("#alignRightBtn")).toHaveClass(/active/);
 
-  await clickAt(page, 0, 96, 110); // back into ParaOne, left at default
+  await clickAtText(page, "ParaOne"); // back into ParaOne, left at default
   await waitForIdle(page);
   await expect(page.locator("#alignLeftBtn"), "ParaOne kept its own alignment, unaffected by ParaTwo's change").toHaveClass(/active/);
 });

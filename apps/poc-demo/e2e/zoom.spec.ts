@@ -27,10 +27,13 @@ test("zooming to a non-100% preset scales page rendering, and hit-testing (click
   if (!boxAfter) throw new Error("no bounding box after zoom");
   expect(boxAfter.width / boxBefore.width, "the page-wrapper's on-screen CSS size grew by the zoom factor").toBeCloseTo(1.5, 1);
 
-  // Same page-relative point math as tables.spec.ts's cellCenterPx, scaled
-  // by the 150% zoom factor — the page-wrapper's own CSS size grew by the
-  // same factor, so an unscaled offset would land in the wrong cell,
-  // exercising exactly the live-getter fix in main.ts's pageRelativePoint.
+  // Deliberately still hand-derived rather than helpers.ts's pointForCell
+  // (which tables.spec.ts/table-merge.spec.ts use): that helper converts
+  // page-local points to viewport pixels via pointEntryToViewport's own
+  // fixed 96/72 ratio, which doesn't know about zoom — this test needs the
+  // 150% factor folded in explicitly, which is also the point: it exercises
+  // the live-getter fix in main.ts's pageRelativePoint that makes zoomed
+  // hit-testing work at all.
   const ptToPx = (96 / 72) * 1.5;
   const contentWidthPt = 595.28 - 72 * 2;
   const colWidthPt = contentWidthPt / 3;

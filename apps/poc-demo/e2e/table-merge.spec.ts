@@ -1,46 +1,23 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
-import { clickAt, dispatchClipboard, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickCell, dispatchClipboard, goToEmptyParagraph, gotoEditor, pointEntryToViewport, pointForCell, waitForIdle } from "./helpers.js";
 
 test.beforeEach(async ({ page }) => {
   await gotoEditor(page);
 });
 
-/**
- * Same geometry as tables.spec.ts's own copy (see its doc comment for the
- * derivation) — duplicated here rather than shared, matching this suite's
- * established "each spec file owns its own helpers" convention.
- */
-function cellCenterPx(row: number, col: number): { x: number; y: number } {
-  const PT_TO_PX = 96 / 72;
-  const contentWidthPt = 595.28 - 72 * 2;
-  const colWidthPt = contentWidthPt / 3;
-  const rowHeightPt = 33;
-  const xPt = 72 + (col + 0.5) * colWidthPt;
-  const yPt = 72 + (row + 0.5) * rowHeightPt;
-  return { x: xPt * PT_TO_PX, y: yPt * PT_TO_PX };
-}
-
-async function clickCell(page: Page, row: number, col: number): Promise<void> {
-  const { x, y } = cellCenterPx(row, col);
-  await clickAt(page, 0, x, y);
-}
-
 async function rightClickCell(page: Page, row: number, col: number): Promise<void> {
-  const { x, y } = cellCenterPx(row, col);
-  await clickAt(page, 0, x, y, { button: "right" });
+  await clickCell(page, row, col, { button: "right" });
 }
 
 async function dragCells(page: Page, from: { row: number; col: number }, to: { row: number; col: number }): Promise<void> {
-  const wrapper = page.locator(".page-wrapper").nth(0);
-  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
-  const box = await wrapper.boundingBox();
-  if (!box) throw new Error("page-wrapper[0] has no bounding box");
-  const start = cellCenterPx(from.row, from.col);
-  const end = cellCenterPx(to.row, to.col);
-  await page.mouse.move(box.x + start.x, box.y + start.y);
+  const startPoint = await pointForCell(page, from.row, from.col);
+  const endPoint = await pointForCell(page, to.row, to.col);
+  const start = await pointEntryToViewport(page, startPoint.pageIndex, startPoint.xPt, startPoint.yPt);
+  const end = await pointEntryToViewport(page, endPoint.pageIndex, endPoint.xPt, endPoint.yPt);
+  await page.mouse.move(start.x, start.y);
   await page.mouse.down();
-  await page.mouse.move(box.x + end.x, box.y + end.y, { steps: 5 });
+  await page.mouse.move(end.x, end.y, { steps: 5 });
   await page.mouse.up();
   await waitForIdle(page);
 }

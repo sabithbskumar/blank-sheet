@@ -1,10 +1,10 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, getPdfText, gotoEditor, loadStressTest, waitForIdle } from "./helpers.js";
+import { clickAtText, getPdfText, gotoEditor, loadStressTest, waitForIdle } from "./helpers.js";
 
 test("keyboard navigation scrolls the caret into view on a long document", async ({ page }) => {
   await gotoEditor(page);
   await loadStressTest(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   const scrollYAtStart = await page.evaluate(() => window.scrollY);
 
   // Jumping to the very end of a ~200-page doc must bring the caret's page
@@ -50,12 +50,12 @@ test("a mouse click after a large keyboard-driven scroll still focuses the edito
   // since the user's pointer already shows where they're looking.
   await gotoEditor(page);
   await loadStressTest(page);
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Control+End"); // scroll far away from page 0
   await waitForIdle(page);
   expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(10_000);
 
-  await clickAt(page, 0, 96, 110); // click back on page 0
+  await clickAtText(page, "This"); // click back on page 0
   const active = await page.evaluate(() => document.activeElement?.tagName);
   expect(active, "clicking after a large scroll still focuses the hidden textarea").toBe("TEXTAREA");
 

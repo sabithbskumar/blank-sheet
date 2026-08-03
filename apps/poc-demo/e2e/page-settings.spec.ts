@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { caretX, clickAt, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { caretX, clickAtText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 const CSS_PX_PER_PT = 96 / 72;
 
@@ -111,7 +111,7 @@ test("PS6: opening the panel reflects the document's current page settings", asy
   await page.locator("#pageSettingsCloseBtn").click();
   await expect(page.locator("#pageSettingsPanel")).toBeHidden();
 
-  await clickAt(page, 0, 96, 110); // clicking a page shouldn't reopen or otherwise disturb the panel
+  await clickAtText(page, "This"); // clicking a page shouldn't reopen or otherwise disturb the panel
   await openPageSettings(page);
   await expect(page.locator("#pageSizeSelect")).toHaveValue("legal");
 });

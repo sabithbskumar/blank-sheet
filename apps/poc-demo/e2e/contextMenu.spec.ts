@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { clickAt, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAtText, clickCell, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
 
 test.beforeEach(async ({ page, context }) => {
   // Cut/Copy/Paste all round-trip through the real system clipboard here
@@ -26,7 +26,7 @@ test("right-click outside a table shows Cut/Copy/Paste/Bold/Italic but hides tab
   await page.keyboard.press("Shift+End");
   await waitForIdle(page);
 
-  await clickAt(page, 0, 96, 110, { button: "right" });
+  await clickAtText(page, "hello", 0, { button: "right" });
   await expect(page.locator("#contextMenu")).toBeVisible();
   await expect(page.locator("#ctxCutBtn"), "a non-empty selection enables Cut").toBeEnabled();
   await expect(page.locator("#ctxCopyBtn"), "a non-empty selection enables Copy").toBeEnabled();
@@ -44,7 +44,7 @@ test("clicking Bold in the context menu applies the mark, same as the toolbar bu
   await page.keyboard.press("Shift+End");
   await waitForIdle(page);
 
-  await clickAt(page, 0, 96, 110, { button: "right" });
+  await clickAtText(page, "hello", 0, { button: "right" });
   await page.locator("#ctxBoldBtn").click();
   await expect(page.locator("#contextMenu"), "the menu closes after acting").toBeHidden();
   await waitForIdle(page);
@@ -57,8 +57,7 @@ test("right-clicking inside a table shows the table actions, and Add Row from th
   await page.locator("#insertTableBtn").click();
   await waitForIdle(page);
 
-  // Page margins are 72pt = 96 CSS px; a fresh table starts right at the top margin.
-  await clickAt(page, 0, 130, 110, { button: "right" });
+  await clickCell(page, 0, 0, { button: "right" });
   await expect(page.locator("#contextMenu")).toBeVisible();
   await expect(page.locator("#ctxAddRowBtn"), "right-clicking inside a table shows table actions").toBeVisible();
 
@@ -77,7 +76,7 @@ test("Cut via the context menu removes the selected text, same as Ctrl+X", async
   await page.keyboard.press("Shift+End");
   await waitForIdle(page);
 
-  await clickAt(page, 0, 96, 110, { button: "right" });
+  await clickAtText(page, "CUTME", 0, { button: "right" });
   await page.locator("#ctxCutBtn").click();
   await waitForIdle(page);
 
@@ -95,16 +94,16 @@ test("Copy then Paste via the context menu round-trips plain text through the sy
   // Right-clicking inside the still-selected "COPYME" preserves the
   // selection (the click point is within [from, to], so the contextmenu
   // handler's "reposition if outside the selection" branch is a no-op).
-  await clickAt(page, 0, 96, 110, { button: "right" });
+  await clickAtText(page, "COPYME", 0, { button: "right" });
   await page.locator("#ctxCopyBtn").click();
   await waitForIdle(page);
 
-  // A distinct, known paragraph (the fixture's second paragraph, same
-  // offset clipboard.spec.ts uses for this) — right-clicking there both
-  // moves the caret (it's outside the old selection) and opens the menu at
-  // the same spot, so Paste lands exactly there, not wherever an unrelated
-  // keyboard-driven caret move happened to leave off.
-  await clickAt(page, 0, 96, 150, { button: "right" });
+  // A distinct, known paragraph (the fixture's second paragraph) —
+  // right-clicking there both moves the caret (it's outside the old
+  // selection) and opens the menu at the same spot, so Paste lands exactly
+  // there, not wherever an unrelated keyboard-driven caret move happened to
+  // leave off.
+  await clickAtText(page, "The central bet", 0, { button: "right" });
   await page.locator("#ctxPasteBtn").click();
   await waitForIdle(page);
 
@@ -131,7 +130,7 @@ test("Copy then Paste via the context menu round-trips a list, not flattened par
   await page.keyboard.press("Control+Home");
   await page.keyboard.press("Shift+Control+End");
   await waitForIdle(page);
-  await clickAt(page, 0, 96, 110, { button: "right" });
+  await clickAtText(page, "ITEMONE", 0, { button: "right" });
   await page.locator("#ctxCopyBtn").click();
   await waitForIdle(page);
 

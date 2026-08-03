@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { clickAt, dispatchClipboard, gotoEditor, loadStressTest } from "./helpers.js";
+import { clickAt, clickAtText, dispatchClipboard, gotoEditor, loadStressTest } from "./helpers.js";
 
 test("Home/End/Select-All navigate lines and the whole document correctly", async ({ page }) => {
   const logs: string[] = [];
@@ -46,7 +46,7 @@ test("Home/End/Select-All navigate lines and the whole document correctly", asyn
   });
 
   await test.step("H3: Ctrl+Home + Shift+Ctrl+End selects a large amount of text", async () => {
-    await clickAt(page, 0, 96, 110);
+    await clickAtText(page, "This");
     await page.keyboard.press("Control+Home");
     await page.keyboard.press("Shift+Control+End");
     const wholeDoc = await dispatchClipboard(page, "copy");
@@ -63,7 +63,7 @@ test("Home/End/Select-All navigate lines and the whole document correctly", asyn
   await test.step("H5: Home/End on an empty paragraph is a harmless no-op", async () => {
     // Click at the very start of a paragraph and split there, so the FIRST
     // resulting paragraph is empty; then step back into it.
-    await clickAt(page, 0, 96, 110);
+    await clickAtText(page, "This");
     await page.keyboard.press("Home");
     await page.keyboard.press("Enter"); // paragraph before cursor is now empty
     await page.keyboard.press("ArrowLeft"); // step back into the empty paragraph

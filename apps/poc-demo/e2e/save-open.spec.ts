@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { clickAt, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickAtText, getPdfText, gotoEditor, waitForIdle } from "./helpers.js";
 
 test.beforeEach(async ({ page }) => {
   await gotoEditor(page);
@@ -8,7 +8,7 @@ test.beforeEach(async ({ page }) => {
 
 /** Mirrors find-replace.spec.ts's own helper — clears the fixture text entirely so assertions aren't polluted by boilerplate prose. */
 async function clearDocument(page: import("@playwright/test").Page): Promise<void> {
-  await clickAt(page, 0, 96, 110);
+  await clickAtText(page, "This");
   await page.keyboard.press("Control+a");
   await page.keyboard.press("Backspace");
   await waitForIdle(page);

@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test } from "@playwright/test";
-import { dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForIdle } from "./helpers.js";
+import { clickCell, dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, pointEntryToViewport, pointForCell, waitForIdle } from "./helpers.js";
 
 /**
  * Like lists.spec.ts, each scenario gets its own fresh page — table
@@ -11,38 +11,6 @@ import { dispatchClipboard, getPdfText, goToEmptyParagraph, gotoEditor, waitForI
 test.beforeEach(async ({ page }) => {
   await gotoEditor(page);
 });
-
-/**
- * Page-relative CSS-pixel center of a default 3×3 table's (row, col) cell,
- * inserted via #insertTableBtn at the very start of the document (depth 0,
- * so no list indent). Derived from PAGE_STYLE (fixture.ts: pageWidthPt
- * 595.28, margin 72pt every side) and layout.ts's table constants
- * (CELL_PADDING_PT 4, and a single-empty-paragraph row height of
- * lineHeightPt(15) + paragraphSpacingPt(10) + 2*CELL_PADDING_PT(8) = 33pt),
- * converted to CSS px via the same 96/72 ratio `clickAt`'s own doc comment
- * uses. Only valid for the table's ORIGINAL row heights (one empty/short
- * line per cell) — a test that types multiple lines into a cell before
- * needing to click a specific cell again should re-derive its own offsets.
- */
-function cellCenterPx(row: number, col: number): { x: number; y: number } {
-  const PT_TO_PX = 96 / 72;
-  const contentWidthPt = 595.28 - 72 * 2;
-  const colWidthPt = contentWidthPt / 3; // includes the 2*CELL_PADDING_PT already folded into equal division
-  const rowHeightPt = 33;
-  const xPt = 72 + (col + 0.5) * colWidthPt;
-  const yPt = 72 + (row + 0.5) * rowHeightPt;
-  return { x: xPt * PT_TO_PX, y: yPt * PT_TO_PX };
-}
-
-async function clickCell(page: import("@playwright/test").Page, row: number, col: number): Promise<void> {
-  const wrapper = page.locator(".page-wrapper").nth(0);
-  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
-  const box = await wrapper.boundingBox();
-  if (!box) throw new Error("page-wrapper[0] has no bounding box");
-  const { x, y } = cellCenterPx(row, col);
-  await page.mouse.click(box.x + x, box.y + y);
-  await waitForIdle(page);
-}
 
 async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDoc: { content: unknown[] }; warning?: string }> {
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#dumpActionsBtn").click()]);
@@ -352,19 +320,11 @@ test("T10: Add Column re-wraps existing cell content at the new (narrower) colum
   await page.locator("#addColumnBtn").click();
   await waitForIdle(page);
 
-  // Re-derive the (now 4-column) table's geometry directly rather than
-  // reusing cellCenterPx, which assumes 3 equal columns.
-  const wrapper = page.locator(".page-wrapper").nth(0);
-  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
-  const box = await wrapper.boundingBox();
-  if (!box) throw new Error("page-wrapper[0] has no bounding box");
-  const PT_TO_PX = 96 / 72;
-  const contentWidthPt = 595.28 - 72 * 2;
-  const colWidthPt = contentWidthPt / 4;
-  const xPt = 72 + 1.5 * colWidthPt; // center of the 2nd column (index 1)
-  const yPt = 72 + 40; // comfortably inside the row, whatever its now-taller height is
-  await page.mouse.click(box.x + xPt * PT_TO_PX, box.y + yPt * PT_TO_PX);
-  await waitForIdle(page);
+  // Click the 2nd column (index 1) of the now-4-column table's row 0 — the
+  // cell's own live cellBounds already reflects the new column width and
+  // the row's now-taller height, so there's no column-width math to
+  // re-derive by hand here.
+  await clickCell(page, 0, 1);
   await page.keyboard.type("SENTINEL");
   await waitForIdle(page);
 
@@ -409,11 +369,19 @@ test("T11: right after Insert Table, the cursor is already in the first cell —
 
 // Must match layout.ts's exported MIN_TABLE_COLUMN_WIDTH_PT — not imported
 // directly (this file follows the existing convention elsewhere of
-// hardcoding layout constants with a comment, e.g. cellCenterPx above,
-// rather than reaching into doc-core from an e2e spec).
+// hardcoding layout constants with a comment, rather than reaching into
+// doc-core from an e2e spec).
 const MIN_TABLE_COLUMN_WIDTH_PT = 30;
 
-/** Page-relative pixel point for the boundary between col0/col1 of a fresh, un-resized 3x3 table, vertically inside row 0. */
+/**
+ * Page-relative pixel point for the boundary between col0/col1 of a fresh,
+ * un-resized 3x3 table, vertically inside row 0. Deliberately still
+ * pixel-derived, unlike clickCell/pointForCell above: T12-T15 test the
+ * column-RESIZE drag itself (hover cursor, exact colWidths deltas from a
+ * known drag distance), which needs the boundary's own coordinate, not any
+ * cell's center — there's no content-addressed or cellBounds-based
+ * equivalent for "the line between two cells."
+ */
 async function boundaryPoint(page: import("@playwright/test").Page): Promise<{ x: number; y: number }> {
   const wrapper = page.locator(".page-wrapper").nth(0);
   await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
@@ -680,15 +648,13 @@ function cellText(table: DumpTableNode, row: number, col: number): string {
 
 /** Drags from one cell's center to another's — same page.mouse down/move/up shape as T12's column-boundary drag. */
 async function dragCells(page: import("@playwright/test").Page, from: { row: number; col: number }, to: { row: number; col: number }): Promise<void> {
-  const wrapper = page.locator(".page-wrapper").nth(0);
-  await wrapper.evaluate((el) => el.scrollIntoView({ block: "start" }));
-  const box = await wrapper.boundingBox();
-  if (!box) throw new Error("page-wrapper[0] has no bounding box");
-  const start = cellCenterPx(from.row, from.col);
-  const end = cellCenterPx(to.row, to.col);
-  await page.mouse.move(box.x + start.x, box.y + start.y);
+  const startPoint = await pointForCell(page, from.row, from.col);
+  const endPoint = await pointForCell(page, to.row, to.col);
+  const start = await pointEntryToViewport(page, startPoint.pageIndex, startPoint.xPt, startPoint.yPt);
+  const end = await pointEntryToViewport(page, endPoint.pageIndex, endPoint.xPt, endPoint.yPt);
+  await page.mouse.move(start.x, start.y);
   await page.mouse.down();
-  await page.mouse.move(box.x + end.x, box.y + end.y, { steps: 5 });
+  await page.mouse.move(end.x, end.y, { steps: 5 });
   await page.mouse.up();
   await waitForIdle(page);
 }
