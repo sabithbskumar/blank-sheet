@@ -97,5 +97,13 @@ export const schema = new Schema({
     // just a CSS-style family name. null means "inherit the document's
     // default font", same "null = inherit" convention as fontSize/color.
     fontFamily: { attrs: { family: { default: null } } },
+    // Mutually exclusive with each other (never both at once) — `excludes`
+    // lists every mark name this one excludes from co-applying to the same
+    // range, defaulting to just its own name; naming the other one here too
+    // makes `tr.addMark`/`addStoredMark` automatically drop an existing
+    // subscript mark when superscript is applied (and vice versa), no
+    // manual "clear the other one first" step needed anywhere that sets it.
+    superscript: { excludes: "superscript subscript" },
+    subscript: { excludes: "superscript subscript" },
   },
 });

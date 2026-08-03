@@ -33,7 +33,7 @@ const FOOTER_BOTTOM_GAP_PT = 6;
 /** Vertical space reserved for the footer, anchored a fixed distance from the physical page bottom. */
 const FOOTER_RESERVE_PT = FOOTER_LINE_HEIGHT_PT + FOOTER_BOTTOM_GAP_PT;
 
-/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike/color/family state. */
+/** A maximal run of paragraph text sharing the same bold/italic/font-size/underline/strike/color/family/script state. */
 interface StyleRun {
   text: string;
   /** Character offset into the paragraph's full text where this run starts. */
@@ -48,7 +48,20 @@ interface StyleRun {
   color: string | null;
   /** From an explicit fontFamily mark, an app-defined family id (e.g. "source-serif-4"); null means "inherit the page's default font set". Resolved to an actual FontSet by `resolveFontSet` in `shapeParagraph` — nothing past that point needs to know it existed. */
   family: string | null;
+  /** From a superscript/subscript mark (mutually exclusive at the schema level, via `excludes`); "normal" means neither. Shrinks the run's resolved font size and shifts its baseline — see shapeParagraph. */
+  script: ScriptValue;
 }
+
+type ScriptValue = "normal" | "super" | "sub";
+
+// Word-processor-ish approximations (fonts.ts's LoadedFont doesn't expose
+// real script metrics), same "fraction of font size" convention as
+// canvasRenderer.ts's underline/strike offset ratios. Applied to the run's
+// own UNSCALED size (fontSize mark or block default), not the shrunk result,
+// so the shift is proportional to the surrounding text's actual size.
+const SCRIPT_SIZE_RATIO = 0.7;
+const SUPERSCRIPT_SHIFT_RATIO = 1 / 3;
+const SUBSCRIPT_SHIFT_RATIO = 1 / 6;
 
 /** A shaped glyph, still paragraph-relative (not yet placed on a line). */
 interface ParagraphGlyph {
@@ -71,6 +84,8 @@ interface ParagraphGlyph {
   strike: boolean;
   /** Same carried-through-unmodified treatment as underline/strike (see above) — color doesn't pick a font either, it's a paint-time field the renderer reads straight off the eventual GlyphRunItem. */
   color: string | null;
+  /** Offset (points, +down) from the line's shared baseline — 0 for normal text, negative for superscript, positive for subscript. Baked in by shapeParagraph from the run's own (unscaled) size, already reflected in this glyph's `fontSizePt` too. */
+  baselineShiftPt: number;
 }
 
 interface LineGlyph {
@@ -83,6 +98,7 @@ interface LineGlyph {
   underline: boolean;
   strike: boolean;
   color: string | null;
+  baselineShiftPt: number;
 }
 
 interface Line {
@@ -92,7 +108,7 @@ interface Line {
   charEnd: number;
 }
 
-/** A maximal run of one line's glyphs sharing one font, size, underline, strike, and color state (a bold/italic/fontSize/underline/strike/color boundary). */
+/** A maximal run of one line's glyphs sharing one font, size, underline, strike, color, and baseline-shift state (a bold/italic/fontSize/underline/strike/color/script boundary). */
 interface CachedSubRun {
   fontId: string;
   /** This sub-run's own resolved font size — may differ from a sibling sub-run on the same line. */
@@ -100,6 +116,8 @@ interface CachedSubRun {
   underline: boolean;
   strike: boolean;
   color: string | null;
+  /** Same meaning as ParagraphGlyph.baselineShiftPt — added to the line's shared originY when this sub-run's items are pushed. */
+  baselineShiftPt: number;
   /** Paragraph-relative char offset range (add the paragraph's contentStart at render time). */
   charStart: number;
   charEnd: number;
@@ -157,7 +175,8 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
         line.glyphs[i]!.fontSizePt !== line.glyphs[subStart]!.fontSizePt ||
         line.glyphs[i]!.underline !== line.glyphs[subStart]!.underline ||
         line.glyphs[i]!.strike !== line.glyphs[subStart]!.strike ||
-        line.glyphs[i]!.color !== line.glyphs[subStart]!.color;
+        line.glyphs[i]!.color !== line.glyphs[subStart]!.color ||
+        line.glyphs[i]!.baselineShiftPt !== line.glyphs[subStart]!.baselineShiftPt;
       if (!boundary) continue;
 
       const subGlyphs = line.glyphs.slice(subStart, i);
@@ -170,6 +189,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
         underline: subGlyphs[0]!.underline,
         strike: subGlyphs[0]!.strike,
         color: subGlyphs[0]!.color,
+        baselineShiftPt: subGlyphs[0]!.baselineShiftPt,
         charStart,
         charEnd,
         glyphs: subGlyphs.map((g) => ({
@@ -278,6 +298,12 @@ function isUnderline(node: PMNode): boolean {
 function isStrike(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "strike");
 }
+/** superscript/subscript are schema-level mutually exclusive (see schema.ts's `excludes`), so a node never carries both — "super" wins if it somehow did. */
+function scriptOf(node: PMNode): ScriptValue {
+  if (node.marks.some((m) => m.type.name === "superscript")) return "super";
+  if (node.marks.some((m) => m.type.name === "subscript")) return "sub";
+  return "normal";
+}
 function fontSizeOf(node: PMNode): number | null {
   const mark = node.marks.find((m) => m.type.name === "fontSize");
   return mark ? (mark.attrs["size"] as number) : null;
@@ -322,6 +348,7 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       const fontSizePt = fontSizeOf(child);
       const color = colorOf(child);
       const family = familyOf(child);
+      const script = scriptOf(child);
       const last = runs[runs.length - 1];
       if (
         last &&
@@ -331,11 +358,12 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
         last.strike === strike &&
         last.fontSizePt === fontSizePt &&
         last.color === color &&
-        last.family === family
+        last.family === family &&
+        last.script === script
       ) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color, family });
+        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color, family, script });
       }
     }
     offset += child.nodeSize;
@@ -351,6 +379,7 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       fontSizePt: null,
       color: null,
       family: null,
+      script: "normal",
     });
   }
   return runs;
@@ -371,7 +400,11 @@ function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null
   for (const run of runs) {
     if (run.text.length === 0) continue;
     const font = pickFont(resolveFontSet(run.family), run.bold, run.italic);
-    const runFontSizePt = run.fontSizePt ?? blockFontSizePt;
+    const baseFontSizePt = run.fontSizePt ?? blockFontSizePt;
+    const scripted = run.script !== "normal";
+    const runFontSizePt = scripted ? baseFontSizePt * SCRIPT_SIZE_RATIO : baseFontSizePt;
+    const baselineShiftPt =
+      run.script === "super" ? -baseFontSizePt * SUPERSCRIPT_SHIFT_RATIO : run.script === "sub" ? baseFontSizePt * SUBSCRIPT_SHIFT_RATIO : 0;
     const scale = runFontSizePt / font.unitsPerEm;
     for (const g of shapeText(font, run.text)) {
       out.push({
@@ -383,6 +416,7 @@ function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null
         underline: run.underline,
         strike: run.strike,
         color: run.color,
+        baselineShiftPt,
       });
     }
   }
@@ -533,6 +567,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
       underline: g.underline,
       strike: g.strike,
       color: g.color,
+      baselineShiftPt: g.baselineShiftPt,
     });
     cursorX += advance;
   }
@@ -801,7 +836,10 @@ export function layoutDocument(
         items.push({
           type: "glyphs",
           originX: originXAtDepth,
-          originY,
+          // Superscript/subscript runs shift off the line's shared baseline
+          // by their own precomputed offset (0 for ordinary text) — every
+          // other sub-run on the line keeps sitting exactly on `originY`.
+          originY: originY + subRun.baselineShiftPt,
           fontId: subRun.fontId,
           // This sub-run's OWN resolved size (may differ from a sibling
           // sub-run sharing this line), not the line-level `fontSizePt`

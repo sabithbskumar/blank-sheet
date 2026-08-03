@@ -19,6 +19,8 @@ function renderTextNode(node: PMNode): string {
   if (schema.marks["em"]!.isInSet(node.marks)) text = `<em>${text}</em>`;
   if (schema.marks["underline"]!.isInSet(node.marks)) text = `<u>${text}</u>`;
   if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
+  if (schema.marks["superscript"]!.isInSet(node.marks)) text = `<sup>${text}</sup>`;
+  if (schema.marks["subscript"]!.isInSet(node.marks)) text = `<sub>${text}</sub>`;
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
   const colorMark = schema.marks["color"]!.isInSet(node.marks);
   const fontFamilyMark = schema.marks["fontFamily"]!.isInSet(node.marks);
@@ -198,6 +200,8 @@ function rewrapBareListItems(slice: Slice, doc: PMNode, from: number): Slice {
   return new Slice(Fragment.from([listType.create(null, items)]), 0, 0);
 }
 
+type ScriptValue = "normal" | "super" | "sub";
+
 interface HtmlRun {
   text: string;
   strong: boolean;
@@ -207,6 +211,7 @@ interface HtmlRun {
   fontSize: number | null;
   color: string | null;
   fontFamily: string | null;
+  script: ScriptValue;
 }
 
 const PX_PER_PT = 4 / 3;
@@ -322,13 +327,14 @@ function walkHtml(root: Node): HtmlBlock[] {
     fontSize: number | null,
     color: string | null,
     fontFamily: string | null,
+    script: ScriptValue,
     depth: number,
   ): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily });
+      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -361,7 +367,7 @@ function walkHtml(root: Node): HtmlBlock[] {
       const nextColor = parseColorHex(el) ?? color;
       const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
       for (const child of Array.from(el.childNodes))
-        visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, depth + 1);
+        visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, script, depth + 1);
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") current.headingLevel = headingLevel;
       blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
@@ -372,17 +378,21 @@ function walkHtml(root: Node): HtmlBlock[] {
     const nextUnderline = underline || el.tagName === "U";
     const nextStrike = strike || el.tagName === "S" || el.tagName === "STRIKE" || el.tagName === "DEL";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
-    // size/color/family overrides an ancestor's, matching real CSS inheritance.
+    // size/color/family/script overrides an ancestor's, matching real CSS
+    // inheritance — a <sup> inside a <sub> (or vice versa) resolves to
+    // whichever is innermost, same as the mutual-exclusion the marks
+    // themselves enforce once applied to the document.
     const nextFontSize = parseFontSizePt(el) ?? fontSize;
     const nextColor = parseColorHex(el) ?? color;
     const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
+    const nextScript: ScriptValue = el.tagName === "SUP" ? "super" : el.tagName === "SUB" ? "sub" : script;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
     for (const child of Array.from(el.childNodes))
-      visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, depth + 1);
+      visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, depth + 1);
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, null, 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, null, "normal", 0);
   // `blocks` always starts pre-seeded with one empty paragraph placeholder
   // (so `currentRuns()` always has somewhere to push text before the first
   // real paragraph break is seen) — dropped here like any other empty
@@ -460,6 +470,8 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
       if (r.fontSize !== null) marks.push(schema.marks["fontSize"]!.create({ size: r.fontSize }));
       if (r.color !== null) marks.push(schema.marks["color"]!.create({ color: r.color }));
       if (r.fontFamily !== null) marks.push(schema.marks["fontFamily"]!.create({ family: r.fontFamily }));
+      if (r.script === "super") marks.push(schema.marks["superscript"]!.create());
+      if (r.script === "sub") marks.push(schema.marks["subscript"]!.create());
       return schema.text(r.text, marks);
     });
 }

@@ -140,6 +140,20 @@ export function setupInput(
       dispatch(toggleMark(state, schema.marks.underline));
       return;
     }
+    // Ctrl+./Ctrl+, mirrors Google Docs' superscript/subscript shortcuts.
+    // toggleMark's own addMark/addStoredMark call automatically drops the
+    // other mark when applying one (schema.ts's mutual `excludes`), so no
+    // extra "turn the other one off" step is needed here.
+    if (mod && e.key === ".") {
+      e.preventDefault();
+      dispatch(toggleMark(state, schema.marks.superscript));
+      return;
+    }
+    if (mod && e.key === ",") {
+      e.preventDefault();
+      dispatch(toggleMark(state, schema.marks.subscript));
+      return;
+    }
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       dispatch(selectAll(state));

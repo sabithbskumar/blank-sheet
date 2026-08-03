@@ -275,6 +275,9 @@
       <button id="italicBtn" class="toolbar-toggle"><i>I</i></button>
       <button id="underlineBtn" class="toolbar-toggle" title="Underline"><u>U</u></button>
       <button id="strikeBtn" class="toolbar-toggle" title="Strikethrough"><s>S</s></button>
+      <!-- Unicode superscript/subscript digits (not <sup>/<sub> tags) so this button's own label can't grow the toolbar row's line-height the way an inline sup/sub element would. -->
+      <button id="superscriptBtn" class="toolbar-toggle" title="Superscript (Ctrl+.)">x&sup2;</button>
+      <button id="subscriptBtn" class="toolbar-toggle" title="Subscript (Ctrl+,)">x&#8322;</button>
       <label for="colorInput" style="font-size: 13px">Color:</label>
       <input type="color" id="colorInput" title="Text color" value="#1a1a1a" />
       <button id="bulletListBtn" class="toolbar-toggle" title="Bullet list">&bull; List</button>

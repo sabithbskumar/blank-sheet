@@ -89,6 +89,8 @@ const boldBtn = document.getElementById("boldBtn") as HTMLButtonElement;
 const italicBtn = document.getElementById("italicBtn") as HTMLButtonElement;
 const underlineBtn = document.getElementById("underlineBtn") as HTMLButtonElement;
 const strikeBtn = document.getElementById("strikeBtn") as HTMLButtonElement;
+const superscriptBtn = document.getElementById("superscriptBtn") as HTMLButtonElement;
+const subscriptBtn = document.getElementById("subscriptBtn") as HTMLButtonElement;
 const colorInputEl = document.getElementById("colorInput") as HTMLInputElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
 const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
@@ -307,6 +309,8 @@ function render(): void {
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
   underlineBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.underline));
   strikeBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strike));
+  superscriptBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.superscript));
+  subscriptBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.subscript));
   const currentColor = colorAt(editorState, BODY_COLOR_HEX);
   // "mixed" has no honest single-swatch representation on a native color
   // input — leave it showing whatever it last displayed, same tradeoff
@@ -494,6 +498,14 @@ async function main(): Promise<void> {
   strikeBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.strike));
+  };
+  superscriptBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.superscript));
+  };
+  subscriptBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.subscript));
   };
   colorInputEl.onchange = () => {
     controller.focus();
