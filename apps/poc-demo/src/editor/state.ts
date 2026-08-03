@@ -94,9 +94,32 @@ export function insertText(state: EditorState, text: string): Transaction {
 }
 
 export function deleteBackward(state: EditorState): Transaction | null {
-  const { from, to, empty } = state.selection;
+  const { $from, from, to, empty } = state.selection;
   if (!empty) return state.tr.deleteSelection();
   if (from <= 1) return null; // nothing before the start of the document
+
+  // At the very start of a textblock, the previous position is a NODE
+  // BOUNDARY, not a character: `tr.delete(from - 1, to)` only removes ONE
+  // of the two boundary tokens between this block and its previous sibling
+  // (e.g. just `<p2>`, leaving `</p1>` behind), which `Transform.replace`
+  // silently rejects as an invalid/unbalanced range — no step is added, so
+  // the paragraphs never actually merge, even though the selection below
+  // still moves as if they had. `Transform.join` deletes the FULL two-token
+  // gap (bypassing the normal fit check, as node-joining requires), so it's
+  // used here whenever a same-type previous sibling exists to join into.
+  const parentDepth = $from.depth - 1;
+  const siblingIndex = $from.index(parentDepth);
+  const prevSibling = siblingIndex > 0 ? $from.node(parentDepth).child(siblingIndex - 1) : null;
+  if ($from.parentOffset === 0 && prevSibling?.type === $from.parent.type) {
+    const tr = state.tr.join(from - 1);
+    // The join point (right where the two blocks met) is `from - 2` in the
+    // OLD doc — the position immediately before the deleted two-token gap,
+    // untouched by the deletion, so it maps 1:1 to the same spot in the new
+    // doc and can be resolved directly without going through tr.mapping.
+    tr.setSelection(TextSelection.near(tr.doc.resolve(from - 2), -1));
+    return tr;
+  }
+
   const tr = state.tr.delete(from - 1, to);
   // When this delete fully removes an (empty) textblock — the case where
   // Backspace joins an empty second paragraph in a table cell (or list
@@ -117,9 +140,22 @@ export function deleteBackward(state: EditorState): Transaction | null {
 }
 
 export function deleteForward(state: EditorState): Transaction | null {
-  const { from, to, empty } = state.selection;
+  const { $from, from, to, empty } = state.selection;
   if (!empty) return state.tr.deleteSelection();
   if (to >= state.doc.content.size - 1) return null; // nothing after the end of the document
+
+  // Mirrors deleteBackward's fix above: at the very end of a textblock,
+  // `tr.delete(from, to + 1)` only removes one of the two boundary tokens
+  // to the next sibling, which `Transform.replace` silently rejects — so
+  // `tr.join` is needed whenever a same-type next sibling exists to merge.
+  const parentDepth = $from.depth - 1;
+  const siblingIndex = $from.index(parentDepth);
+  const parent = $from.node(parentDepth);
+  const nextSibling = siblingIndex < parent.childCount - 1 ? parent.child(siblingIndex + 1) : null;
+  if ($from.parentOffset === $from.parent.content.size && nextSibling?.type === $from.parent.type) {
+    return state.tr.join(from + 1);
+  }
+
   return state.tr.delete(from, to + 1);
 }
 
