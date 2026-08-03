@@ -93,6 +93,47 @@ test("TA3: justify stretches every line except the paragraph's last one, but lea
   expect(lastLineJustifiedX, "the paragraph's last line is left alone, not stretched").toBeCloseTo(lastLineLeftX!, 0);
 });
 
+test("TA7: justify flushes the LAST VISIBLE character of a wrapped line to the exact right margin, not one space-width short (regression)", async ({
+  page,
+}) => {
+  // Regression test for a real bug: a finished (non-last) wrapped line's own
+  // last glyph is often a trailing SPACE, not the last visible character —
+  // UAX #14 break positions mark the START of the next word, so the space
+  // ahead of it stays part of THIS line (layout.ts's layoutParagraphLines).
+  // applyJustify used to stretch each line out to THAT glyph's own right
+  // edge, flushing the invisible trailing space to the margin while the
+  // actual last visible word landed one space-width short of it — visually,
+  // justified text just looked left of the true margin.
+  await goToEmptyParagraph(page);
+  const longText =
+    "Alpha Beta Gamma Delta Epsilon Zeta Eta Theta Iota Kappa Lambda Mu Nu Xi Omicron Pi Rho Sigma Tau Upsilon Phi Chi Psi Omega";
+  await page.keyboard.type(longText);
+  await waitForIdle(page);
+  await page.locator("#alignJustifyBtn").click();
+  await waitForIdle(page);
+
+  // End lands AFTER the line's own trailing space (see layout.ts's
+  // layoutParagraphLines comment — a finished line keeps the space ahead of
+  // the word that wrapped to the next line); ArrowLeft steps back one
+  // position, landing between the last VISIBLE character and that trailing
+  // space — i.e. exactly at the last visible character's own right edge,
+  // same technique/position TA3 already uses for its own looser check.
+  await page.keyboard.press("Control+Home");
+  await page.keyboard.press("End");
+  await page.keyboard.press("ArrowLeft");
+  const lastVisibleCharRightX = await caretX(page);
+  expect(lastVisibleCharRightX).not.toBeNull();
+
+  // Content right edge for the default A4 page (595.28pt wide, 72pt margins
+  // every side), in CSS px — same 96/72 pt->px ratio used throughout this
+  // suite (see clickAt's own doc comment in helpers.ts).
+  const contentRightEdgePx = (595.28 - 72) * (96 / 72);
+  expect(lastVisibleCharRightX!, "the last visible character's own right edge reaches the content's right margin").toBeCloseTo(
+    contentRightEdgePx,
+    0,
+  );
+});
+
 test("TA4: two paragraphs can have independently different alignments", async ({ page }) => {
   await goToEmptyParagraph(page);
   await page.keyboard.type("ParaOne");

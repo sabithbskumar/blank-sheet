@@ -491,12 +491,25 @@ function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number)
   for (let i = 0; i < rawLines.length - 1; i++) {
     const line = rawLines[i]!;
     if (line.length === 0) continue;
-    const lastGlyph = line[line.length - 1]!;
+
+    // A finished (non-last) line's own last glyph is often a TRAILING
+    // SPACE: UAX #14 break positions mark the start of the NEXT word, so
+    // layoutParagraphLines' lastBreakIndex slice keeps the space that
+    // precedes that word as part of THIS line. Measuring/stretching against
+    // that invisible space's own right edge — instead of the actual last
+    // visible glyph's — flushes the space to the margin and leaves the last
+    // real word short by exactly one space's advance width. Find the last
+    // VISIBLE glyph to measure and gap-search against instead.
+    let lastVisible = line.length - 1;
+    while (lastVisible >= 0 && text[line[lastVisible]!.cluster] === " ") lastVisible--;
+    if (lastVisible < 0) continue; // an all-space line can't be stretched
+
+    const lastGlyph = line[lastVisible]!;
     const extra = maxWidthPt - (lastGlyph.x + lastGlyph.advance);
     if (extra <= 0) continue;
 
     const gapIndices: number[] = [];
-    for (let g = 0; g < line.length; g++) {
+    for (let g = 0; g < lastVisible; g++) {
       if (text[line[g]!.cluster] === " ") gapIndices.push(g);
     }
     if (gapIndices.length === 0) continue;
