@@ -439,8 +439,14 @@ function renderTocList(): void {
     // dispatch()'s identical use of the optional-chained module variable.
     btn.onclick = () => {
       const pos = entry.pos + 1; // heading's own position -> its content start, same convention findMatches uses
-      dispatch(setSelectionAt(editorState, pos, pos), { scrollCaret: true });
+      // Focus BEFORE dispatch, not after: overlay.applyCaret() only connects
+      // the caret element to the DOM while overlay.focused is true (set
+      // synchronously by the textarea's "focus" listener), and dispatch()'s
+      // scrollCaret option scrolls via that same element — calling focus()
+      // afterward leaves scrollCaretIntoView() a no-op on the very click that
+      // needed it.
       editorController?.focus();
+      dispatch(setSelectionAt(editorState, pos, pos), { scrollCaret: true });
     };
     tocListEl.appendChild(btn);
   });
