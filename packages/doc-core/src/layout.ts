@@ -597,6 +597,12 @@ const MARKER_GAP_PT = 4;
  * hand-duplicating this table.
  */
 export const HEADING_FONT_SIZES: Record<number, number> = { 1: 24, 2: 20, 3: 17, 4: 14, 5: 12, 6: 11 };
+/** Vertical whitespace above/below a horizontal rule's own line, and the line's own thickness. */
+const HR_TOP_GAP_PT = 8;
+const HR_BOTTOM_GAP_PT = 8;
+const HR_THICKNESS_PT = 1;
+const HR_COLOR: RGBA = { r: 0.6, g: 0.6, b: 0.6, a: 1 };
+
 /** Inner padding between a table cell's border and its text, each side. */
 const CELL_PADDING_PT = 4;
 /** Table grid line thickness. */
@@ -635,6 +641,58 @@ function cumulativeOffsets(widths: number[]): number[] {
     sum += w;
   }
   return offsets;
+}
+
+/** One real `table_cell` node, placed on the table's logical grid — see `computeTableGrid`. Mirrors apps/poc-demo/src/editor/tableUtil.ts's own copy of this same concept; doc-core can't import the app's module (schema-agnostic by convention, see isBold/isItalic/etc. above), so the two stay independently implemented against the same `colspan`/`rowspan` attr-name convention. */
+interface GridCellPlacement {
+  cell: PMNode;
+  /** This cell's own offset within its row's content — row.forEach's own `offset`. */
+  cellOffset: number;
+  /** Grid row/col of this cell's own TOP-LEFT corner. */
+  row: number;
+  col: number;
+  colspan: number;
+  rowspan: number;
+}
+
+interface TableGrid {
+  /** Grid width, derived as the MAX over every row (not just row 0) so a malformed/hand-authored doc degrades gracefully rather than crashing. */
+  colCount: number;
+  /** `rows[r]` is every real cell that STARTS at grid row `r`, left to right — empty for a row entirely covered by rowspans from above (see the schema's `table_row` content comment). */
+  rows: GridCellPlacement[][];
+}
+
+/** Reconstructs a table's logical (row, col) grid from its raw ProseMirror structure — see tableUtil.ts's own copy of this function for the full rationale. */
+function computeTableGrid(table: PMNode): TableGrid {
+  const rowCount = table.childCount;
+  const occupied: boolean[][] = [];
+  const rows: GridCellPlacement[][] = [];
+  let colCount = 0;
+  table.forEach((row, _rowOffset, rowIndex) => {
+    const placements: GridCellPlacement[] = [];
+    let col = 0;
+    row.forEach((cell, cellOffset) => {
+      while (occupied[rowIndex]?.[col]) col++;
+      const colspan = Math.max(1, (cell.attrs["colspan"] as number | undefined) ?? 1);
+      const rowspan = Math.max(1, (cell.attrs["rowspan"] as number | undefined) ?? 1);
+      for (let r = rowIndex; r < rowIndex + rowspan && r < rowCount; r++) {
+        const occupiedRow = (occupied[r] ??= []);
+        for (let c = col; c < col + colspan; c++) occupiedRow[c] = true;
+      }
+      placements.push({ cell, cellOffset, row: rowIndex, col, colspan, rowspan });
+      col += colspan;
+    });
+    colCount = Math.max(colCount, col);
+    rows.push(placements);
+  });
+  return { colCount, rows };
+}
+
+/** Sum of `widths[start..end]` inclusive. */
+function sumRange(widths: number[], start: number, end: number): number {
+  let total = 0;
+  for (let i = start; i <= end; i++) total += widths[i] ?? 0;
+  return total;
 }
 
 /** `family:` mark → FontSet, for runs carrying an explicit `fontFamily` mark. A family id absent from this map (or the mark itself absent) falls back to the page's own default `fontSet`. */
@@ -958,6 +1016,24 @@ export function layoutDocument(
   }
 
   /**
+   * A thin horizontal line spanning the content width at `depth`, with a
+   * fixed gap above/below — purely decorative (no glyph run, so it's
+   * invisible to hit-testing/caret code, which only ever look at "glyphs"
+   * items; clicking near it just resolves to whichever surrounding
+   * paragraph line is nearest in Y, the existing nearest-line fallback in
+   * hitTestPoint).
+   */
+  function emitHorizontalRule(depth: number): void {
+    const widthAtDepth = contentWidth - INDENT_PT * depth;
+    const originXAtDepth = style.margin.left + INDENT_PT * depth;
+    const totalHeight = HR_TOP_GAP_PT + HR_THICKNESS_PT + HR_BOTTOM_GAP_PT;
+    if (cursorY + totalHeight > contentHeight) flushPage();
+    const y = style.margin.top + cursorY + HR_TOP_GAP_PT;
+    items.push({ type: "rect", x: originXAtDepth, y, w: widthAtDepth, h: HR_THICKNESS_PT, fill: HR_COLOR });
+    cursorY += totalHeight;
+  }
+
+  /**
    * Walks any block-group parent's children (the doc itself, or a
    * list_item's post-paragraph tail, via `startIndex: 1` — the schema
    * allows "paragraph block*", so a list_item can have further paragraphs/
@@ -977,6 +1053,15 @@ export function layoutDocument(
         layoutList(child, childContentStart, depth + 1);
       } else if (child.type.name === "table") {
         layoutTable(child, childContentStart, depth);
+      } else if (child.type.name === "horizontal_rule") {
+        emitHorizontalRule(depth);
+      } else if (child.type.name === "page_break") {
+        // A manual page break has zero visual footprint of its own (stated
+        // scope limit: no on-screen-only "this is where it breaks" marker,
+        // since this app has no edit-only decoration layer distinct from
+        // what the PDF renderer also consumes) — it just forces whatever
+        // comes next onto a fresh page.
+        flushPage();
       }
     });
   }
@@ -1011,40 +1096,23 @@ export function layoutDocument(
   }
 
   /**
-   * Pushes thin filled RectItems for one row's grid lines: a top border
-   * spanning the table's full width, a vertical separator at each column
-   * boundary spanning just this row's height, and — when `isLastRowOnPage`
-   * is set — one more horizontal strip along the bottom. Called once per row
-   * from inside layoutTable's per-page-aware loop; whichever row starts a
-   * new page redraws its own top border there for free, but the bottom
-   * border needs the caller to explicitly say when a row is the last one
-   * landing on its particular page (true final table row, OR immediately
-   * followed by a page break) — otherwise a row that happens to fall right
-   * before a page break renders with no bottom edge at all.
+   * Pushes thin filled RectItems for one cell's own 4-sided outline (its
+   * full `cellBounds` rect, which already reflects a merged cell's summed
+   * colspan/rowspan width/height). Every real cell draws its own complete
+   * outline, independent of its neighbors — deliberately simpler than the
+   * old shared-border-with-lookahead scheme this replaced (which had to
+   * know whether a row was the last one landing on a given page to decide
+   * whether it owed its own bottom border, since a following row's top
+   * border used to double as it): a neighbor sharing an edge just redraws
+   * the identical line on top of it, visually indistinguishable, and a
+   * merged cell's own outline naturally has no line through its interior
+   * without any "which separators does this span suppress" bookkeeping.
    */
-  function emitTableRowGridLines(
-    originXAtDepth: number,
-    widthAtDepth: number,
-    rowTopY: number,
-    rowHeight: number,
-    colWidths: number[],
-    isLastRowOnPage: boolean,
-  ): void {
-    const top = style.margin.top + rowTopY;
-    const bottom = top + rowHeight;
-    items.push({ type: "rect", x: originXAtDepth, y: top, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
-    if (isLastRowOnPage) {
-      items.push({ type: "rect", x: originXAtDepth, y: bottom - TABLE_BORDER_PT, w: widthAtDepth, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
-    }
-    const colOffsets = cumulativeOffsets(colWidths);
-    for (let col = 0; col < colWidths.length; col++) {
-      items.push({ type: "rect", x: originXAtDepth + colOffsets[col]!, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
-    }
-    // Right edge — same convention as each separator above (drawn starting
-    // AT the boundary x, extending further right by TABLE_BORDER_PT), so
-    // this matches the original uniform-width code's col === colCount case
-    // exactly rather than shifting the border inward.
-    items.push({ type: "rect", x: originXAtDepth + widthAtDepth, y: top, w: TABLE_BORDER_PT, h: rowHeight, fill: TABLE_BORDER_COLOR });
+  function emitCellBorders(cb: { x: number; y: number; w: number; h: number }): void {
+    items.push({ type: "rect", x: cb.x, y: cb.y, w: cb.w, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
+    items.push({ type: "rect", x: cb.x, y: cb.y + cb.h - TABLE_BORDER_PT, w: cb.w, h: TABLE_BORDER_PT, fill: TABLE_BORDER_COLOR });
+    items.push({ type: "rect", x: cb.x, y: cb.y, w: TABLE_BORDER_PT, h: cb.h, fill: TABLE_BORDER_COLOR });
+    items.push({ type: "rect", x: cb.x + cb.w - TABLE_BORDER_PT, y: cb.y, w: TABLE_BORDER_PT, h: cb.h, fill: TABLE_BORDER_COLOR });
   }
 
   /**
@@ -1062,23 +1130,20 @@ export function layoutDocument(
    * oversized row sharing a page with prior content would just waste one
    * of its own page-segments on whatever little space is left.
    *
-   * Every segment except the last is immediately followed by a forced
-   * `flushPage`, so it's always alone on its own page and always gets a
-   * bottom border. The last segment is the only one where a following row
-   * might still land on the same page — `nextRowHeight` (the table's
-   * already-measured next row, or null past the table's last row) lets it
-   * apply the same lookahead `layoutTable` uses for ordinary rows.
+   * Takes `placements` (this row's real cells, already grid-mapped — see
+   * `computeTableGrid`) rather than the raw row node, and requires every one
+   * of them have `rowspan === 1` (the caller only invokes this for a group
+   * whose max rowspan is 1 — see layoutTable's own comment on why a taller-
+   * than-a-page ROWSPAN group isn't split this way).
    */
   function emitOversizedRow(
-    row: PMNode,
+    placements: GridCellPlacement[],
     rowContentStart: number,
     originXAtDepth: number,
-    widthAtDepth: number,
     colWidths: number[],
+    colOffsets: number[],
     depth: number,
     rowIndex: number,
-    isLastTableRow: boolean,
-    nextRowHeight: number | null,
   ): void {
     interface FlatLine {
       contentStart: number;
@@ -1090,14 +1155,16 @@ export function layoutDocument(
       originX: number;
     }
 
-    const colOffsets = cumulativeOffsets(colWidths);
     const cellStreams: FlatLine[][] = [];
-    row.forEach((cell, cellOffset, colIndex) => {
-      const cellContentStart = rowContentStart + cellOffset + 1;
-      const innerColWidth = colWidths[colIndex]! - CELL_PADDING_PT * 2;
-      const cellX = originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT;
+    const cellCols: number[] = [];
+    const cellOuterWidths: number[] = [];
+    for (const p of placements) {
+      const outerWidth = sumRange(colWidths, p.col, p.col + p.colspan - 1);
+      const innerColWidth = outerWidth - CELL_PADDING_PT * 2;
+      const cellX = originXAtDepth + colOffsets[p.col]! + CELL_PADDING_PT;
+      const cellContentStart = rowContentStart + p.cellOffset + 1;
       const stream: FlatLine[] = [];
-      cell.forEach((para, paraOffset) => {
+      p.cell.forEach((para, paraOffset) => {
         const paraContentStart = cellContentStart + paraOffset + 1;
         const metrics = computeLineMetrics(para, 0);
         const align = alignOf(para);
@@ -1116,7 +1183,9 @@ export function layoutDocument(
         });
       });
       cellStreams.push(stream);
-    });
+      cellCols.push(p.col);
+      cellOuterWidths.push(outerWidth);
+    }
 
     const cursors: number[] = cellStreams.map(() => 0);
     const allExhausted = () => cellStreams.every((stream, i) => cursors[i]! >= stream.length);
@@ -1141,24 +1210,21 @@ export function layoutDocument(
       const rowTopY = cursorY;
       let segY = CELL_PADDING_PT;
 
-      // One cellBounds object per column for this segment, shared by every
-      // line pushed into that column below — its `h` isn't known until the
-      // segment finishes packing (below), so it starts at 0 and gets
+      // One cellBounds object per real cell for this segment, shared by
+      // every line pushed into that cell below — its `h` isn't known until
+      // the segment finishes packing (below), so it starts at 0 and gets
       // patched in place afterward. Every already-pushed GlyphRunItem picks
       // up the corrected height for free, since they all hold the same
       // object reference rather than a copy — matching this codebase's
       // established cellBounds convention (hitTest.ts/caretGeometry.ts
-      // already compare cellBounds by reference, not value). Without this,
-      // an oversized row's glyphs carried no cellBounds at all, silently
-      // opting them out of cell-scoped hit-testing/caret AND out of the
-      // column-resize hover/drag hit-test, which both depend on it.
-      const segCellBounds = colWidths.map((w, c) => ({
-        x: originXAtDepth + colOffsets[c]!,
+      // already compare cellBounds by reference, not value).
+      const segCellBounds = placements.map((p, i) => ({
+        x: originXAtDepth + colOffsets[p.col]!,
         y: style.margin.top + rowTopY,
-        w,
+        w: cellOuterWidths[i]!,
         h: 0,
         row: rowIndex,
-        col: c,
+        col: cellCols[i]!,
       }));
 
       for (;;) {
@@ -1202,10 +1268,8 @@ export function layoutDocument(
 
       const segHeight = segY + CELL_PADDING_PT;
       for (const cb of segCellBounds) cb.h = segHeight;
+      for (const cb of segCellBounds) emitCellBorders(cb);
       const stillMore = !allExhausted();
-      const nextRowFitsHere = !stillMore && nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + segHeight + nextRowHeight <= contentHeight;
-      const isLastRowOnPage = stillMore || isLastTableRow || !nextRowFitsHere;
-      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, segHeight, colWidths, isLastRowOnPage);
       cursorY = rowTopY + segHeight;
 
       if (stillMore) flushPage();
@@ -1213,104 +1277,139 @@ export function layoutDocument(
   }
 
   /**
-   * Two-pass row layout: every row makes exactly one pagination decision
-   * (the whole row moves to the next page if it doesn't fit — rows never
-   * split mid-row), which requires knowing the row's height — the max of
-   * its cells' independently-wrapped content heights — before any cell is
-   * emitted. Pass 1 shapes every cell in every row at its own column's width
-   * via emitParagraph's `measureOnly` mode (populates the shape cache,
-   * pushes nothing) and records every row's height up front — needed not
-   * just for this row's own pagination decision, but to look one row ahead
-   * and know whether THIS row is the last one landing on its page, since a
-   * row's bottom border must be drawn explicitly whenever the next row
-   * lands on a different page (otherwise the table looks visually unclosed
-   * at the bottom of every page but the last). Pass 2 re-calls emitParagraph
-   * for the same nodes/width (a cache hit, so effectively free) to actually
-   * push glyph items at each row's now-known Y. Columns can have different
-   * widths (see the `colWidths` schema attr / `resolveColWidths`), fixed at
-   * table level — not per-row.
+   * Row-group layout: rows are walked in GROUPS, not individually — a group
+   * is one row plus however many further rows the tallest rowspan starting
+   * there reaches (1 for an ordinary, unmerged row, the common case). Every
+   * group makes exactly one pagination decision (the whole group moves to
+   * the next page if it doesn't fit — rows within a group never split apart
+   * onto different pages), the same "whole unit or nothing" rule a single
+   * row always followed, just generalized to a rowspan's whole span. This
+   * requires knowing the group's total height up front — pass 1 shapes
+   * every real cell (via `computeTableGrid`, which maps colspan/rowspan onto
+   * actual grid positions) at its own SUMMED column width via emitParagraph's
+   * `measureOnly` mode, records each row's own height (widened as needed so
+   * every rowspan cell's natural height fits within the rows it spans — see
+   * the comment above the rowHeights loop below), and pass 2 re-calls
+   * emitParagraph for the same nodes/width (a cache hit, so effectively
+   * free) to actually push glyph items at each cell's now-known position.
    *
-   * A row whose own content is taller than a full page (`rowHeight >
-   * contentHeight`) has no page it could ever fit on as a unit — that rare
-   * case is delegated to `emitOversizedRow`, which splits just that one
-   * row line-by-line instead.
+   * A single (unspanned) row whose own content is taller than a full page
+   * is delegated to `emitOversizedRow`, which splits just that one row
+   * line-by-line. A multi-row rowspan GROUP taller than a full page has no
+   * such line-by-line fallback (stated scope limit — see the comment at its
+   * own call site below): it's placed as one unit and may overflow past the
+   * page's bottom margin rather than paginating internally, a rare
+   * combination (a merged cell AND enough content in it to exceed a full
+   * page) that still renders every character, just not perfectly paginated.
    */
   function layoutTable(table: PMNode, tableContentStart: number, depth: number): void {
     const widthAtDepth = contentWidth - INDENT_PT * depth;
     const originXAtDepth = style.margin.left + INDENT_PT * depth;
-    const colCount = table.firstChild?.childCount ?? 0;
+    const grid = computeTableGrid(table);
+    const colCount = grid.colCount;
     if (colCount === 0) return;
     const colWidths = resolveColWidths(table, colCount, widthAtDepth);
     const colOffsets = cumulativeOffsets(colWidths);
     const rowCount = table.childCount;
 
-    const rowHeights: number[] = [];
-    table.forEach((row) => {
-      const cellHeights: number[] = [];
-      row.forEach((cell, _cellOffset, colIndex) => {
-        const innerColWidth = colWidths[colIndex]! - CELL_PADDING_PT * 2;
+    const rowOffsets: number[] = [];
+    table.forEach((_row, offset) => rowOffsets.push(offset));
+
+    const outerWidthOf = (p: GridCellPlacement): number => sumRange(colWidths, p.col, p.col + p.colspan - 1);
+
+    // Pass 1: this cell's natural content height, measured against the SUM
+    // of its spanned columns' inner width for a colspan cell (more room,
+    // same as a real merged HTML cell would have). Every row's height
+    // starts as the max over its own rowspan=1 cells (the ordinary case);
+    // a rowspan>1 cell then tops up ONLY its last spanned row if its own
+    // natural height still doesn't fit within what those rows already sum
+    // to — simpler than distributing the extra proportionally, and
+    // guarantees nothing renders clipped.
+    const rowHeights: number[] = new Array(rowCount).fill(0) as number[];
+    const naturalHeights: number[][] = grid.rows.map((placements) =>
+      placements.map((p) => {
+        const innerWidth = outerWidthOf(p) - CELL_PADDING_PT * 2;
         let h = 0;
-        cell.forEach((para) => {
-          h += emitParagraph(para, 0, depth, null, 0, { originX: 0, startY: 0, widthPt: innerColWidth, measureOnly: true });
+        p.cell.forEach((para) => {
+          h += emitParagraph(para, 0, depth, null, 0, { originX: 0, startY: 0, widthPt: innerWidth, measureOnly: true });
           h += style.paragraphSpacingPt;
         });
-        cellHeights.push(h);
+        return h + CELL_PADDING_PT * 2;
+      }),
+    );
+    grid.rows.forEach((placements, rowIndex) => {
+      placements.forEach((p, i) => {
+        if (p.rowspan === 1) rowHeights[rowIndex] = Math.max(rowHeights[rowIndex]!, naturalHeights[rowIndex]![i]!);
       });
-      rowHeights.push(Math.max(...cellHeights) + CELL_PADDING_PT * 2);
+    });
+    grid.rows.forEach((placements, rowIndex) => {
+      placements.forEach((p, i) => {
+        if (p.rowspan <= 1) return;
+        const endRow = Math.min(rowIndex + p.rowspan, rowCount) - 1;
+        const currentSum = sumRange(rowHeights, rowIndex, endRow);
+        const required = naturalHeights[rowIndex]![i]!;
+        if (required > currentSum) rowHeights[endRow]! += required - currentSum;
+      });
     });
 
-    table.forEach((row, rowOffset, rowIndex) => {
-      const rowContentStart = tableContentStart + rowOffset + 1;
-      const rowHeight = rowHeights[rowIndex]!;
-      const isLastTableRow = rowIndex === rowCount - 1;
-      const nextRowHeight = isLastTableRow ? null : rowHeights[rowIndex + 1]!;
+    // Pass 2.
+    let rowIndex = 0;
+    while (rowIndex < rowCount) {
+      const startPlacements = grid.rows[rowIndex]!;
+      const groupSpan = startPlacements.reduce((m, p) => Math.max(m, p.rowspan), 1);
+      const groupEnd = Math.min(rowIndex + groupSpan, rowCount) - 1;
+      const groupHeight = sumRange(rowHeights, rowIndex, groupEnd);
 
-      if (rowHeight > contentHeight) {
-        emitOversizedRow(row, rowContentStart, originXAtDepth, widthAtDepth, colWidths, depth, rowIndex, isLastTableRow, nextRowHeight);
-        return;
+      if (groupSpan === 1 && groupHeight > contentHeight) {
+        const rowContentStart = tableContentStart + rowOffsets[rowIndex]! + 1;
+        emitOversizedRow(startPlacements, rowContentStart, originXAtDepth, colWidths, colOffsets, depth, rowIndex);
+        rowIndex = groupEnd + 1;
+        continue;
       }
 
-      if (cursorY + rowHeight > contentHeight) flushPage();
-      const rowTopY = cursorY;
+      // See this function's own doc comment: an oversized multi-row group
+      // (groupSpan > 1) has no line-by-line split fallback, so it's simply
+      // placed as a unit below like any other group — `cursorY > 0` still
+      // guards against flushing a pointless blank page first when it
+      // wouldn't fit even on an entirely empty one.
+      if (cursorY > 0 && cursorY + groupHeight > contentHeight) flushPage();
+      const groupTopY = cursorY;
 
-      row.forEach((cell, cellOffset, colIndex) => {
-        const cellContentStart = rowContentStart + cellOffset + 1;
-        const outerColWidth = colWidths[colIndex]!;
-        const innerColWidth = outerColWidth - CELL_PADDING_PT * 2;
-        const cellX = originXAtDepth + colOffsets[colIndex]! + CELL_PADDING_PT;
-        const cellBounds = {
-          x: cellX - CELL_PADDING_PT,
-          y: style.margin.top + rowTopY,
-          w: outerColWidth,
-          h: rowHeight,
-          row: rowIndex,
-          col: colIndex,
-        };
-        let y = style.margin.top + rowTopY + CELL_PADDING_PT;
-        cell.forEach((para, paraOffset) => {
-          const consumed = emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
-            originX: cellX,
-            startY: y,
-            widthPt: innerColWidth,
-            cellBounds,
-            measureOnly: false,
+      let rowTopWithinGroup = groupTopY;
+      for (let r = rowIndex; r <= groupEnd; r++) {
+        const rowContentStart = tableContentStart + rowOffsets[r]! + 1;
+        for (const p of grid.rows[r]!) {
+          const outerWidth = outerWidthOf(p);
+          const innerWidth = outerWidth - CELL_PADDING_PT * 2;
+          const cellHeight = sumRange(rowHeights, p.row, p.row + p.rowspan - 1);
+          const cellX = originXAtDepth + colOffsets[p.col]! + CELL_PADDING_PT;
+          const cellBounds = {
+            x: cellX - CELL_PADDING_PT,
+            y: style.margin.top + rowTopWithinGroup,
+            w: outerWidth,
+            h: cellHeight,
+            row: p.row,
+            col: p.col,
+          };
+          let y = style.margin.top + rowTopWithinGroup + CELL_PADDING_PT;
+          const cellContentStart = rowContentStart + p.cellOffset + 1;
+          p.cell.forEach((para, paraOffset) => {
+            const consumed = emitParagraph(para, cellContentStart + paraOffset + 1, depth, null, 0, {
+              originX: cellX,
+              startY: y,
+              widthPt: innerWidth,
+              cellBounds,
+              measureOnly: false,
+            });
+            y += consumed + style.paragraphSpacingPt;
           });
-          y += consumed + style.paragraphSpacingPt;
-        });
-      });
-
-      // The next row's top border doubles as this row's bottom border only
-      // when both land on the same page — so this row needs its own
-      // explicit bottom border whenever it's the last one on its page,
-      // whether that's because it's the table's true final row, or because
-      // the next row won't fit here (including an oversized next row, which
-      // always starts on a fresh page of its own).
-      const nextRowFitsHere = nextRowHeight !== null && nextRowHeight <= contentHeight && rowTopY + rowHeight + nextRowHeight <= contentHeight;
-      const isLastRowOnPage = isLastTableRow || !nextRowFitsHere;
-
-      emitTableRowGridLines(originXAtDepth, widthAtDepth, rowTopY, rowHeight, colWidths, isLastRowOnPage);
-      cursorY = rowTopY + rowHeight;
-    });
+          emitCellBorders(cellBounds);
+        }
+        rowTopWithinGroup += rowHeights[r]!;
+      }
+      cursorY = groupTopY + groupHeight;
+      rowIndex = groupEnd + 1;
+    }
 
     cursorY += style.paragraphSpacingPt;
   }

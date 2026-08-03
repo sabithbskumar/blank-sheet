@@ -2,10 +2,12 @@ import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
 import type { Node as PMNode } from "prosemirror-model";
 import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
 import { findTableLocationAt } from "./state.js";
+import { computeTableGrid } from "./tableUtil.js";
 
 export interface ColumnResizeTarget {
   tablePos: number;
   table: PMNode;
+  /** The LEFT-hand grid column of the dragged boundary — for a merged cell this is its own END column (start + colspan - 1), not its top-left, since that's the column actually adjacent to the boundary being dragged. */
   colIndex: number;
   /**
    * Every column's current OUTER width (points), for seeding a resize drag
@@ -45,11 +47,22 @@ export function findColumnResizeTarget(
     if (Math.abs(xPt - (cb.x + cb.w)) > toleranceP) continue;
     const loc = findTableLocationAt(doc.resolve(item.docPosStart));
     if (!loc) continue;
-    const colCount = loc.table.firstChild?.childCount ?? 0;
-    if (cb.col >= colCount - 1) continue;
+    const colCount = computeTableGrid(loc.table).colCount;
+    // The boundary being dragged is between this cell's own END column —
+    // its start col + colspan - 1, not just cb.col/loc.colIndex, its
+    // START — and whatever comes right after it; a cell spanning INTO the
+    // last column still has no neighbor on its right to trade width with,
+    // even though its own start column isn't the last one.
+    const colspan = loc.cell.attrs["colspan"] as number;
+    const endColIndex = loc.colIndex + colspan - 1;
+    if (endColIndex >= colCount - 1) continue;
     const stored = loc.table.attrs["colWidths"] as number[] | null;
-    const startColWidths = stored && stored.length === colCount ? stored : (new Array(colCount).fill(cb.w) as number[]);
-    return { tablePos: loc.tablePos, table: loc.table, colIndex: cb.col, startColWidths };
+    // cb.w is this cell's own SUMMED width across its span, not one
+    // column's width — divide back out by colspan for the equal-split
+    // fallback (colWidths still null, i.e. never resized), where every
+    // column really is uniform width regardless of any merge.
+    const startColWidths = stored && stored.length === colCount ? stored : (new Array(colCount).fill(cb.w / colspan) as number[]);
+    return { tablePos: loc.tablePos, table: loc.table, colIndex: endColIndex, startColWidths };
   }
   return null;
 }

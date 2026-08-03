@@ -5,7 +5,15 @@ import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { HEADING_FONT_SIZES } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import { CellSelection } from "./cellSelection.js";
-import { buildEmptyCell, findTableLocationAt, posInCell, type TableLocation } from "./tableUtil.js";
+import {
+  buildEmptyCell,
+  computeTableGrid,
+  findTableLocationAt,
+  placementAt,
+  posInCell,
+  type GridCellPlacement,
+  type TableLocation,
+} from "./tableUtil.js";
 import {
   footerTextAt as pageSettingsFooterTextAt,
   marginAt as pageSettingsMarginAt,
@@ -19,20 +27,24 @@ import {
 export type { TableLocation };
 export { findTableLocationAt };
 
+/** Block node types with no textblock of their own to click into, Down-arrow onto, or place a cursor in — see `ensureTrailingParagraphAfterTable`. */
+const CURSOR_DEAD_END_TYPES = new Set([schema.nodes["table"], schema.nodes["horizontal_rule"], schema.nodes["page_break"]]);
+
 /**
- * Enforces that a table is never the doc's very last block. `table` is a
- * `block`-group node like any other, and `doc`'s content is `block+` — so a
- * trailing table is a dead end: there's no textblock after it to click
- * into, Down-arrow onto, or place a cursor in at all, leaving no way to add
- * a paragraph below it. Implemented as an appendTransaction hook (rather
- * than special-cased in insertTable alone) so the invariant holds no matter
- * how the table ends up last — inserting one at the end of the doc, pasting
- * one in, or deleting whatever used to follow it.
+ * Enforces that a table/horizontal_rule/page_break is never the doc's very
+ * last block. Each is a `block`-group node like any other, and `doc`'s
+ * content is `block+` — so any of them trailing is a dead end: there's no
+ * textblock after it to click into, Down-arrow onto, or place a cursor in
+ * at all, leaving no way to add a paragraph below it. Implemented as an
+ * appendTransaction hook (rather than special-cased in each insert command
+ * alone) so the invariant holds no matter how the node ends up last —
+ * inserting one at the end of the doc, pasting one in, or deleting whatever
+ * used to follow it.
  */
 const ensureTrailingParagraphAfterTable = new Plugin({
   appendTransaction(transactions, _oldState, newState) {
     if (!transactions.some((tr) => tr.docChanged)) return null;
-    if (newState.doc.lastChild?.type !== schema.nodes["table"]) return null;
+    if (!newState.doc.lastChild || !CURSOR_DEAD_END_TYPES.has(newState.doc.lastChild.type)) return null;
     return newState.tr.insert(newState.doc.content.size, schema.nodes["paragraph"]!.create());
   },
 });
@@ -120,6 +132,19 @@ export function deleteBackward(state: EditorState): Transaction | null {
     return tr;
   }
 
+  // Caret right after a leaf block sibling (horizontal_rule/page_break) —
+  // Backspace removes just that node, the same "delete the adjacent atom"
+  // convention word processors use, rather than falling into the generic
+  // delete below (which would try to merge it into the current textblock —
+  // meaningless for a node with no text content).
+  if ($from.parentOffset === 0 && prevSibling && prevSibling.isLeaf && !prevSibling.isText) {
+    const prevEnd = $from.before($from.depth);
+    const prevStart = prevEnd - prevSibling.nodeSize;
+    const tr = state.tr.delete(prevStart, prevEnd);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(tr.mapping.map(from)), -1));
+    return tr;
+  }
+
   const tr = state.tr.delete(from - 1, to);
   // When this delete fully removes an (empty) textblock — the case where
   // Backspace joins an empty second paragraph in a table cell (or list
@@ -154,6 +179,17 @@ export function deleteForward(state: EditorState): Transaction | null {
   const nextSibling = siblingIndex < parent.childCount - 1 ? parent.child(siblingIndex + 1) : null;
   if ($from.parentOffset === $from.parent.content.size && nextSibling?.type === $from.parent.type) {
     return state.tr.join(from + 1);
+  }
+
+  // Mirrors deleteBackward's leaf-sibling case above — Delete at the end of
+  // a textblock right before a horizontal_rule/page_break removes just that
+  // node.
+  if ($from.parentOffset === $from.parent.content.size && nextSibling && nextSibling.isLeaf && !nextSibling.isText) {
+    const nextStart = $from.after($from.depth);
+    const nextEnd = nextStart + nextSibling.nodeSize;
+    const tr = state.tr.delete(nextStart, nextEnd);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(tr.mapping.map(from)), 1));
+    return tr;
   }
 
   return state.tr.delete(from, to + 1);
@@ -639,6 +675,51 @@ export function setFooterText(state: EditorState, dispatch: (tr: Transaction) =>
  * the standard ProseMirror idiom for this, and what prosemirror-view's own
  * cursor motion relies on internally.
  */
+// --- Leaf blocks (horizontal rule / manual page break) ---------------------
+// Both are schema-empty (leaf) block nodes with nothing to place a cursor
+// inside — inserting one always lands the caret in the textblock right
+// after it, splitting the current paragraph there first if the cursor was
+// mid-text (the same "insert a block node at a caret" behavior `insertTable`
+// already relies on for tables). A fresh empty paragraph is inserted right
+// after the new node whenever there isn't already a real textblock there to
+// land in — either because it's now the doc's very last child, or because
+// the cursor was in an ALREADY-empty paragraph: `replaceSelectionWith`
+// doesn't preserve that paragraph as a split-off empty half (there's
+// nothing in it to split), it just consumes it outright, so without this
+// the caret would otherwise fall through into whatever unrelated content
+// used to follow it, silently prepending typed text there instead of
+// starting a fresh line.
+function insertLeafBlock(state: EditorState, dispatch: (tr: Transaction) => void, nodeType: NodeType): void {
+  const { $from, empty } = state.selection;
+  const wasAtEmptyParagraphCaret = empty && $from.parent.type === schema.nodes["paragraph"] && $from.parent.content.size === 0;
+  const node = nodeType.create();
+  const tr = state.tr.replaceSelectionWith(node, false);
+  let nodePos = -1;
+  tr.doc.descendants((n, pos) => {
+    if (nodePos !== -1) return false;
+    if (n === node) {
+      nodePos = pos;
+      return false;
+    }
+    return true;
+  });
+  if (nodePos !== -1) {
+    const afterPos = nodePos + node.nodeSize;
+    const nextSibling = tr.doc.nodeAt(afterPos);
+    if (wasAtEmptyParagraphCaret || !nextSibling?.isTextblock) tr.insert(afterPos, schema.nodes["paragraph"]!.create());
+    tr.setSelection(TextSelection.near(tr.doc.resolve(afterPos), 1));
+  }
+  dispatch(tr);
+}
+
+export function insertHorizontalRule(state: EditorState, dispatch: (tr: Transaction) => void): void {
+  insertLeafBlock(state, dispatch, schema.nodes["horizontal_rule"]!);
+}
+
+export function insertPageBreak(state: EditorState, dispatch: (tr: Transaction) => void): void {
+  insertLeafBlock(state, dispatch, schema.nodes["page_break"]!);
+}
+
 // --- Tables ---------------------------------------------------------------
 // Row/column add/delete rebuild the whole table node and replace it in one
 // transaction, rather than incremental step-based cell surgery — consistent
@@ -695,10 +776,19 @@ export function insertTable(state: EditorState, dispatch: (tr: Transaction) => v
   dispatch(tr);
 }
 
+/**
+ * Adds a fresh row of empty cells below the current one. Not span-aware: a
+ * rowspan cell whose span happens to cross the insertion point keeps its
+ * ORIGINAL rowspan number, which now reaches one row further down than it
+ * visually did before — a stated scope limit (real word processors instead
+ * grow the span to swallow the new row), rare enough in practice (it
+ * requires a merge AND then adding a row inside that exact span) not to be
+ * worth the extra bookkeeping here.
+ */
 export function addRowAfter(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
   const loc = findTableLocation(state);
   if (!loc) return false;
-  const colCount = loc.table.firstChild?.childCount ?? 0;
+  const colCount = computeTableGrid(loc.table).colCount;
   const cells: PMNode[] = [];
   for (let c = 0; c < colCount; c++) cells.push(buildEmptyCell());
   const rows: PMNode[] = [];
@@ -715,17 +805,34 @@ export function addRowAfter(state: EditorState, dispatch: (tr: Transaction) => v
   return true;
 }
 
+/**
+ * Adds a fresh empty cell to every row, right after whichever of that row's
+ * own real cells covers the current grid column (its own child-array
+ * position may differ from the literal grid column once an earlier cell in
+ * the row has colspan > 1 — see `computeTableGrid`). A row with no real
+ * cell reaching that column at all (fully covered by a rowspan from
+ * above) falls back to appending at its own end — defensive, not expected
+ * for a well-formed table.
+ */
 export function addColumnAfter(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
   const loc = findTableLocation(state);
   if (!loc) return false;
+  const grid = computeTableGrid(loc.table);
   const rows: PMNode[] = [];
-  loc.table.forEach((row) => {
+  loc.table.forEach((row, _offset, rowIndex) => {
+    const placements = grid.rows[rowIndex] ?? [];
     const cells: PMNode[] = [];
-    row.forEach((cell, _offset, i) => {
+    let inserted = false;
+    row.forEach((cell, _offset2, childIdx) => {
       cells.push(cell);
-      if (i === loc.colIndex) cells.push(buildEmptyCell());
+      const p = placements[childIdx];
+      if (p && loc.colIndex >= p.col && loc.colIndex < p.col + p.colspan) {
+        cells.push(buildEmptyCell());
+        inserted = true;
+      }
     });
-    rows.push(schema.nodes["table_row"]!.create(null, cells));
+    if (!inserted) cells.push(buildEmptyCell());
+    rows.push(schema.nodes["table_row"]!.create(row.attrs, cells));
   });
   // If the table has never been resized, colWidths stays null — layout.ts's
   // equal-split fallback picks up the new column count for free. If it HAS
@@ -750,14 +857,52 @@ export function deleteTable(state: EditorState, dispatch: (tr: Transaction) => v
   return true;
 }
 
-/** Deletes the table entirely if it's down to its last row. */
+/**
+ * Deletes the table entirely if it's down to its last row. Span-aware: a
+ * cell whose rowspan merely crosses OVER the deleted row (started earlier,
+ * ends later) has its rowspan reduced by 1 in place; a cell whose own node
+ * actually LIVES in the deleted row but reaches further down is relocated
+ * into the row right after it (also with rowspan - 1), spliced in at its
+ * correct grid column, so a merge spanning the deleted row survives it
+ * instead of silently losing whichever rows were below the deletion point.
+ */
 export function deleteRow(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
   const loc = findTableLocation(state);
   if (!loc) return false;
   if (loc.table.childCount <= 1) return deleteTable(state, dispatch);
+  const grid = computeTableGrid(loc.table);
+  const deletedIndex = loc.rowIndex;
+
+  const relocated: { col: number; cell: PMNode }[] = (grid.rows[deletedIndex] ?? [])
+    .filter((p) => p.rowspan > 1)
+    .map((p) => ({ col: p.col, cell: p.cell.type.create({ ...p.cell.attrs, rowspan: p.rowspan - 1 }, p.cell.content, p.cell.marks) }))
+    .sort((a, b) => a.col - b.col);
+
   const rows: PMNode[] = [];
-  loc.table.forEach((row, _offset, i) => {
-    if (i !== loc.rowIndex) rows.push(row);
+  loc.table.forEach((row, _offset, rowIndex) => {
+    if (rowIndex === deletedIndex) return;
+    const ownedHere = grid.rows[rowIndex] ?? [];
+    const cells: PMNode[] = [];
+    row.forEach((cell) => {
+      const p = ownedHere.find((pp) => pp.cell === cell);
+      const crossesDeleted = !!p && p.row < deletedIndex && p.row + p.rowspan - 1 >= deletedIndex;
+      cells.push(crossesDeleted ? cell.type.create({ ...cell.attrs, rowspan: p!.rowspan - 1 }, cell.content, cell.marks) : cell);
+    });
+    if (rowIndex === deletedIndex + 1) {
+      let offset = 0;
+      for (const { col, cell } of relocated) {
+        let insertAt = cells.length;
+        for (let i = 0; i < ownedHere.length; i++) {
+          if (ownedHere[i]!.col > col) {
+            insertAt = i;
+            break;
+          }
+        }
+        cells.splice(insertAt + offset, 0, cell);
+        offset++;
+      }
+    }
+    rows.push(schema.nodes["table_row"]!.create(row.attrs, cells));
   });
   const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
   const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
@@ -769,19 +914,36 @@ export function deleteRow(state: EditorState, dispatch: (tr: Transaction) => voi
   return true;
 }
 
-/** Deletes the table entirely if it's down to its last column. */
+/**
+ * Deletes the table entirely if it's down to its last column. Span-aware: a
+ * cell whose colspan merely crosses over the deleted column has its
+ * colspan reduced by 1 in place (matching real word processors — deleting
+ * one column of a merged cell shrinks it rather than deleting the whole
+ * merge); a cell that IS the deleted column (colspan 1) is dropped, same as
+ * the pre-merge behavior.
+ */
 export function deleteColumn(state: EditorState, dispatch: (tr: Transaction) => void): boolean {
   const loc = findTableLocation(state);
   if (!loc) return false;
-  const colCount = loc.table.firstChild?.childCount ?? 0;
+  const grid = computeTableGrid(loc.table);
+  const colCount = grid.colCount;
   if (colCount <= 1) return deleteTable(state, dispatch);
   const rows: PMNode[] = [];
-  loc.table.forEach((row) => {
+  loc.table.forEach((row, _offset, rowIndex) => {
+    const owning = placementAt(grid, rowIndex, loc.colIndex);
+    if (!owning || owning.row !== rowIndex) {
+      rows.push(row); // nothing owned by THIS row at that column — leave it untouched
+      return;
+    }
     const cells: PMNode[] = [];
-    row.forEach((cell, _offset, i) => {
-      if (i !== loc.colIndex) cells.push(cell);
+    row.forEach((cell) => {
+      if (cell !== owning.cell) {
+        cells.push(cell);
+      } else if (owning.colspan > 1) {
+        cells.push(cell.type.create({ ...cell.attrs, colspan: owning.colspan - 1 }, cell.content, cell.marks));
+      } // colspan === 1: this cell IS the deleted column — omitted entirely
     });
-    rows.push(schema.nodes["table_row"]!.create(null, cells));
+    rows.push(schema.nodes["table_row"]!.create(row.attrs, cells));
   });
   // See addColumnAfter — keep colWidths in sync (or leave it null) the same way.
   const existingColWidths = loc.table.attrs["colWidths"] as number[] | null;
@@ -790,6 +952,118 @@ export function deleteColumn(state: EditorState, dispatch: (tr: Transaction) => 
   const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
   const targetCol = Math.min(loc.colIndex, colCount - 2);
   tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, targetCol))));
+  dispatch(tr);
+  return true;
+}
+
+/**
+ * Merges every cell inside the current CellSelection's rectangle into one,
+ * keeping each cell's own paragraphs (in reading order) as the merged
+ * cell's content. Dispatch-optional (the moveToNextCell/liftListItem
+ * convention) so the context-menu/toolbar can dry-run "would this do
+ * anything" to decide whether to enable its own button. Refuses (returns
+ * false without dispatching) when the rectangle is just one cell, or when
+ * ANY cell it touches is already merged (colspan/rowspan > 1) — merging
+ * across an existing merge is a stated scope limit, since the resulting
+ * rectangle would need to grow to stay well-formed (what real word
+ * processors do automatically) rather than just union the two.
+ */
+export function mergeCells(state: EditorState, dispatch: ((tr: Transaction) => void) | undefined): boolean {
+  const { selection } = state;
+  if (!(selection instanceof CellSelection)) return false;
+  const { tablePos, minRow, maxRow, minCol, maxCol } = selection;
+  if (minRow === maxRow && minCol === maxCol) return false;
+  const table = state.doc.nodeAt(tablePos);
+  if (!table || table.type !== schema.nodes["table"]) return false;
+  const grid = computeTableGrid(table);
+
+  const cellsToMerge: GridCellPlacement[] = [];
+  for (const placements of grid.rows) {
+    for (const p of placements) {
+      const intersects = p.row <= maxRow && p.row + p.rowspan - 1 >= minRow && p.col <= maxCol && p.col + p.colspan - 1 >= minCol;
+      if (!intersects) continue;
+      if (p.colspan !== 1 || p.rowspan !== 1) return false;
+      cellsToMerge.push(p);
+    }
+  }
+  if (cellsToMerge.length < 2) return false;
+  if (!dispatch) return true;
+
+  cellsToMerge.sort((a, b) => a.row - b.row || a.col - b.col);
+  const mergedContent: PMNode[] = [];
+  for (const p of cellsToMerge) p.cell.forEach((para) => mergedContent.push(para));
+  const anchor = cellsToMerge.find((p) => p.row === minRow && p.col === minCol)!;
+  const mergedCell = anchor.cell.type.create({ ...anchor.cell.attrs, colspan: maxCol - minCol + 1, rowspan: maxRow - minRow + 1 }, mergedContent);
+
+  const rows: PMNode[] = [];
+  grid.rows.forEach((placements, rowIndex) => {
+    const cells: PMNode[] = [];
+    for (const p of placements) {
+      if (p === anchor) cells.push(mergedCell);
+      else if (!cellsToMerge.includes(p)) cells.push(p.cell);
+      // else: absorbed into the merged cell, dropped.
+    }
+    rows.push(schema.nodes["table_row"]!.create(table.child(rowIndex).attrs, cells));
+  });
+  const newTable = schema.nodes["table"]!.create(table.attrs, rows);
+  const tr = state.tr.replaceWith(tablePos, tablePos + table.nodeSize, newTable);
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(tablePos, newTable, minRow, minCol))));
+  dispatch(tr);
+  return true;
+}
+
+/**
+ * Splits the cell at the current selection back into 1x1 cells covering
+ * its original span — all of its content stays in the top-left (original)
+ * cell, every other freed grid slot gets a fresh empty cell (the standard
+ * "don't try to guess how to redistribute content" convention, matching
+ * Word's own default). Dispatch-optional, mirrors `mergeCells`.
+ */
+export function splitCell(state: EditorState, dispatch: ((tr: Transaction) => void) | undefined): boolean {
+  if (state.selection instanceof CellSelection) return false; // targets a single cell, not a rectangle
+  const loc = findTableLocation(state);
+  if (!loc) return false;
+  const colspan = loc.cell.attrs["colspan"] as number;
+  const rowspan = loc.cell.attrs["rowspan"] as number;
+  if (colspan === 1 && rowspan === 1) return false;
+  if (!dispatch) return true;
+
+  const grid = computeTableGrid(loc.table);
+  const shrunkCell = loc.cell.type.create({ ...loc.cell.attrs, colspan: 1, rowspan: 1 }, loc.cell.content, loc.cell.marks);
+
+  const rows: PMNode[] = [];
+  loc.table.forEach((row, _offset, rowIndex) => {
+    const inSpan = rowIndex >= loc.rowIndex && rowIndex < loc.rowIndex + rowspan;
+    const isOwnRow = rowIndex === loc.rowIndex;
+    const cells: PMNode[] = [];
+    row.forEach((cell) => {
+      if (cell !== loc.cell) {
+        cells.push(cell);
+        return;
+      }
+      cells.push(shrunkCell);
+      for (let i = 1; i < colspan; i++) cells.push(buildEmptyCell());
+    });
+    if (inSpan && !isOwnRow) {
+      // A row previously covered by this cell's rowspan, with no node of
+      // its own there — splice `colspan` fresh empty cells in at the right
+      // grid position (right before whichever real cell in this row starts
+      // at a later column, or at the end if none do).
+      const placements = grid.rows[rowIndex] ?? [];
+      let insertAt = cells.length;
+      for (let i = 0; i < placements.length; i++) {
+        if (placements[i]!.col > loc.colIndex) {
+          insertAt = i;
+          break;
+        }
+      }
+      cells.splice(insertAt, 0, ...Array.from({ length: colspan }, () => buildEmptyCell()));
+    }
+    rows.push(schema.nodes["table_row"]!.create(row.attrs, cells));
+  });
+  const newTable = schema.nodes["table"]!.create(loc.table.attrs, rows);
+  const tr = state.tr.replaceWith(loc.tablePos, loc.tablePos + loc.table.nodeSize, newTable);
+  tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(loc.tablePos, newTable, loc.rowIndex, loc.colIndex))));
   dispatch(tr);
   return true;
 }
@@ -839,14 +1113,17 @@ export function setCellSelection(
 export function tableSizeAt(state: EditorState): { rows: number; cols: number } | null {
   const loc = findTableLocation(state);
   if (!loc) return null;
-  return { rows: loc.table.childCount, cols: loc.table.firstChild?.childCount ?? 0 };
+  return { rows: loc.table.childCount, cols: computeTableGrid(loc.table).colCount };
 }
 
 /**
  * Moves the selection to the next/previous cell in row-major order — Tab
- * inside a table. Returns false at the very first/last cell for the given
- * direction (no wraparound). `dispatch` is optional, matching
- * prosemirror-commands' own `Command` convention (as used by
+ * inside a table. Walks the table's real cells (via `computeTableGrid`,
+ * flattened row-major) rather than raw grid slots, so a merged cell's own
+ * covered slots are skipped — Tab always lands on a distinct cell, never
+ * revisits the same merged cell twice. Returns false at the very first/last
+ * cell for the given direction (no wraparound). `dispatch` is optional,
+ * matching prosemirror-commands' own `Command` convention (as used by
  * sinkListItem/liftListItem) — omitting it makes this a pure dry-run query,
  * which is what lets input.ts's Tab handling check "is this applicable
  * here" before deciding to preventDefault, without a real dispatch as a
@@ -855,13 +1132,15 @@ export function tableSizeAt(state: EditorState): { rows: number; cols: number } 
 export function moveToNextCell(state: EditorState, dispatch: ((tr: Transaction) => void) | undefined, dir: 1 | -1): boolean {
   const loc = findTableLocation(state);
   if (!loc) return false;
-  const colCount = loc.table.firstChild?.childCount ?? 0;
-  const flatIndex = loc.rowIndex * colCount + loc.colIndex + dir;
-  if (flatIndex < 0 || flatIndex >= loc.table.childCount * colCount) return false;
+  const grid = computeTableGrid(loc.table);
+  const flat: GridCellPlacement[] = grid.rows.flat();
+  const currentIndex = flat.findIndex((p) => p.row === loc.rowIndex && p.col === loc.colIndex);
+  if (currentIndex === -1) return false;
+  const targetIndex = currentIndex + dir;
+  if (targetIndex < 0 || targetIndex >= flat.length) return false;
   if (!dispatch) return true;
-  const targetRow = Math.floor(flatIndex / colCount);
-  const targetCol = flatIndex % colCount;
-  dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(posInCell(loc.tablePos, loc.table, targetRow, targetCol)))));
+  const target = flat[targetIndex]!;
+  dispatch(state.tr.setSelection(TextSelection.near(state.doc.resolve(posInCell(loc.tablePos, loc.table, target.row, target.col)))));
   return true;
 }
 

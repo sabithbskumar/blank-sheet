@@ -29,12 +29,15 @@ import {
   fontSizeAt,
   footerTextAt,
   headingLevelAt,
+  insertHorizontalRule,
+  insertPageBreak,
   insertTable,
   isInTable,
   isListActive,
   isMarkActive,
   lineHeightAt,
   marginAt,
+  mergeCells,
   orientationAt,
   pageSizeAt,
   paragraphRangeAt,
@@ -50,6 +53,7 @@ import {
   setOrientation,
   setPageSize,
   setSelectionAt,
+  splitCell,
   toggleHeading,
   toggleList,
   toggleMark,
@@ -105,6 +109,8 @@ const alignBtns: [AlignValue, HTMLButtonElement][] = [
   ["justify", document.getElementById("alignJustifyBtn") as HTMLButtonElement],
 ];
 const insertTableBtn = document.getElementById("insertTableBtn") as HTMLButtonElement;
+const insertHrBtn = document.getElementById("insertHrBtn") as HTMLButtonElement;
+const insertPageBreakBtn = document.getElementById("insertPageBreakBtn") as HTMLButtonElement;
 const addRowBtn = document.getElementById("addRowBtn") as HTMLButtonElement;
 const addColumnBtn = document.getElementById("addColumnBtn") as HTMLButtonElement;
 const deleteRowBtn = document.getElementById("deleteRowBtn") as HTMLButtonElement;
@@ -123,7 +129,9 @@ const ctxAddColumnBtn = document.getElementById("ctxAddColumnBtn") as HTMLButton
 const ctxDeleteRowBtn = document.getElementById("ctxDeleteRowBtn") as HTMLButtonElement;
 const ctxDeleteColumnBtn = document.getElementById("ctxDeleteColumnBtn") as HTMLButtonElement;
 const ctxDeleteTableBtn = document.getElementById("ctxDeleteTableBtn") as HTMLButtonElement;
-const ctxTableBtns = [ctxAddRowBtn, ctxAddColumnBtn, ctxDeleteRowBtn, ctxDeleteColumnBtn, ctxDeleteTableBtn];
+const ctxMergeCellsBtn = document.getElementById("ctxMergeCellsBtn") as HTMLButtonElement;
+const ctxSplitCellBtn = document.getElementById("ctxSplitCellBtn") as HTMLButtonElement;
+const ctxTableBtns = [ctxAddRowBtn, ctxAddColumnBtn, ctxDeleteRowBtn, ctxDeleteColumnBtn, ctxDeleteTableBtn, ctxMergeCellsBtn, ctxSplitCellBtn];
 const pageSettingsBtn = document.getElementById("pageSettingsBtn") as HTMLButtonElement;
 const pageSettingsPanelEl = document.getElementById("pageSettingsPanel") as HTMLDivElement;
 const pageSettingsCloseBtn = document.getElementById("pageSettingsCloseBtn") as HTMLButtonElement;
@@ -709,6 +717,14 @@ async function main(): Promise<void> {
     controller.focus();
     insertTable(editorState, dispatch);
   };
+  insertHrBtn.onclick = () => {
+    controller.focus();
+    insertHorizontalRule(editorState, dispatch);
+  };
+  insertPageBreakBtn.onclick = () => {
+    controller.focus();
+    insertPageBreak(editorState, dispatch);
+  };
   addRowBtn.onclick = () => {
     controller.focus();
     addRowAfter(editorState, dispatch);
@@ -865,6 +881,12 @@ async function main(): Promise<void> {
     const inTable = isInTable(editorState);
     ctxTableSep.style.display = inTable ? "" : "none";
     for (const btn of ctxTableBtns) btn.style.display = inTable ? "" : "none";
+    // Merge/Split additionally gray out (rather than hide) when the current
+    // selection doesn't make them applicable — a single cell selected,
+    // or a cell that isn't already merged — the same dry-run convention
+    // (dispatch omitted) moveToNextCell's own Tab-applicability check uses.
+    ctxMergeCellsBtn.disabled = !mergeCells(editorState, undefined);
+    ctxSplitCellBtn.disabled = !splitCell(editorState, undefined);
 
     contextMenuEl.style.display = "block";
     // Measure after making it visible (a hidden element has a zero-size
@@ -958,6 +980,8 @@ async function main(): Promise<void> {
   ctxDeleteRowBtn.onclick = () => ctxAction(() => deleteRow(editorState, dispatch));
   ctxDeleteColumnBtn.onclick = () => ctxAction(() => deleteColumn(editorState, dispatch));
   ctxDeleteTableBtn.onclick = () => ctxAction(() => deleteTable(editorState, dispatch));
+  ctxMergeCellsBtn.onclick = () => ctxAction(() => mergeCells(editorState, dispatch));
+  ctxSplitCellBtn.onclick = () => ctxAction(() => splitCell(editorState, dispatch));
 
   cancelBtn.onclick = () => {
     activeAbortController?.abort();

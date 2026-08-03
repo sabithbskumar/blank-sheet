@@ -56,7 +56,6 @@ export const schema = new Schema({
         align: { default: "left", validate: "string" },
       },
     },
-    // Minimal table support: no rectangular multi-cell selection.
     // table_cell's content is "paragraph+" (not just "paragraph") so Enter
     // inside a cell can add a line within it via the ordinary generic
     // splitParagraph fallback in input.ts, the same way list_item's tail
@@ -70,8 +69,23 @@ export const schema = new Schema({
     // total content width. Resizing only ever trades width between two
     // adjacent columns, so that sum never needs to change after the fact.
     table: { content: "table_row+", group: "block", attrs: { colWidths: { default: null } } },
-    table_row: { content: "table_cell+" },
-    table_cell: { content: "paragraph+", defining: true },
+    // "table_cell*" (not "table_cell+"): a row can end up with ZERO real
+    // cells of its own once every one of its grid columns is covered by a
+    // rowspan cell that started in an earlier row — the same shape a plain
+    // HTML `<tr>` allows. `computeTableGrid` (tableUtil.ts / doc-core's
+    // layout.ts) is what reconstructs each row's actual grid columns from
+    // this, skipping positions covered by an earlier row's rowspan.
+    table_row: { content: "table_cell*" },
+    // `colspan`/`rowspan` (both default 1) are how a merged cell claims more
+    // than one grid slot — see the mergeCells/splitCell commands in state.ts
+    // and computeTableGrid in tableUtil.ts for how they're interpreted.
+    table_cell: { content: "paragraph+", defining: true, attrs: { colspan: { default: 1 }, rowspan: { default: 1 } } },
+    // Leaf block nodes (no `content` spec — schema-empty, so ProseMirror
+    // treats them as atoms automatically). Both are "dead ends" for a
+    // cursor the same way `table` is, so `ensureTrailingParagraphAfterTable`
+    // in state.ts covers them too — see its own comment.
+    horizontal_rule: { group: "block" },
+    page_break: { group: "block" },
     text: {},
   },
   marks: {

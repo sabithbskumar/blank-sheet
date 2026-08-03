@@ -9,6 +9,7 @@ import { posInCell } from "./tableUtil.js";
 import {
   deleteBackward,
   deleteForward,
+  insertPageBreak,
   insertText,
   mergeNextListItemForward,
   moveHorizontal,
@@ -157,6 +158,12 @@ export function setupInput(
     if (mod && e.key.toLowerCase() === "a") {
       e.preventDefault();
       dispatch(selectAll(state));
+      return;
+    }
+    // Ctrl/Cmd+Enter mirrors Word/Google Docs' manual-page-break shortcut.
+    if (mod && e.key === "Enter") {
+      e.preventDefault();
+      insertPageBreak(state, dispatch);
       return;
     }
 

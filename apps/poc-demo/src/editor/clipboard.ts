@@ -88,6 +88,14 @@ export function serializeSliceToHtml(slice: Slice): string {
     } else if (node.type === schema.nodes["bullet_list"] || node.type === schema.nodes["ordered_list"]) {
       flushInline();
       paragraphs.push(serializeList(node));
+    } else if (node.type === schema.nodes["horizontal_rule"]) {
+      flushInline();
+      paragraphs.push("<hr>");
+    } else if (node.type === schema.nodes["page_break"]) {
+      flushInline();
+      // The standard CSS print convention for a forced page break — also
+      // what `walkHtml` below recognizes on the way back in.
+      paragraphs.push('<div style="page-break-before:always"></div>');
     }
   });
   flushInline();
@@ -130,7 +138,10 @@ function serializeTableCell(cell: PMNode): string {
     });
     inner += `<p>${paraInner}</p>`;
   });
-  return `<td>${inner}</td>`;
+  const colspan = cell.attrs["colspan"] as number;
+  const rowspan = cell.attrs["rowspan"] as number;
+  const attrs = `${colspan > 1 ? ` colspan="${colspan}"` : ""}${rowspan > 1 ? ` rowspan="${rowspan}"` : ""}`;
+  return `<td${attrs}>${inner}</td>`;
 }
 
 function serializeTable(table: PMNode): string {
@@ -291,7 +302,15 @@ function parseFontFamilyId(el: Element): string | null {
 type HtmlBlock =
   | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number }
   | { kind: "table"; el: Element }
-  | { kind: "list"; el: Element };
+  | { kind: "list"; el: Element }
+  | { kind: "hr" }
+  | { kind: "pagebreak" };
+
+/** Matches the `page-break-before:always`/`page-break-after:always` convention `serializeSliceToHtml` writes for a page_break node — also what Word/Google Docs' own HTML export uses, so a page break copied from either survives a paste into this app too. */
+function isPageBreakElement(el: Element): boolean {
+  const style = el.getAttribute("style");
+  return !!style && /page-break-(before|after)\s*:\s*always/i.test(style);
+}
 
 /**
  * Walks a detached (never-attached-to-the-page) parsed HTML document into a
@@ -347,6 +366,18 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (el.tagName === "TABLE") {
       breakParagraph();
       blocks.push({ kind: "table", el });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      return;
+    }
+    if (el.tagName === "HR") {
+      breakParagraph();
+      blocks.push({ kind: "hr" });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      return;
+    }
+    if (isPageBreakElement(el)) {
+      breakParagraph();
+      blocks.push({ kind: "pagebreak" });
       blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
       return;
     }
@@ -407,13 +438,32 @@ function walkHtml(root: Node): HtmlBlock[] {
 }
 
 /** A cell's content is parsed the same way as top-level HTML, minus any (unsupported) nested table — table_cell's content model is "paragraph+" only. */
+/** Reads a `<td>`/`<th>`'s own `colspan`/`rowspan` HTML attributes, clamped to >= 1 — an invalid/missing/non-numeric value (or a foreign page's `colspan="0"`, technically valid HTML but meaningless to our grid model) falls back to 1 rather than producing a zero-or-negative span. */
+function parseSpanAttr(el: Element, name: string): number {
+  const raw = Number(el.getAttribute(name));
+  return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 1;
+}
+
 function parseTableCell(cellEl: Element): PMNode {
   const paragraphBlocks = walkHtml(cellEl).filter((b): b is Extract<HtmlBlock, { kind: "paragraph" }> => b.kind === "paragraph" && b.runs.length > 0);
   const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs)) : [schema.node("paragraph")];
-  return schema.node("table_cell", null, content);
+  const colspan = parseSpanAttr(cellEl, "colspan");
+  const rowspan = parseSpanAttr(cellEl, "rowspan");
+  return schema.node("table_cell", { colspan, rowspan }, content);
 }
 
-/** No colspan/rowspan/thead-vs-tbody handling — foreign tables using them degrade to a ragged (but non-crashing) grid, which is out of scope for this pass. */
+/**
+ * `colspan`/`rowspan` round-trip through the standard HTML attributes (see
+ * `serializeTableCell`/`parseTableCell`) — including from a FOREIGN table
+ * (Word/Google Docs/a plain web page's own "Copy"), not just our own,
+ * since colspan/rowspan there means the same thing. No thead-vs-tbody
+ * sectioning awareness (`querySelectorAll("tr")` already finds every row
+ * regardless of which section it's nested in, so this only matters for
+ * exotic layouts like a `<tfoot>` meant to render separately) and no
+ * malformed-grid repair (a foreign table whose declared spans don't sum
+ * consistently row-to-row degrades to whatever `computeTableGrid`'s own
+ * defensive MAX-based colCount produces, not a crash).
+ */
 function parseTableElement(tableEl: Element): PMNode | null {
   const rowEls = Array.from(tableEl.querySelectorAll("tr"));
   if (rowEls.length === 0) return null;
@@ -514,6 +564,8 @@ export function parseHtmlToSlice(html: string): Slice | null {
     .map((b) => {
       if (b.kind === "table") return parseTableElement(b.el);
       if (b.kind === "list") return parseListElement(b.el);
+      if (b.kind === "hr") return schema.node("horizontal_rule");
+      if (b.kind === "pagebreak") return schema.node("page_break");
       return runsToBlockNode(b.runs, b.headingLevel);
     })
     .filter((n): n is PMNode => n !== null);
