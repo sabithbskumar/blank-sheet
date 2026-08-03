@@ -188,6 +188,61 @@
         margin-top: 12px;
         text-align: right;
       }
+      #tocSidebar {
+        display: none;
+        position: fixed;
+        top: 64px;
+        left: 24px;
+        bottom: 24px;
+        width: 240px;
+        background: white;
+        border: 1px solid #ccc;
+        border-radius: 4px;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.2);
+        z-index: 900;
+        font-size: 13px;
+        overflow-y: auto;
+        padding-bottom: 8px;
+      }
+      #tocSidebar .toc-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 10px 12px 8px;
+        font-weight: 600;
+        border-bottom: 1px solid #eee;
+        margin-bottom: 4px;
+        position: sticky;
+        top: 0;
+        background: white;
+      }
+      #tocSidebar .toc-header button {
+        padding: 0 6px;
+      }
+      #tocEmpty {
+        padding: 4px 12px;
+        color: #777;
+      }
+      .toc-entry {
+        display: block;
+        width: 100%;
+        text-align: left;
+        background: none;
+        border: none;
+        padding: 4px 12px;
+        cursor: pointer;
+        font: inherit;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .toc-entry:hover {
+        background: #f0f4ff;
+      }
+      .toc-entry.active {
+        background: #e0e9ff;
+        font-weight: 600;
+      }
       #findBar {
         display: none;
         position: fixed;
@@ -301,6 +356,7 @@
       <button id="deleteColumnBtn" title="Delete current column">-Col</button>
       <button id="deleteTableBtn" title="Delete table">Delete Table</button>
       <button id="pageSettingsBtn" title="Page settings">Page Setup</button>
+      <button id="tocBtn" title="Table of contents (document outline)">Outline</button>
       <button id="findBtn" title="Find & Replace (Ctrl+F)">Find</button>
       <button id="saveBtn" data-recorder-skip title="Save the document to a .json file">Save</button>
       <button id="openBtn" data-recorder-skip title="Open a document previously saved with Save">Open</button>
@@ -363,6 +419,13 @@
       <div class="panel-footer">
         <button id="pageSettingsCloseBtn">Done</button>
       </div>
+    </div>
+    <div id="tocSidebar">
+      <div class="toc-header">
+        <span>Contents</span>
+        <button id="tocCloseBtn" title="Close">&times;</button>
+      </div>
+      <div id="tocList"></div>
     </div>
     <div id="findBar">
       <input type="text" id="findInput" placeholder="Find" />

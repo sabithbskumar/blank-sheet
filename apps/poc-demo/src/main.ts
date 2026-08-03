@@ -63,6 +63,7 @@ import {
 } from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
 import { findMatches, type TextMatch } from "./editor/find.js";
+import { buildToc } from "./editor/toc.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
@@ -144,6 +145,16 @@ const marginLeftInputEl = document.getElementById("marginLeftInput") as HTMLInpu
 const footerTextInputEl = document.getElementById("footerTextInput") as HTMLInputElement;
 const findBtn = document.getElementById("findBtn") as HTMLButtonElement;
 const findBarEl = document.getElementById("findBar") as HTMLDivElement;
+const tocBtn = document.getElementById("tocBtn") as HTMLButtonElement;
+const tocSidebarEl = document.getElementById("tocSidebar") as HTMLDivElement;
+const tocCloseBtn = document.getElementById("tocCloseBtn") as HTMLButtonElement;
+const tocListEl = document.getElementById("tocList") as HTMLDivElement;
+// The CSS stylesheet is what actually hides it initially (`#tocSidebar {
+// display: none }` in index.html) — `.style.display` (inline) starts out
+// as "" until first set here, not "none", which would otherwise fool both
+// render()'s visibility gate and the toggle logic below on their very
+// first read.
+tocSidebarEl.style.display = "none";
 const findInputEl = document.getElementById("findInput") as HTMLInputElement;
 const findCountEl = document.getElementById("findCount") as HTMLSpanElement;
 const findPrevBtn = document.getElementById("findPrevBtn") as HTMLButtonElement;
@@ -313,6 +324,12 @@ function render(): void {
   updateFindUI();
   overlay.render(caret, selections);
 
+  // Same "only while visible" gating as the find bar above — the outline
+  // must stay in sync with live edits (a heading's text changing, a new
+  // heading appearing) whenever the sidebar is open, but there's no reason
+  // to rebuild it on every keystroke while it's hidden.
+  if (tocSidebarEl.style.display !== "none") renderTocList();
+
   boldBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strong));
   italicBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.em));
   underlineBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.underline));
@@ -371,6 +388,62 @@ function goToMatch(index: number): void {
   currentMatchIndex = ((index % searchMatches.length) + searchMatches.length) % searchMatches.length;
   const m = searchMatches[currentMatchIndex]!;
   dispatch(setSelectionAt(editorState, m.from, m.to), { scrollCaret: true });
+}
+
+/** Opens the outline sidebar and immediately builds its content — it was hidden (and thus skipped) by render()'s own gating up to this point, so nothing has populated #tocList yet. */
+function openTocSidebar(): void {
+  tocSidebarEl.style.display = "block";
+  renderTocList();
+}
+function closeTocSidebar(): void {
+  tocSidebarEl.style.display = "none";
+}
+
+/**
+ * Rebuilds the outline sidebar's heading list from the current document —
+ * called by render() whenever the sidebar is visible, so it tracks live
+ * edits (a heading's text changing, a new one appearing) the same way the
+ * find bar's own match list does. The "active" entry is the closest
+ * heading at or before the caret, the same "nearest preceding" convention
+ * word processors use for outline highlighting; entries are always in
+ * document order (headings are top-level-only by convention, and
+ * `buildToc` walks in document order regardless), so a single forward scan
+ * suffices.
+ */
+function renderTocList(): void {
+  const entries = buildToc(editorState.doc);
+  tocListEl.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.id = "tocEmpty";
+    empty.textContent = "No headings yet — use H1–H6 to add some.";
+    tocListEl.appendChild(empty);
+    return;
+  }
+  const headPos = editorState.selection.head;
+  let activeIndex = -1;
+  for (let i = 0; i < entries.length; i++) {
+    if (entries[i]!.pos <= headPos) activeIndex = i;
+    else break;
+  }
+  entries.forEach((entry, i) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = i === activeIndex ? "toc-entry active" : "toc-entry";
+    btn.style.paddingLeft = `${12 + (entry.level - 1) * 14}px`;
+    const label = entry.text.trim() || "(untitled heading)";
+    btn.textContent = label;
+    btn.title = label;
+    // editorController (not a local `controller`) since this runs from a
+    // dynamically-built button, not from main()'s own setup scope — see
+    // dispatch()'s identical use of the optional-chained module variable.
+    btn.onclick = () => {
+      const pos = entry.pos + 1; // heading's own position -> its content start, same convention findMatches uses
+      dispatch(setSelectionAt(editorState, pos, pos), { scrollCaret: true });
+      editorController?.focus();
+    };
+    tocListEl.appendChild(btn);
+  });
 }
 
 interface PageRelativePoint {
@@ -490,6 +563,12 @@ async function main(): Promise<void> {
   attachRecorderListeners(document.getElementById("toolbar")!);
   attachRecorderListeners(pageSettingsPanelEl);
   attachRecorderListeners(findBarEl);
+  // Only tocCloseBtn actually has an id here (recordClick's own `if
+  // (target.id)` guard) — the dynamically-built heading entries in
+  // #tocList are id-less on purpose, since their effect (a selection
+  // transaction) is already captured by dispatch()'s own recordTransaction
+  // regardless of what triggered it, the same reasoning goToMatch relies on.
+  attachRecorderListeners(tocSidebarEl);
 
   boldBtn.onclick = () => {
     controller.focus();
@@ -664,6 +743,18 @@ async function main(): Promise<void> {
   }
   findBtn.onclick = () => openFindBar();
   findCloseBtn.onclick = () => closeFindBar();
+  // Toggles, unlike find/page-settings (always-open-to-a-fresh-state) — an
+  // outline sidebar is meant to stay open alongside ongoing editing, so
+  // there's no outside-click auto-close here either.
+  tocBtn.onclick = () => {
+    if (tocSidebarEl.style.display === "none") openTocSidebar();
+    else closeTocSidebar();
+    controller.focus();
+  };
+  tocCloseBtn.onclick = () => {
+    closeTocSidebar();
+    controller.focus();
+  };
   findPrevBtn.onclick = () => goToMatch(currentMatchIndex - 1);
   findNextBtn.onclick = () => goToMatch(currentMatchIndex + 1);
   findInputEl.addEventListener("input", () => {
