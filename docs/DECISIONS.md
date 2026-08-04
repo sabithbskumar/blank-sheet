@@ -433,7 +433,492 @@ editor convention (Google Docs, Word, and most ProseMirror-based table
 implementations all maintain the same invariant) and needed no changes to
 any individual table command.
 
-## 5. Testing conventions
+## 5. Rich text formatting: size, color, family, decorations, alignment
+
+**Per-selection marks, matching Bold/Italic's shape.** Font size, color,
+and family each shipped as a new mark (`fontSize`/`color`/`fontFamily`)
+using the exact same generic `toggleMark`/`isMarkActive`/direct-set
+machinery Bold/Italic already established — the real work each time was in
+`doc-core`, not the mark plumbing itself:
+
+- **Font size** required the layout engine to stop assuming one font size
+  per whole paragraph/heading block. `StyleRun`/`ParagraphGlyph`/
+  `LineGlyph`/`CachedSubRun` all gained a resolved-size-per-run field, and
+  a new `lineMetricsFor` widens a rendered *line* to fit its tallest run
+  (shared baseline, taller line box) instead of using the block's flat
+  nominal size — the same way a bigger inline element grows a CSS line
+  box. `emitParagraph` and `emitOversizedRow` (table cells) both go
+  through this, so mixed sizes work identically in body text and table
+  cells with no per-callsite special-casing.
+- **Color** turned out to need zero renderer changes: both renderers and
+  `pageScheduler`'s repaint-diff already read a generic per-run
+  `color: RGBA` field (previously always fed the uniform body color) — the
+  mark was just wiring a real per-run source into a field that already
+  existed end-to-end through the pipeline.
+- **Font family** made `layoutDocument` accept an optional
+  family-id→`FontSet` map; each style run resolves its own set via the
+  mark, falling back to the document's default family. This replaced an
+  earlier, cruder control that reloaded the *whole document's* font live —
+  once family became a real per-selection mark, all font sets load eagerly
+  up front so any mix renders immediately.
+- **Underline/strike** don't affect font selection, so their state had to
+  be threaded by hand through every stage of the shaping pipeline (unlike
+  bold/italic, which just pick a different `LoadedFont` and are otherwise
+  invisible to `doc-core`) purely so the renderer knows which runs get a
+  decoration line — verified with a canvas/PDF diff-check test on the
+  decoration lines themselves, not just glyph text, since a wrong offset/
+  thickness ratio wouldn't show up in a text-content assertion at all.
+- **Alignment** (`align` attr, not a mark — every paragraph always has
+  *some* alignment, unlike bold which can be simply absent) needed
+  `align` added to the paragraph layout cache key alongside depth/width,
+  since justify redistributes inter-word spacing into cached glyph x
+  positions rather than being a pure per-render offset. A real bug
+  surfaced later: a wrapped line's own last glyph is often a trailing
+  space (UAX #14 break positions mark the *start* of the next word, not
+  the end of the current one), and `applyJustify` was stretching to that
+  space's own right edge — visually, justified text's last visible word
+  fell one space-width short of the margin. Fixed by finding the line's
+  last *non-space* glyph as the stretch target, while the trailing space
+  still receives the final cumulative shift so downstream position
+  metrics stay consistent.
+
+## 6. Clipboard and list round-trip fidelity
+
+A cluster of real data-loss bugs, each found by actually copying and
+pasting real content rather than only testing typed-in-app text:
+
+- `serializeSliceToHtml` had no case for `bullet_list`/`ordered_list` at
+  all — copying a list produced no HTML for it (silent loss on copy), and
+  `walkHtml` had no `<ul>`/`<ol>`/`<li>` parsing, so pasted list markup
+  (ours or foreign) degraded to flat paragraphs.
+- Once list HTML existed, the right-click Paste path was still
+  `navigator.clipboard.readText()`-only (a decision made before list
+  copy/paste existed) — a 2-item list round-tripped as 3 paragraphs
+  ("ITEMONE", "", "ITEMTWO") because the *plain-text* payload joins list
+  items with a blank line. Fixed by reading the OS clipboard's
+  `text/html` entry first via `navigator.clipboard.read()`, falling back
+  to `readText()` only when no HTML entry exists.
+- `doc.slice()` strips a node's own wrapper whenever a selection boundary
+  sits exactly at that node's content edge (the same mechanism that
+  already produces bare inline text with no `<p>` for a selection
+  confined to one paragraph) — Ctrl+A on a document that's nothing but one
+  list hit exactly that, producing bare `list_item` nodes at the slice's
+  top level with no `ordered_list`/`bullet_list` wrapper, which the
+  serializer had no case for and silently dropped (clipboard ended up
+  `text/plain` only, and a real paste fell back to the flattening
+  plain-text path). Fixed by re-wrapping a fully-bare `list_item` run
+  using the list type resolved from the original selection's position.
+- Fixing that exposed a second bug in the *paste* direction: `walkHtml`
+  always pre-seeds its block accumulator with one empty-paragraph
+  placeholder (so text has somewhere to land before the first real
+  paragraph break), but kept it unconditionally even when the very first
+  real content was a `<table>`/`<ul>`/`<ol>` that never touches it —
+  every list-first paste got a stray leading blank paragraph. Fixed by
+  only keeping the placeholder when it's the *sole* block collected.
+  `parseHtmlToSlice` also always marked both ends of a parsed slice
+  mergeable (open, depth 1), which makes sense for a paragraph boundary
+  but not a self-contained table/list boundary — narrowed to paragraph
+  (and later, heading) only. Also switched `selectAll` from a hardcoded
+  `TextSelection(1, size-1)` to `AllSelection`, matching
+  `prosemirror-commands`' own `selectAll`: the hardcoded positions assume
+  the doc's first/last block is a textblock, which is exactly wrong once
+  it's a structural node like a list or table instead — the same defect
+  behind the previous bug.
+- `walkHtml` had no heading handling at all, so pasting from a web page,
+  Word, or anywhere outside this app flattened every `<h1>`–`<h6>` into a
+  plain paragraph. `parseFontSizePt` also only recognized this app's own
+  `font-size:Npt` serialization, not the `px` values an ordinary webpage's
+  "Copy" almost always carries — both silently lost data on external
+  paste. Fixing heading parsing exposed a *third*, previously-dead-code
+  bug: `isMergeableBoundary` treated `heading` as mergeable alongside
+  `paragraph`, letting a pasted heading's text get silently absorbed into
+  surrounding text instead of becoming its own block — unreachable before
+  since `walkHtml` never produced a heading node to exercise that path.
+
+## 7. Document-level features
+
+**Page settings** (size/orientation/margins/footer) live on the `doc`
+node's own attrs, not app-global state, so they get undo/redo and the
+debug-JSON round-trip for free — the same convention every other
+document-level feature since has followed, and explicitly *not* the
+pattern zoom uses (zoom is genuinely session/view state, not document
+content). The footer needed a new `FooterGlyphRunItem` `DisplayItem`
+variant, deliberately distinct from `GlyphRunItem` rather than reusing it
+with sentinel doc positions — `hitTest.ts`/`caretGeometry.ts` both filter
+strictly on `type === "glyphs"`, so a footer run is structurally incapable
+of leaking into hit-testing or caret placement. It's emitted in a second
+pass once `pages.length` (needed for the `{pages}` token) is actually
+known, and lives inside the existing bottom margin whenever the margin is
+generous enough to hold it, so enabling a footer on an already-72pt-margin
+document reflows nothing. `pageScheduler`'s repaint-diff needed a real
+(not no-op, as first assumed) update: reusing "glyphs" would have gotten
+dirty-checking for free via the existing comparator, but the distinct type
+needs its own `footerRunsEqual` check, or a footer-only text change would
+silently be skipped.
+
+**Find & replace**, **Save/Open** (`.json` round-trip via
+`createStateFromJSON`, the same constructor the debug recorder-replay hook
+already used), and **Export HTML** (reusing the exact
+`serializeSliceToHtml`/`rewrapBareListItems` pipeline copy/paste already
+relies on, just wrapped in a standalone `<html>`/`<body>` shell) are each
+thin layers over machinery that already existed by the time they shipped —
+none needed new `doc-core` work.
+
+**Table of contents / outline sidebar** (`editor/toc.ts`'s `buildToc`,
+independent of rendering) mirrors the find bar's own fixed-panel UI
+pattern and "only recompute while visible" gating. A bug shipped and was
+fixed same-day: clicking an entry moved the selection but never scrolled,
+because `dispatch()` (which performs the scroll) ran *before*
+`editorController.focus()` — the caret element only attaches to the DOM
+once the textarea's own focus listener flips `overlay.focused` to true, so
+`scrollCaretIntoView()` was a no-op on the triggering click. Fixed by
+focusing before dispatching.
+
+**Superscript/subscript** are mutually exclusive via schema `excludes` (so
+toggling one clears the other automatically, no manual "clear the other
+first" step anywhere they're set) and shrink to 70% of the run's resolved
+size while shifting off the line's own baseline — the line's height itself
+still comes from its largest *unscripted* run, matching real typesetting.
+
+**Horizontal rule, page break, and table cell merging** landed together
+because cell merging forced a real rethink of how a table's cells map to
+its logical grid. `colspan`/`rowspan` attrs on `table_cell` (with
+`table_row`'s content loosened to `table_cell*`, since a row fully covered
+by an earlier row's `rowspan` has zero cells of its own, mirroring plain
+HTML) meant every table command could no longer assume a naive 1:1
+child-index-to-column mapping. A shared `computeTableGrid`/`placementAt`
+"TableMap" utility — implemented once in `doc-core` (schema-agnostic,
+matching attrs by name) and once in the app's `tableUtil.ts` — reconstructs
+each table's logical grid from its raw row/cell structure, and became what
+every table command (add/delete row/column, Tab navigation,
+`CellSelection`'s `map`/`content`/`replace`) and the layout engine key off
+of instead. `layoutTable` was rewritten around row *groups* (a rowspan's
+whole span paginates as one atomic unit, never split by a page break
+mid-span) and table borders switched from a shared-edge-with-lookahead
+scheme to each real cell independently drawing its own 4-sided outline —
+simpler, and what makes a merged cell render with no line through its
+interior for free. Horizontal rule/page break themselves are new
+schema-empty leaf block nodes (ProseMirror treats them as atoms
+automatically); Backspace/Delete adjacent to either generalizes the
+existing paragraph-join logic to "delete an adjacent leaf block sibling."
+
+## 8. Multi-cell selection, zoom, and the context menu
+
+**`CellSelection`** is a real `prosemirror-state` `Selection` subclass
+(mirroring the extension-point shape `prosemirror-tables`' own
+`CellSelection` uses) for a dragged rectangular block of cells, rather
+than a parallel selection concept threaded separately through the app —
+this way it flows through every existing `tr.setSelection(...)`/
+`tr.deleteSelection()`/`tr.replaceSelection(slice)` call site for free,
+so Backspace/Delete/Cut/Copy/Paste all route through its own `content()`/
+`replace()` automatically with no per-command special-casing.
+
+**Zoom** is deliberately session-only, not persisted to the doc — it's
+view state, not document content, the opposite call from page settings
+above. It replaced a hardcoded `96/72` pt→px ratio that had been
+independently duplicated in `main.ts` and `overlay.ts`, which would have
+visibly desynced from either the canvas or click targets the moment zoom
+became real; `zoom.ts` is now the one place that ratio lives.
+
+**The right-click context menu** fires real native `execCommand`-based
+Cut/Copy events (reusing the existing clipboard listeners as-is) and a
+`navigator.clipboard.readText()`-based Paste (Ctrl+V keeps full HTML
+fidelity; the context-menu path stayed plain-text until the list-fidelity
+work in §6 gave it real HTML too). Building it surfaced a latent bug: the
+text-selection `mousedown` handler didn't check which mouse button was
+pressed, so a right-click's own `mousedown` fired first and wiped out the
+selection before the `contextmenu` handler ever saw it.
+
+## 9. Sharper navigation, selection, and boundary-merge fixes
+
+Several precision bugs, each caught via direct repro rather than assumed
+from reading the code:
+
+- **Word navigation** (`Ctrl`/`Cmd`+`←`/`→`) walks one raw doc position at
+  a time whenever a word/punctuation-group scan hits a textblock's own
+  edge, continuing seamlessly across paragraph/list-item/table-cell
+  boundaries with no schema-specific boundary-width knowledge needed.
+- **Typing after Ctrl+A kept re-selecting the whole document.**
+  `Transaction.insertText(text, from, to)` only re-collapses its own
+  resulting selection when that selection still looks like a plain caret
+  at exactly `from + text.length`; `AllSelection.map()` unconditionally
+  re-wraps to "select the entire new document" regardless of what the
+  step did, so that check never matched. Switched to the no-position
+  overload, which routes through `replaceSelectionWith`/
+  `selectionToInsertionEnd` and positions the caret via the transaction's
+  own step mapping instead of the selection's own `.map()`.
+- **Caret/click inside a ligature glyph.** HarfBuzz shapes a ligature
+  ("ff", "fi") into one glyph whose `clusterOffset` is only its first
+  source character's offset. A doc position could still land strictly
+  *between* the absorbed characters (arrow-key navigation is
+  per-character; shaping is per-glyph) where no glyph's own offset
+  matched exactly — the caret fell back to the line's start, and a click
+  on the ligature could only resolve to before or after the whole glyph.
+  Both now interpolate proportionally across the glyph's advance width.
+  Reported via a list-item Delete-merge that happened to create a fresh
+  "ff" pair right at the join point, but the root cause reproduces with
+  plain typing and arrow keys, no lists involved.
+- **Backspace/Delete across a plain paragraph boundary silently did
+  nothing.** `tr.delete(from - 1, to)` only removed one of the two
+  boundary tokens between adjacent textblocks, which ProseMirror silently
+  rejects as an unbalanced range — no step got added, even though the
+  caret still visually moved as if it had. Fixed with `tr.join`, which
+  deletes the full two-token gap, whenever a same-type sibling exists to
+  merge into.
+- **Delete at the end of a list item didn't merge the next item
+  forward.** The same single-position delete that bridges a one-token
+  paragraph-to-paragraph boundary lands inside a *four*-token boundary
+  between sibling `list_item`s (paragraph-close, list_item-close,
+  list_item-open, paragraph-open) — a non-mergeable partial range, so
+  the delete silently no-opped there too.
+
+Also, once the suite had grown large, `e2e/helpers.ts` gained
+content-addressed click helpers (`clickAtText`/`clickCell`, built on new
+`window.__blankSheetPointForPos`/`ForText`/`ForCell` debug hooks that read
+the real pixel/point location straight off the live display list) to
+replace most hardcoded-pixel-offset clicks, which would have silently
+broken on any future page-settings or typography change; genuinely
+geometric clicks (double-click word boundaries, ligature sub-glyph x,
+column-resize drag distances) stay hand-derived with a comment explaining
+why no content-addressed equivalent exists. Separately, the suite's ~139
+fixed `waitForTimeout` sleeps (pure guesswork margin, given the app's
+dispatch→render pipeline is fully synchronous with no debounce anywhere)
+were replaced with a shared `waitForIdle()` (two `requestAnimationFrame`
+ticks, long enough to also drain `pageScheduler`'s
+`IntersectionObserver`-driven paint promotion) and real condition polling
+for font-load readiness.
+
+## 10. Import: DOCX and ODT
+
+**DOCX**, via `mammoth`, converts the picked file to HTML and feeds it
+through the exact same HTML-to-doc-nodes walk Ctrl+V paste already uses
+(`parseHtmlToNodes`) — so headings, bold/italic, lists, and tables carry
+over the same way a paste from Word would. Deliberately one-way and lossy
+(mammoth targets clean semantic HTML, not exact Word layout, and this app
+re-paginates everything with its own layout engine regardless), but it
+gets real document content in without hand-authoring it. Verified against
+a real `.docx` (`soffice --headless`, not hand-crafted XML) rather than a
+guessed-at shape.
+
+**ODT** has no mammoth-equivalent library, so `odtImport.ts` hand-rolls
+the `content.xml` walk directly (unzip via `jszip`, resolve ODF's full
+style-inheritance chain for bold/italic/underline/strike/sub/superscript/
+heading-level/alignment/indent/tab-stops/small-caps/all-caps, distinguish
+ordered vs. bullet lists), converging on the *same* HTML vocabulary
+`clipboard.ts` already parses so it reuses `parseHtmlToNodes` rather than
+needing its own doc-node builder — this also meant extending that shared
+vocabulary with `text-align` for the first time, since nothing previously
+read or wrote it (DOCX import via mammoth strips alignment from its own
+HTML output by design, so this had gone unnoticed until ODT import needed
+it both ways). Grounded throughout against real LibreOffice-generated
+`.odt` fixtures rather than guessed XML shapes — one confirmed a real-world
+case `resolveHeadingLevel`'s style-chain walk exists specifically to
+handle: a heading round-tripped through an HTML→ODT conversion has no
+`<text:h>` element at all, just a `<text:p>` whose paragraph-style chain
+terminates at `Heading_20_1`.
+
+A later pass added indent/tab-stop extraction to ODT import
+(`fo:margin-left`/`fo:margin-right`/`fo:text-indent`/`style:tab-stops` off
+`style:paragraph-properties`, same parent-chain resolution as alignment),
+which surfaced a latent whitespace bug: `convertOdtToHtml`'s own HTML
+template placed a newline directly adjacent to the interpolated body
+content, and `walkHtml` (unlike a browser's own layout engine) treats
+whitespace-only text as real content — every ODT import silently got a
+real leading/trailing whitespace paragraph. That first fix only closed
+the gap on the *opening* side (`<body>` immediately followed by content);
+the matching gap on the *closing* side (`</body>\n</html>\n`, which the
+HTML5 parsing spec reprocesses as if the whitespace were still inside
+`<body>`) wasn't found until the font-fallback work in §14 — see there.
+
+## 11. Ruler: paragraph indent and tab stops
+
+Shipped as four separate, independently-verified phases rather than one
+large change, since tab stops in particular needed real new
+pen-advancement logic in the layout engine that didn't exist at all
+before.
+
+**Phase 1, indent.** `indentLeft`/`indentFirstLine`/`indentRight` attrs,
+following the existing "present on both paragraph and heading, generic
+geometry code" convention `align`/`lineHeight` already established.
+`indentFirstLine` is a delta from `indentLeft` applying to line 1 only
+(negative = hanging indent), deliberately implemented as a pure rendering
+offset that does *not* shrink line 1's own wrap width in this phase — the
+same simplification CSS's own `text-indent` makes, avoiding a rework of
+`layoutParagraphLines`' single `maxWidthPt` signature for what's usually a
+small offset. (This simplification's real cost — overflow — was found and
+fixed in phase 4, below.) Table cells are deliberately excluded; indent is
+out of scope for cells in v1. Verified directly against the layout math
+via a debug e2e reading back exact pt offsets for known indent attrs,
+deleted after confirming.
+
+**Phase 2, tab stops.** A literal tab character had no layout handling at
+all before this. Its shaped advance from the font is ignored;
+`layoutParagraphLines` recomputes it as a jump to the paragraph's nearest
+ruler-placed tab stop (points from the page's own left edge, converted to
+paragraph-relative before laying out) or the next 36pt-interval default —
+deliberately never triggering the line-wrap check itself, since the jump
+target depends on `cursorX`, which a wrap would itself change first (an
+oversized tab just runs past the margin, the same simplification most
+editors make). The Tab *key* itself was already fully claimed by
+table-cell navigation and list sink/lift; only once both of those dry-run
+to "not applicable" (a plain paragraph/heading) does Tab now insert a
+literal tab character.
+
+**Phase 3, the ruler UI.** `editor/ruler.ts` splits static tick
+marks/margin shading (canvas) from four draggable indent markers plus one
+flag per tab stop (DOM overlay) — the same canvas-for-static/DOM-for-
+interactive split the page itself uses. The four markers' semantics were
+verified against real Word behavior via a debug e2e before landing, since
+the first pass had two of them backwards: First Line moves only
+`indentFirstLine`; Hanging moves `indentLeft` while recomputing
+`indentFirstLine` so the first-line marker's *absolute screen position*
+stays fixed (only the body moves); Left (the square) moves `indentLeft`
+with `indentFirstLine` held constant, so both markers move together; Right
+inverts sign (dragging leftward increases `indentRight`). Positioning
+ended up simpler than originally planned: the plan called for
+`position:fixed` tracking the current page's on-screen box across scroll,
+but verification found nothing in this app's toolbar/page chrome is
+actually pinned during scroll at all — a fixed ruler would have drifted
+off-screen the moment the page scrolled (confirmed via a debug e2e
+showing the marker landing at `y=-18`). Switched to normal document flow,
+centered via `margin: 0 auto` against the same containing block `#pages`
+itself already centers over, needing no scroll listener or rect-tracking.
+
+**Phase 4, bugs found via real usage** (beyond what phase 3's own debug
+spec had covered): the phase-1 simplification (indent as a pure post-wrap
+offset) meant a large first-line indent could push an already-maximum-
+width line past the page edge entirely — fixed at the layout-engine root
+by giving `layoutParagraphLines` a separate, narrower `firstLineWidthPt`
+for line 1 (floored well above zero), with `applyJustify` and the
+center/right align offset for line 1 both updated to match. Every
+indent-marker drag now snaps to the ruler's own 18pt tick grid instead of
+a continuous slider, is bounded to the ruler's visible content region
+(never draggable into the shaded margins), and is mutually bounded by
+whichever opposite marker it would otherwise cross, matching real Word —
+this clamping went through two wrong attempts (clamped to the whole
+physical page first, then bounded by a fixed minimum-gap buffer instead
+of the actual margin edges) before landing on the right rule, each
+correction driven by direct manual back-and-forth testing rather than
+guessed on the first try. Also fixed: an inverted right-marker drag
+direction (a sign-flip regression from adding the clamping above), and
+the drag cursor not persisting once the mouse left the marker's own
+few-pixel hit area during an active drag (fixed by forcing the cursor on
+`document.body` for the drag's duration).
+
+## 12. Small caps and all caps
+
+The transform happens entirely in `doc-core`'s `shapeParagraph`, not in
+either renderer: a run's text is uppercased *before* shaping (not just
+painted differently), which is what makes a lowercase "fi" ligature
+correctly reshape as separate "F"/"I" glyphs instead of a still-ligated,
+merely-scaled mess; for `smallCaps` specifically, each glyph whose
+*original* character was lowercase renders at 75% of the run's size while
+already-uppercase/digits/punctuation stay full size, matching real
+small-caps typography rather than a uniform shrink. Both marks are mutual
+`excludes`, mirroring superscript/subscript's own pattern, and reuse the
+existing generic `toggleMark` command plus `clipboard.ts`'s established
+HTML-vocabulary pattern (`text-transform:uppercase`/`font-variant:
+small-caps`), threaded through `walkHtml` as a single tri-state value
+rather than two independent booleans — structurally impossible to end up
+with both at once, rather than relying on schema `excludes` alone to sort
+out a would-be conflict.
+
+Import needed one asymmetric fix: mammoth parses `w:smallCaps`/`w:caps`
+internally but — confirmed by direct inspection, unlike bold/italic/
+underline/strikethrough/sub/superscript, which all fall back to a tag
+even with no style map — has no default HTML mapping for either, so they
+vanished from `convertToHtml`'s output entirely without one. Opted in via
+a custom `styleMap` emitting the same inline-style vocabulary
+`clipboard.ts` already parses. ODT import needed no new mechanism at all:
+ODF's own `fo:text-transform="uppercase"`/`fo:font-variant="small-caps"`
+(confirmed via a real LibreOffice-generated `.odt`) use the exact same
+property names already in use.
+
+## 13. Font fallback: bundled Noto Sans, user uploads, and three real-document bugs
+
+**The problem**: neither bundled body font (Source Serif 4, PT Serif)
+covers anything outside Latin/limited-extended ranges, so any
+unsupported character rendered as a `.notdef` tofu box with no recovery
+path. The `Local Font Access API` (`window.queryLocalFonts()`) was
+considered and rejected — Chromium-only, permission-gated per session,
+and unpredictable per-machine coverage — in favor of bundling a broad
+fallback font, since both canvas rendering and PDF export need real font
+*bytes* fed through the same HarfBuzz `Face`/`Font` path the existing
+fonts use, not a CSS family name a browser resolves on its own.
+
+**Design**: Noto Sans (4 weights, OFL-1.1, ~2 MiB — same order of
+magnitude as what was already bundled) loads eagerly at startup as an
+always-on fallback tier, silent and automatic — it's kept out of
+`FONT_OPTIONS` specifically so it can never appear as a user-selectable
+family. An "Upload Font" button additionally loads a user-picked file into
+an in-memory (never persisted) second fallback tier, for scripts even
+Noto Sans doesn't cover (e.g. Malayalam) without bundling every possible
+script by default (a full CJK font alone typically runs 10–20MB+ per
+weight). `shapeParagraph` tries each tier in order per missing-glyph span,
+first full match wins; if none fully cover it, the last tier's (still
+partly `.notdef`) result is kept rather than attempting a glyph-by-glyph
+merge across tiers.
+
+**Three real bugs**, each found and fixed only because the feature was
+tested against real non-Latin text (first Ĳ/ĳ as an empirically-verified
+missing-glyph probe, then real Malayalam strings from an actual user
+document) rather than assumed correct from the design alone:
+
+1. **Substring truncation at a shared cluster.** The missing-glyph span's
+   text boundary was computed as `maxCluster + 1` — wrong whenever a
+   complex script (Malayalam's reordering dependent vowel signs) groups
+   more than one source character under one shared HarfBuzz cluster, even
+   while every glyph in it is `.notdef`. "ല"+"െ" both shape to cluster 5,
+   so `+1` sliced off only "ല", silently dropping "െ" from what got
+   handed to the fallback font entirely. Fixed by deriving the boundary
+   from the *next* cluster-run's own cluster value (or the run's text
+   length), never from arithmetic on clusters inside the missing span.
+2. **Glyph-level (not cluster-level) coverage classification.** A font
+   with zero understanding of a script can still assign a real, non-
+   `.notdef` glyph id to a lone invisible format character — confirmed
+   directly: Source Serif 4 maps ZWJ (U+200D) to its own space glyph, even
+   mid-Malayalam-conjunct, while the surrounding consonant/virama in the
+   same grapheme are genuinely `.notdef`. Classifying coverage by
+   individual glyph instead of by whole cluster split that one atomic
+   grapheme into an orphaned "covered" fragment (painting a stray visible
+   space) plus a truncated fallback span, losing the real characters.
+   Fixed by grouping glyphs into cluster-runs first and classifying a
+   whole cluster-run as missing if *any* of its glyphs are.
+3. **Line-wrapping could split a multi-glyph cluster across two lines** —
+   a related but structurally distinct bug in `layoutParagraphLines`
+   rather than `shapeParagraph`. The greedy line-breaker processed one
+   glyph at a time; a *forced overflow* wrap (no legal soft break found on
+   the current line) could land between two glyphs sharing one cluster
+   even when the soft-break recording itself had already been fixed to
+   respect cluster boundaries — direct simulation across 7 line widths
+   found violations at 2 of them even after that first, partial fix.
+   Fixed properly by grouping glyphs into cluster-runs *before* the wrap
+   loop entirely, treating each as one atomic unit for both the
+   break-opportunity check and the overflow/forced-wrap decision (12
+   violations before this version of the fix, 0 after, confirmed by the
+   same simulation).
+
+A fourth bug, found investigating a "two box characters at the end of the
+document" report on the same real file, turned out to be unrelated to
+font coverage at all: it was the matching gap (closing side) to the ODT
+whitespace bug from §10 — `odtImport.ts`'s HTML template still had
+whitespace *after* `</body>`/`</html>`, which the HTML5 parsing spec
+reprocesses as if still inside `<body>`, producing a genuine trailing
+text node with two literal newline characters that then shaped as visible
+tofu glyphs. Confirmed with a 2-line minimal reproduction
+(`parseFromString("<body><p>Hello</p></body>\n</html>\n")` producing a
+real extra trailing text-node child of `body`) before fixing, and
+confirmed it reproduced identically on the pre-fallback-feature code —
+i.e. it predated this feature and had nothing to do with font coverage,
+just happened to be found via the same real-document testing pass. All
+three font-fallback bugs plus this one were verified against a real
+user-supplied `.odt` file (never committed to the repo) and a real
+Malayalam font upload, not just synthetic test strings — consistent with
+this project's established discipline (§10, §5 below) of preferring real
+fixtures over guessed-at shapes wherever the bug class makes that
+possible.
+
+## 14. Testing conventions
 
 - **Repro-then-regress workflow.** Nearly every bug fix in this log
   followed the same shape: build a throwaway Playwright script
@@ -459,3 +944,22 @@ any individual table command.
   one `test.step()`-per-suite; suites where cross-scenario pixel-position
   contamination matters (lists, tables) give each scenario its own fresh
   page instead.
+- **Content-addressed test targeting.** `clickAtText`/`clickCell`/
+  `pointForText`/`pointForCell` (built on `main.ts` debug hooks that read
+  real positions straight off the live display list) replaced most
+  hardcoded-pixel-offset clicks, which silently broke on any future
+  page-settings or typography change; only genuinely geometric clicks
+  (double-click word boundaries, ligature sub-glyph x, column-resize drag
+  distances) stay hand-derived pixels, each with a comment explaining why
+  no content-addressed equivalent exists.
+- **Real-fixture grounding for import features.** DOCX/ODT import tests
+  are verified against files actually produced by `soffice
+  --headless --convert-to` (or a hand-built minimal `.docx` zipped via
+  `jszip`, for a specific OOXML shape needed), never hand-authored XML
+  guessed to match a spec — several real bugs (a heading with no
+  `<text:h>` element, ODF tab-stop positions being page-margin-relative
+  rather than paragraph-indent-relative) were only findable this way. The
+  font-fallback work (§13) extended the same discipline to a real
+  user-supplied document and a real uploaded font, not just synthetic
+  probe strings — the three real bugs it found would not have been caught
+  by testing only with characters known in advance to be missing.
