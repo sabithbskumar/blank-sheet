@@ -33,12 +33,20 @@ const EMPTY_PROPS: TextProps = {
   caps: "normal",
 };
 
+interface ParagraphIndent {
+  left: number | null;
+  right: number | null;
+  firstLine: number | null;
+}
+
 interface StyleDef {
   parentName: string | null;
   displayName: string | null;
   outlineLevel: number | null;
   props: Partial<TextProps>;
   align: TextAlign | null;
+  indent: ParagraphIndent;
+  tabStops: number[] | null;
 }
 
 function attr(el: Element, ns: string, local: string): string | null {
@@ -110,6 +118,85 @@ function parseParagraphAlign(styleEl: Element): TextAlign | null {
   return null;
 }
 
+/**
+ * ODF lengths can be authored in any absolute unit (cm/mm/in/pt/pc) — a real
+ * docx->odt round trip via `soffice --headless --convert-to odt` emits
+ * "1in"/"0.5in" for what originated as `w:ind` twips, confirmed against a
+ * generated fixture, not always "pt" the way `parseTextProps`' font-size
+ * reader (which only ever sees Writer-authored pt values) assumes. Returns
+ * null for anything unparseable (percentages, missing attributes, ...).
+ */
+function parseLengthPt(raw: string | null): number | null {
+  if (!raw) return null;
+  const m = /^(-?[\d.]+)(cm|mm|in|pt|pc)$/.exec(raw.trim());
+  if (!m) return null;
+  const value = Number(m[1]);
+  if (!Number.isFinite(value)) return null;
+  switch (m[2]) {
+    case "pt":
+      return value;
+    case "in":
+      return value * 72;
+    case "cm":
+      return (value / 2.54) * 72;
+    case "mm":
+      return (value / 25.4) * 72;
+    case "pc":
+      return value * 12;
+    default:
+      return null;
+  }
+}
+
+/**
+ * ODF's `fo:margin-left`/`fo:margin-right`/`fo:text-indent` on
+ * `style:paragraph-properties` map onto this app's own
+ * indentLeft/indentRight/indentFirstLine with no translation needed:
+ * `fo:text-indent` is already a DELTA relative to margin-left (negative for
+ * a hanging indent) — the same relationship CSS's own `text-indent` has to
+ * `margin-left`, which is why these are emitted below as plain inline
+ * `margin-left`/`margin-right`/`text-indent` CSS on the `<p>`/`<h#>`.
+ */
+function parseParagraphIndent(styleEl: Element): ParagraphIndent {
+  const pp = children(styleEl, STYLE_NS, "paragraph-properties")[0];
+  if (!pp) return { left: null, right: null, firstLine: null };
+  return {
+    left: parseLengthPt(attr(pp, FO_NS, "margin-left")),
+    right: parseLengthPt(attr(pp, FO_NS, "margin-right")),
+    firstLine: parseLengthPt(attr(pp, FO_NS, "text-indent")),
+  };
+}
+
+/**
+ * `style:tab-stops`' own `style:position` is measured from the page's left
+ * margin — the same absolute coordinate space this app's `tabStops` node
+ * attr already uses (see layout.ts's `tabStopsOf`) — not from the
+ * paragraph's own indent. Confirmed empirically: a real docx `w:tab
+ * pos="2880"` (OOXML measures tab positions from the page margin) round
+ * tripped through `soffice --headless --convert-to odt` as
+ * `style:position="2in"` unchanged, even on a paragraph whose own
+ * `fo:margin-left` was 1in — which would have had to become "1in" instead
+ * of "2in" if ODF's coordinate space were paragraph-relative.
+ * Only `style:type="left"` (or unset, which defaults to left) stops are
+ * kept — this app's ruler only supports left-aligned tab stops (see the
+ * ruler plan's v1 scope decisions), so a center/right/decimal ODF tab stop
+ * is dropped rather than mis-rendered as a left one.
+ */
+function parseTabStops(styleEl: Element): number[] | null {
+  const pp = children(styleEl, STYLE_NS, "paragraph-properties")[0];
+  if (!pp) return null;
+  const tabStopsEl = children(pp, STYLE_NS, "tab-stops")[0];
+  if (!tabStopsEl) return null;
+  const stops: number[] = [];
+  for (const stopEl of children(tabStopsEl, STYLE_NS, "tab-stop")) {
+    const type = attr(stopEl, STYLE_NS, "type");
+    if (type && type !== "left") continue;
+    const pos = parseLengthPt(attr(stopEl, STYLE_NS, "position"));
+    if (pos !== null) stops.push(pos);
+  }
+  return stops.sort((a, b) => a - b);
+}
+
 function indexStyles(doc: Document, into: Map<string, StyleDef>): void {
   for (const el of Array.from(doc.getElementsByTagNameNS(STYLE_NS, "style"))) {
     const name = attr(el, STYLE_NS, "name");
@@ -121,6 +208,8 @@ function indexStyles(doc: Document, into: Map<string, StyleDef>): void {
       outlineLevel: outlineLevelRaw ? Number(outlineLevelRaw) : null,
       props: parseTextProps(el),
       align: parseParagraphAlign(el),
+      indent: parseParagraphIndent(el),
+      tabStops: parseTabStops(el),
     });
   }
 }
@@ -192,6 +281,50 @@ function resolveAlign(styleName: string | null, styles: Map<string, StyleDef>): 
   return "left";
 }
 
+/**
+ * Same nearest-explicit-wins chain walk as `resolveAlign`, but resolves all
+ * three indent fields together since a style may set only some of them and
+ * leave the rest to keep inheriting (e.g. a style setting just
+ * `fo:margin-left`, letting `text-indent` keep inheriting from its parent).
+ */
+function resolveIndent(styleName: string | null, styles: Map<string, StyleDef>): { left: number; right: number; firstLine: number } {
+  let name = styleName;
+  let depth = 0;
+  let left: number | null = null;
+  let right: number | null = null;
+  let firstLine: number | null = null;
+  while (name && depth < MAX_STYLE_DEPTH && (left === null || right === null || firstLine === null)) {
+    const def = styles.get(name);
+    if (!def) break;
+    if (left === null) left = def.indent.left;
+    if (right === null) right = def.indent.right;
+    if (firstLine === null) firstLine = def.indent.firstLine;
+    name = def.parentName;
+    depth++;
+  }
+  return { left: left ?? 0, right: right ?? 0, firstLine: firstLine ?? 0 };
+}
+
+/**
+ * Same nearest-explicit-wins chain walk as `resolveAlign` — unlike indent's
+ * three independently-inherited fields, a tab-stop set is taken whole from
+ * whichever style in the chain defines one at all (ODF has no way to
+ * distinguish "this style deliberately has zero tab stops" from "unset,
+ * keep inheriting", so no partial-merge concern here).
+ */
+function resolveTabStops(styleName: string | null, styles: Map<string, StyleDef>): number[] {
+  let name = styleName;
+  let depth = 0;
+  while (name && depth < MAX_STYLE_DEPTH) {
+    const def = styles.get(name);
+    if (!def) break;
+    if (def.tabStops !== null) return def.tabStops;
+    name = def.parentName;
+    depth++;
+  }
+  return [];
+}
+
 function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
@@ -250,10 +383,23 @@ function paragraphToHtml(el: Element, styles: Map<string, StyleDef>): string {
   const inner = walkInline(el, styles, baseProps);
   const level = el.localName === "h" ? Math.min(6, Number(attr(el, TEXT_NS, "outline-level") ?? "1") || 1) : resolveHeadingLevel(styleName, styles);
   // Same "omit for the default" convention clipboard.ts's own alignStyleAttr
-  // uses — the vocabulary clipboard.ts's parseTextAlign reads back in.
+  // uses — the vocabulary clipboard.ts's parseTextAlign/parseStylePt read
+  // back in.
   const align = resolveAlign(styleName, styles);
-  const styleAttr = align !== "left" ? ` style="text-align:${align}"` : "";
-  return level > 0 ? `<h${level}${styleAttr}>${inner}</h${level}>` : `<p${styleAttr}>${inner}</p>`;
+  const indent = resolveIndent(styleName, styles);
+  const tabStops = resolveTabStops(styleName, styles);
+  const styleParts: string[] = [];
+  if (align !== "left") styleParts.push(`text-align:${align}`);
+  if (indent.left !== 0) styleParts.push(`margin-left:${indent.left}pt`);
+  if (indent.right !== 0) styleParts.push(`margin-right:${indent.right}pt`);
+  if (indent.firstLine !== 0) styleParts.push(`text-indent:${indent.firstLine}pt`);
+  const styleAttr = styleParts.length > 0 ? ` style="${styleParts.join(";")}"` : "";
+  // CSS has no tab-stop concept to piggyback on the way text-align/margin-left
+  // do, so this rides along as a plain data attribute instead.
+  const tabStopsAttr = tabStops.length > 0 ? ` data-tab-stops="${tabStops.join(",")}"` : "";
+  return level > 0
+    ? `<h${level}${styleAttr}${tabStopsAttr}>${inner}</h${level}>`
+    : `<p${styleAttr}${tabStopsAttr}>${inner}</p>`;
 }
 
 function blockChildToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
@@ -340,5 +486,10 @@ export async function convertOdtToHtml(arrayBuffer: ArrayBuffer): Promise<string
   const bodyText = contentDoc.getElementsByTagNameNS(OFFICE_NS, "text")[0];
   if (!bodyText) throw new Error("Not a valid .odt file (missing office:text body)");
 
-  return `<!DOCTYPE html>\n<html>\n<body>\n${bodyToHtml(bodyText, styles, listStyles)}\n</body>\n</html>\n`;
+  // No whitespace directly around the interpolated body: walkHtml (unlike a
+  // browser's own layout engine) visits every child node including
+  // whitespace-only text, so a "\n" placed right after <body> or right
+  // before </body> here would become a real (if invisible-looking) leading
+  // or trailing paragraph in the imported document.
+  return `<!DOCTYPE html>\n<html>\n<body>${bodyToHtml(bodyText, styles, listStyles)}</body>\n</html>\n`;
 }

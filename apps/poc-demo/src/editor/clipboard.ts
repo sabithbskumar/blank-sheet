@@ -340,12 +340,69 @@ function parseTextAlign(el: Element): TextAlign | null {
   return value === "left" || value === "center" || value === "right" || value === "justify" ? value : null;
 }
 
+/**
+ * Extracts a length in points from an element's inline `style` attribute for
+ * an arbitrary CSS property name — `margin-left`/`margin-right`/`text-indent`
+ * all need this exact same pt-or-px parsing (same dual-unit handling as
+ * `parseFontSizePt`), so it's generalized over the property name rather than
+ * three near-duplicate readers. Only odtImport.ts currently emits these
+ * (mammoth's docx HTML doesn't), same "currently one producer" situation
+ * `parseTextAlign` documents above.
+ */
+function parseStylePt(el: Element, prop: string): number | null {
+  const style = el.getAttribute("style");
+  if (!style) return null;
+  const match = new RegExp(`(?:^|;)\\s*${prop}:\\s*(-?[\\d.]+)(pt|px)`, "i").exec(style);
+  if (!match) return null;
+  const value = Number(match[1]);
+  return match[2]!.toLowerCase() === "px" ? value / PX_PER_PT : value;
+}
+
+/** `data-tab-stops="36,72"` — what odtImport.ts emits for a paragraph's ruler tab stops (CSS has no tab-stop concept to piggyback on, unlike text-align/margin-left, so this rides a plain data attribute instead of `style`). */
+function parseTabStopsAttr(el: Element): number[] | null {
+  const raw = el.getAttribute("data-tab-stops");
+  if (!raw) return null;
+  const stops = raw
+    .split(",")
+    .map((s) => Number(s.trim()))
+    .filter((n) => Number.isFinite(n));
+  return stops.length > 0 ? stops : null;
+}
+
+/** A paragraph/heading's own block-level layout attrs — same shape as the schema's own paragraph/heading attrs (minus `level`, which only heading has), so an `HtmlBlock`'s paragraph variant can be passed straight to `runsToParagraphNode`/`runsToBlockNode` without repacking. */
+interface BlockLayout {
+  align: TextAlign;
+  indentLeft: number;
+  indentFirstLine: number;
+  indentRight: number;
+  tabStops: number[];
+}
+
 type HtmlBlock =
-  | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number; align: TextAlign }
+  | ({ kind: "paragraph"; runs: HtmlRun[]; headingLevel: number } & BlockLayout)
   | { kind: "table"; el: Element }
   | { kind: "list"; el: Element }
   | { kind: "hr" }
   | { kind: "pagebreak" };
+
+/** Fresh empty paragraph block with schema-default layout attrs — a factory (not a shared literal) so each block gets its own `tabStops` array. */
+function emptyParagraphBlock(): Extract<HtmlBlock, { kind: "paragraph" }> {
+  return { kind: "paragraph", runs: [], headingLevel: 0, align: "left", indentLeft: 0, indentFirstLine: 0, indentRight: 0, tabStops: [] };
+}
+
+/** Reads a block element's own align/indent/tab-stops off its inline style (and `data-tab-stops`) and applies whichever are present onto `target` — shared by `walkHtml`'s heading branch and its generic block-boundary handling so the same five properties aren't read out twice. */
+function applyBlockLayout(el: Element, target: Extract<HtmlBlock, { kind: "paragraph" }>): void {
+  const align = parseTextAlign(el);
+  if (align) target.align = align;
+  const indentLeft = parseStylePt(el, "margin-left");
+  if (indentLeft !== null) target.indentLeft = indentLeft;
+  const indentRight = parseStylePt(el, "margin-right");
+  if (indentRight !== null) target.indentRight = indentRight;
+  const indentFirstLine = parseStylePt(el, "text-indent");
+  if (indentFirstLine !== null) target.indentFirstLine = indentFirstLine;
+  const tabStops = parseTabStopsAttr(el);
+  if (tabStops !== null) target.tabStops = tabStops;
+}
 
 /** Matches the `page-break-before:always`/`page-break-after:always` convention `serializeSliceToHtml` writes for a page_break node — also what Word/Google Docs' own HTML export uses, so a page break copied from either survives a paste into this app too. */
 function isPageBreakElement(el: Element): boolean {
@@ -368,14 +425,14 @@ function isPageBreakElement(el: Element): boolean {
 const HEADING_TAG_LEVEL: Record<string, number> = { H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6 };
 
 function walkHtml(root: Node): HtmlBlock[] {
-  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [], headingLevel: 0, align: "left" }];
+  const blocks: HtmlBlock[] = [emptyParagraphBlock()];
   const currentRuns = (): HtmlRun[] | null => {
     const last = blocks[blocks.length - 1]!;
     return last.kind === "paragraph" ? last.runs : null;
   };
   const breakParagraph = (): void => {
     const last = blocks[blocks.length - 1];
-    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push(emptyParagraphBlock());
   };
 
   function visit(
@@ -408,25 +465,25 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (el.tagName === "TABLE") {
       breakParagraph();
       blocks.push({ kind: "table", el });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+      blocks.push(emptyParagraphBlock());
       return;
     }
     if (el.tagName === "HR") {
       breakParagraph();
       blocks.push({ kind: "hr" });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+      blocks.push(emptyParagraphBlock());
       return;
     }
     if (isPageBreakElement(el)) {
       breakParagraph();
       blocks.push({ kind: "pagebreak" });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+      blocks.push(emptyParagraphBlock());
       return;
     }
     if (el.tagName === "UL" || el.tagName === "OL") {
       breakParagraph();
       blocks.push({ kind: "list", el });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+      blocks.push(emptyParagraphBlock());
       return;
     }
     const headingLevel = HEADING_TAG_LEVEL[el.tagName];
@@ -445,9 +502,9 @@ function walkHtml(root: Node): HtmlBlock[] {
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") {
         current.headingLevel = headingLevel;
-        current.align = parseTextAlign(el) ?? current.align;
+        applyBlockLayout(el, current);
       }
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
+      blocks.push(emptyParagraphBlock());
       return;
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
@@ -478,10 +535,7 @@ function walkHtml(root: Node): HtmlBlock[] {
     const alignTarget = isBlock ? blocks[blocks.length - 1] : null;
     for (const child of Array.from(el.childNodes))
       visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, nextCaps, depth + 1);
-    if (alignTarget?.kind === "paragraph") {
-      const align = parseTextAlign(el);
-      if (align) alignTarget.align = align;
-    }
+    if (alignTarget?.kind === "paragraph") applyBlockLayout(el, alignTarget);
     if (isBlock) breakParagraph();
   }
 
@@ -508,7 +562,7 @@ function parseSpanAttr(el: Element, name: string): number {
 
 function parseTableCell(cellEl: Element): PMNode {
   const paragraphBlocks = walkHtml(cellEl).filter((b): b is Extract<HtmlBlock, { kind: "paragraph" }> => b.kind === "paragraph" && b.runs.length > 0);
-  const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs, b.align)) : [schema.node("paragraph")];
+  const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs, b)) : [schema.node("paragraph")];
   const colspan = parseSpanAttr(cellEl, "colspan");
   const rowspan = parseSpanAttr(cellEl, "rowspan");
   return schema.node("table_cell", { colspan, rowspan }, content);
@@ -550,7 +604,7 @@ function parseTableElement(tableEl: Element): PMNode | null {
 function parseListItemElement(liEl: Element): PMNode {
   const children: PMNode[] = [];
   for (const block of walkHtml(liEl)) {
-    if (block.kind === "paragraph") children.push(runsToParagraphNode(block.runs, block.align));
+    if (block.kind === "paragraph") children.push(runsToParagraphNode(block.runs, block));
     else if (block.kind === "list") {
       const listNode = parseListElement(block.el);
       if (listNode) children.push(listNode);
@@ -590,16 +644,18 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
     });
 }
 
+const DEFAULT_BLOCK_LAYOUT: BlockLayout = { align: "left", indentLeft: 0, indentFirstLine: 0, indentRight: 0, tabStops: [] };
+
 /** Table cells and list items only ever hold plain paragraphs (their content models don't include heading) — any heading level walkHtml assigned in that context is deliberately dropped. */
-function runsToParagraphNode(runs: HtmlRun[], align: TextAlign = "left"): PMNode {
-  return schema.node("paragraph", { align }, runsToTextNodes(runs));
+function runsToParagraphNode(runs: HtmlRun[], layout: BlockLayout = DEFAULT_BLOCK_LAYOUT): PMNode {
+  return schema.node("paragraph", layout, runsToTextNodes(runs));
 }
 
 /** Top-level (or nested-list-item-leading-text) content: a heading level > 0 produces a real `heading` node instead of a `paragraph`, so pasted `<h1>`-`<h6>` text keeps its level. */
-function runsToBlockNode(runs: HtmlRun[], headingLevel: number, align: TextAlign = "left"): PMNode {
+function runsToBlockNode(runs: HtmlRun[], headingLevel: number, layout: BlockLayout = DEFAULT_BLOCK_LAYOUT): PMNode {
   const children = runsToTextNodes(runs);
-  if (headingLevel > 0) return schema.node("heading", { level: headingLevel, align }, children);
-  return schema.node("paragraph", { align }, children);
+  if (headingLevel > 0) return schema.node("heading", { level: headingLevel, ...layout }, children);
+  return schema.node("paragraph", layout, children);
 }
 
 /**
@@ -630,7 +686,7 @@ export function parseHtmlToSlice(html: string): Slice | null {
       if (b.kind === "list") return parseListElement(b.el);
       if (b.kind === "hr") return schema.node("horizontal_rule");
       if (b.kind === "pagebreak") return schema.node("page_break");
-      return runsToBlockNode(b.runs, b.headingLevel, b.align);
+      return runsToBlockNode(b.runs, b.headingLevel, b);
     })
     .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;
