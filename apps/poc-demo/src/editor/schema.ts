@@ -37,7 +37,21 @@ export const schema = new Schema({
     paragraph: {
       content: "text*",
       group: "block",
-      attrs: { lineHeight: { default: 1, validate: "number" }, align: { default: "left", validate: "string" } },
+      attrs: {
+        lineHeight: { default: 1, validate: "number" },
+        align: { default: "left", validate: "string" },
+        // Ruler-driven indentation, points, additive on top of list-nesting
+        // depth's own fixed indent. indentFirstLine is a DELTA from
+        // indentLeft applying to line 1 only (negative = hanging indent) —
+        // see doc-core's emitParagraph for how these three combine.
+        indentLeft: { default: 0, validate: "number" },
+        indentFirstLine: { default: 0, validate: "number" },
+        indentRight: { default: 0, validate: "number" },
+        // Ruler-placed tab stops, points from margin.left, sorted ascending.
+        // A literal Tab character advances to the first one past the
+        // cursor, or the 36pt default interval if none/past the last one.
+        tabStops: { default: [] },
+      },
     },
     bullet_list: { content: "list_item+", group: "block" },
     ordered_list: { content: "list_item+", group: "block", attrs: { order: { default: 1, validate: "number" } } },
@@ -54,6 +68,10 @@ export const schema = new Schema({
         level: { default: 1, validate: "number" },
         lineHeight: { default: 1, validate: "number" },
         align: { default: "left", validate: "string" },
+        indentLeft: { default: 0, validate: "number" },
+        indentFirstLine: { default: 0, validate: "number" },
+        indentRight: { default: 0, validate: "number" },
+        tabStops: { default: [] },
       },
     },
     // table_cell's content is "paragraph+" (not just "paragraph") so Enter

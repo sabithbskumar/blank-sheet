@@ -652,6 +652,72 @@ export function setAlign(state: EditorState, dispatch: (tr: Transaction) => void
   dispatch(tr);
 }
 
+// --- Ruler: paragraph indent + tab stops ------------------------------------
+// Plain node attrs (like align/lineHeight above), driven by the ruler's
+// draggable markers instead of a toolbar click — same nodesBetween +
+// setNodeAttribute mechanics, so undo/redo and the debug JSON round-trip
+// work for free.
+
+export interface IndentValue {
+  left: number;
+  firstLine: number;
+  right: number;
+}
+
+/** The indent at the selection's anchor — for the ruler's marker positions, mirrors alignAt. */
+export function indentAt(state: EditorState): IndentValue {
+  const { $from } = state.selection;
+  return {
+    left: ($from.parent.attrs["indentLeft"] as number | undefined) ?? 0,
+    firstLine: ($from.parent.attrs["indentFirstLine"] as number | undefined) ?? 0,
+    right: ($from.parent.attrs["indentRight"] as number | undefined) ?? 0,
+  };
+}
+
+/** Sets all three indent values on every textblock touching [from, to] — always a direct set, same rationale as setAlign (every paragraph always has SOME indent, even if 0). */
+export function setIndent(state: EditorState, dispatch: (tr: Transaction) => void, indent: IndentValue): void {
+  const { from, to } = state.selection;
+  const tr = state.tr;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (!node.isTextblock) return;
+    tr.setNodeAttribute(pos, "indentLeft", indent.left);
+    tr.setNodeAttribute(pos, "indentFirstLine", indent.firstLine);
+    tr.setNodeAttribute(pos, "indentRight", indent.right);
+  });
+  dispatch(tr);
+}
+
+/** Tab stops at the selection's anchor, points from margin.left — for the ruler's flag markers. */
+export function tabStopsAt(state: EditorState): number[] {
+  const { $from } = state.selection;
+  return ($from.parent.attrs["tabStops"] as number[] | undefined) ?? [];
+}
+
+/** Sets tab stops on every textblock touching [from, to] — the ruler passes a full sorted array; add/remove are just array ops on the caller's side before calling this. */
+export function setTabStops(state: EditorState, dispatch: (tr: Transaction) => void, tabStops: number[]): void {
+  const { from, to } = state.selection;
+  const tr = state.tr;
+  state.doc.nodesBetween(from, to, (node, pos) => {
+    if (node.isTextblock) tr.setNodeAttribute(pos, "tabStops", tabStops);
+  });
+  dispatch(tr);
+}
+
+/**
+ * Counts list_item ancestors of the selection's anchor — the ruler's own
+ * zero-point inside a list item is `margin.left + INDENT_PT * listDepthAt`,
+ * matching exactly what doc-core's emitParagraph adds for list-nesting
+ * depth, so a dragged indent marker lines up with the text it's indenting.
+ */
+export function listDepthAt(state: EditorState): number {
+  const { $from } = state.selection;
+  let depth = 0;
+  for (let d = $from.depth; d >= 0; d--) {
+    if ($from.node(d).type === schema.nodes["list_item"]) depth++;
+  }
+  return depth;
+}
+
 // --- Page settings ----------------------------------------------------------
 // Stored on the doc node's own attrs (not app-global state, unlike zoom) so
 // they travel with the document through undo/redo and the debug JSON

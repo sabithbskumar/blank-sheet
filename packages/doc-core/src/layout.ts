@@ -235,6 +235,23 @@ function alignOf(node: PMNode): AlignValue {
   return raw && VALID_ALIGNS.has(raw) ? (raw as AlignValue) : "left";
 }
 
+/** Ruler-driven indent, points — same "read straight from the node" convention as alignOf. Missing/non-finite (e.g. a hand-crafted debug doc) falls back to 0, i.e. no indent. */
+function indentLeftOf(node: PMNode): number {
+  const raw = node.attrs["indentLeft"] as number | undefined;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
+/** DELTA from indentLeft, line 1 only — negative is a hanging indent. See emitParagraph for how this combines with indentLeft. */
+function indentFirstLineOf(node: PMNode): number {
+  const raw = node.attrs["indentFirstLine"] as number | undefined;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
+function indentRightOf(node: PMNode): number {
+  const raw = node.attrs["indentRight"] as number | undefined;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
 /** A cached line's own shaped width — 0 for a blank line. */
 function lineWidthOf(line: CachedLine): number {
   if (line.subRuns.length === 0) return 0;
@@ -598,8 +615,14 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
   });
 }
 
-/** Indentation per list-nesting level. Not a PageStyle field — a fixed layout constant, like pageScheduler.ts's CHUNK_BUDGET_MS. */
-const INDENT_PT = 18;
+/**
+ * Indentation per list-nesting level. Not a PageStyle field — a fixed
+ * layout constant, like pageScheduler.ts's CHUNK_BUDGET_MS. Exported so the
+ * app layer's ruler can compute its own zero-point when the caret is inside
+ * a list item (margin.left + INDENT_PT * listDepth), matching exactly what
+ * emitParagraph itself adds below.
+ */
+export const INDENT_PT = 18;
 /** Gap between a list marker's own left edge and the indent stop it sits in front of. */
 const MARKER_GAP_PT = 4;
 /**
@@ -991,8 +1014,17 @@ export function layoutDocument(
   ): number {
     const metrics = computeLineMetrics(node, level);
     const { forceBold } = metrics;
-    const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth;
-    const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth;
+    // Indent only applies to real page-flow paragraphs/headings, not table
+    // cells (override's own column-derived width/x stays untouched) —
+    // v1 scope cut, see the ruler plan.
+    const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth - indentLeftOf(node) - indentRightOf(node);
+    const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth + indentLeftOf(node);
+    // A pure rendering offset for line 1 only — deliberately does NOT
+    // shrink line 1's own wrap width (still wraps at the uniform
+    // widthAtDepth), same "can overflow in extreme values" simplification
+    // CSS's own text-indent makes. Avoids reworking layoutParagraphLines'
+    // single maxWidthPt signature for what's a rare, usually-small offset.
+    const firstLineIndent = override ? 0 : indentFirstLineOf(node);
     const align = alignOf(node);
     const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align);
     let consumed = 0;
@@ -1015,7 +1047,7 @@ export function layoutDocument(
       }
       const y = override ? override.startY + consumed : style.margin.top + cursorY;
       const originY = y + extraLeadingPt / 2 + ascenderPt;
-      const lineOriginX = originXAtDepth + alignOffsetFor(align, widthAtDepth, line);
+      const lineOriginX = originXAtDepth + (lineIndex === 0 ? firstLineIndent : 0) + alignOffsetFor(align, widthAtDepth, line);
 
       if (!override?.measureOnly) {
         pushLineItems(line, contentStart, lineIndex, lineOriginX, originY, lineMetrics, marker, depth, override?.cellBounds);
