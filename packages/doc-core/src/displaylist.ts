@@ -42,6 +42,16 @@ export interface PositionedGlyph {
    * render where only its position (not its content) has changed.
    */
   clusterOffset: number;
+  /**
+   * True for the synthetic glyph standing in for a literal tab character —
+   * it carries a real cluster/x/advance (so hit-testing/caret math and
+   * selection still work over it) but no meaningful glyphId to paint, since
+   * a tab's advance is computed from the paragraph's tab stops, not the
+   * font's own (usually zero-width or .notdef) tab glyph. Renderers must
+   * skip painting when this is true. Undefined/false for every ordinary
+   * glyph.
+   */
+  isTab?: boolean;
 }
 
 /** Fields shared by any paintable run of glyphs, real document content or not. */

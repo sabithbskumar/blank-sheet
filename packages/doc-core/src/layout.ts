@@ -99,6 +99,8 @@ interface LineGlyph {
   strike: boolean;
   color: string | null;
   baselineShiftPt: number;
+  /** See PositionedGlyph.isTab (displaylist.ts) — carried through unmodified to the final glyph, same as baselineShiftPt. */
+  isTab: boolean;
 }
 
 interface Line {
@@ -198,6 +200,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
           y: 0,
           advance: g.advance,
           clusterOffset: g.cluster - charStart,
+          isTab: g.isTab,
         })),
       });
       subStart = i;
@@ -223,6 +226,8 @@ interface CachedParagraph {
   width: number;
   /** Part of the key for the same reason `width` is (see above): "justify" bakes its inter-word stretch directly into cached glyph x positions, so switching a paragraph between align modes at the same width/depth must still bust the cache, or it would keep serving glyph positions shaped for the OLD align value. */
   align: AlignValue;
+  /** Serialized (comma-joined) paragraph-relative tab stops — a tab-stop-only change doesn't touch `width`, so it needs its own key field to bust glyph x positions a tab's jump target depends on. */
+  tabStops: string;
   lines: CachedLine[];
 }
 
@@ -250,6 +255,12 @@ function indentFirstLineOf(node: PMNode): number {
 function indentRightOf(node: PMNode): number {
   const raw = node.attrs["indentRight"] as number | undefined;
   return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
+}
+
+/** Ruler-placed tab stops, points from margin.left — raw, not yet paragraph-relative (see emitParagraph, which subtracts originXAtDepth before handing these to getCachedLines/layoutParagraphLines). Missing/malformed falls back to no custom stops (the 36pt default interval still applies). */
+function tabStopsOf(node: PMNode): number[] {
+  const raw = node.attrs["tabStops"] as number[] | undefined;
+  return Array.isArray(raw) ? raw.filter((n) => typeof n === "number" && Number.isFinite(n)) : [];
 }
 
 /** A cached line's own shaped width — 0 for a blank line. */
@@ -544,14 +555,33 @@ function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number)
   }
 }
 
+/** Standard word-processor default tab interval (0.5in) — used whenever a tab lands past every custom stop, or a paragraph has none. */
+const DEFAULT_TAB_STOP_PT = 36;
+
+/** First of `customStopsAscending` greater than `cursorX`, or the next multiple of `defaultIntervalPt` past it if none — `customStopsAscending` must already be sorted ascending (callers pre-sort/filter, see emitParagraph). */
+function nextTabStop(cursorX: number, customStopsAscending: number[], defaultIntervalPt: number): number {
+  for (const stop of customStopsAscending) if (stop > cursorX) return stop;
+  return (Math.floor(cursorX / defaultIntervalPt) + 1) * defaultIntervalPt;
+}
+
 /**
  * Greedy line breaking over an already-shaped, paragraph-relative glyph
  * stream (see shapeParagraph): walk the glyphs against UAX #14 break
  * opportunities, cutting at the last legal break whenever the next glyph
  * would overflow maxWidthPt. Run boundaries (style changes) don't affect
  * this — it's unaware of which font any glyph came from.
+ *
+ * A literal tab character is a special case: its "advance" isn't the
+ * font's own (usually zero-width or .notdef) shaped glyph — it's
+ * recomputed here as a jump to `nextTabStop`, which depends on the tab's
+ * OWN cursorX. That jump deliberately never triggers this function's own
+ * overflow/line-wrap check (`!isTab &&` below): the jump target depends on
+ * cursorX, which a wrap would itself change first, so wrapping ON the tab
+ * would need the jump recomputed against the POST-wrap cursorX — instead
+ * of that circularity, an oversized tab just runs past maxWidthPt, same
+ * "let it overflow" behavior most editors give a large tab.
  */
-function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt: number, justify: boolean): Line[] {
+function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt: number, justify: boolean, tabStopsRelativePt: number[]): Line[] {
   if (text.length === 0) return [{ glyphs: [], charStart: 0, charEnd: 0 }];
 
   const breakPositions = new Set(findBreakOpportunities(text).map((b) => b.position));
@@ -564,14 +594,15 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
   let lastBreakX = 0;
 
   for (const g of glyphs) {
-    const advance = g.advance;
+    const isTab = text[g.cluster] === "\t";
+    const advance = isTab ? nextTabStop(cursorX, tabStopsRelativePt, DEFAULT_TAB_STOP_PT) - cursorX : g.advance;
 
     if (lineGlyphs.length > 0 && breakPositions.has(g.cluster)) {
       lastBreakIndex = lineGlyphs.length;
       lastBreakX = cursorX;
     }
 
-    if (cursorX + advance > maxWidthPt && lineGlyphs.length > 0) {
+    if (!isTab && cursorX + advance > maxWidthPt && lineGlyphs.length > 0) {
       if (lastBreakIndex > 0) {
         const overflow = lineGlyphs.slice(lastBreakIndex);
         rawLines.push(lineGlyphs.slice(0, lastBreakIndex));
@@ -598,6 +629,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
       strike: g.strike,
       color: g.color,
       baselineShiftPt: g.baselineShiftPt,
+      isTab,
     });
     cursorX += advance;
   }
@@ -795,16 +827,19 @@ export function layoutDocument(
     fontSizePt: number,
     forceBold: boolean,
     align: AlignValue,
+    tabStopsRelativePt: number[],
   ): CachedLine[] {
+    const tabStopsKey = tabStopsRelativePt.join(",");
     const existing = cache?.paragraphs.get(node);
-    if (existing && existing.depth === depth && existing.width === widthAtDepth && existing.align === align) return existing.lines;
+    if (existing && existing.depth === depth && existing.width === widthAtDepth && existing.align === align && existing.tabStops === tabStopsKey)
+      return existing.lines;
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
     const paragraphGlyphs = shapeParagraph(styleRuns, resolveFontSet, fontSizePt);
-    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify");
+    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify", tabStopsRelativePt);
     const built = buildCachedLines(lines);
-    cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, lines: built });
+    cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, tabStops: tabStopsKey, lines: built });
     return built;
   }
 
@@ -1025,8 +1060,19 @@ export function layoutDocument(
     // CSS's own text-indent makes. Avoids reworking layoutParagraphLines'
     // single maxWidthPt signature for what's a rare, usually-small offset.
     const firstLineIndent = override ? 0 : indentFirstLineOf(node);
+    // Tab stops are stored absolute (points from margin.left) but
+    // layoutParagraphLines works in paragraph-relative coordinates (cursorX
+    // starts at 0 at the paragraph's own, already-indented, left edge) —
+    // convert here, same table-cell scope cut as indent above (override
+    // paragraphs just get the 36pt default interval, no custom stops).
+    const tabStopsRelativePt = override
+      ? []
+      : tabStopsOf(node)
+          .map((t) => t - originXAtDepth)
+          .filter((t) => t > 0)
+          .sort((a, b) => a - b);
     const align = alignOf(node);
-    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align);
+    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align, tabStopsRelativePt);
     let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
@@ -1213,7 +1259,10 @@ export function layoutDocument(
         const paraContentStart = cellContentStart + paraOffset + 1;
         const metrics = computeLineMetrics(para, 0);
         const align = alignOf(para);
-        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold, align);
+        // Table cells are out of scope for tab stops in v1 (same cut as
+        // indent, see emitParagraph) — always the empty array, so a tab
+        // character here just uses the 36pt default interval.
+        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold, align, []);
         cachedLines.forEach((line, lineIndex) => {
           stream.push({
             contentStart: paraContentStart,

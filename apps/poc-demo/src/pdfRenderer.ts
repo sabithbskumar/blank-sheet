@@ -131,6 +131,10 @@ export async function renderToPdf(
       ];
 
       for (const glyph of item.glyphs) {
+        // A tab's synthetic glyph carries a real position/advance for
+        // hit-testing but paints nothing — its own shaped glyphId is
+        // meaningless.
+        if (glyph.isTab) continue;
         const x = item.originX + glyph.x;
         const y = pageHeight - (item.originY + glyph.y);
         ops.push(setTextMatrix(1, 0, 0, 1, x, y));

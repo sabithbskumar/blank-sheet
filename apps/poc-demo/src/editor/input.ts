@@ -270,6 +270,16 @@ export function setupInput(
         if (cmd(state)) {
           e.preventDefault();
           cmd(state, dispatch);
+          return;
+        }
+        // Plain paragraph/heading context (not a table, not a list item):
+        // Tab inserts a literal tab character, which the layout engine
+        // advances to the paragraph's own ruler-placed tab stops (or the
+        // 36pt default). Shift+Tab has nothing to "un-indent" via keyboard
+        // here, so it stays a no-op, matching Word.
+        if (!e.shiftKey) {
+          e.preventDefault();
+          dispatch(state.tr.insertText("\t"));
         }
         return;
       }

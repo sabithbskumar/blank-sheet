@@ -128,6 +128,9 @@ export function paintPageToContext(
     // winding, and it keeps both renderers' painting structure identical.
     const runPath = new Path2D();
     for (const glyph of item.glyphs) {
+      // A tab's synthetic glyph carries a real position/advance for hit-testing
+      // but paints nothing — its own shaped glyphId is meaningless.
+      if (glyph.isTab) continue;
       addGlyphToPath(runPath, font, item, glyph);
     }
     ctx.fill(runPath);
