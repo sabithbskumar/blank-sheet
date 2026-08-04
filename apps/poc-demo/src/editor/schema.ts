@@ -140,5 +140,10 @@ export const schema = new Schema({
     // manual "clear the other one first" step needed anywhere that sets it.
     superscript: { excludes: "superscript subscript" },
     subscript: { excludes: "superscript subscript" },
+    // Same mutual-exclusion convention as superscript/subscript — Word's
+    // own Font dialog treats "Small caps" and "All caps" as alternatives,
+    // never both applied to the same run.
+    allCaps: { excludes: "allCaps smallCaps" },
+    smallCaps: { excludes: "allCaps smallCaps" },
   },
 });

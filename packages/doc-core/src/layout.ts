@@ -50,6 +50,10 @@ interface StyleRun {
   family: string | null;
   /** From a superscript/subscript mark (mutually exclusive at the schema level, via `excludes`); "normal" means neither. Shrinks the run's resolved font size and shifts its baseline — see shapeParagraph. */
   script: ScriptValue;
+  /** From an allCaps mark — every character in the run shapes as its uppercase form, same size throughout. Mutually exclusive with smallCaps at the schema level. */
+  allCaps: boolean;
+  /** From a smallCaps mark — every character shapes as its uppercase form too, but a glyph whose ORIGINAL character was lowercase renders at SMALL_CAPS_RATIO of the run's size (an actual uppercase letter, digit, or punctuation stays full size) — see shapeParagraph. */
+  smallCaps: boolean;
 }
 
 type ScriptValue = "normal" | "super" | "sub";
@@ -62,6 +66,8 @@ type ScriptValue = "normal" | "super" | "sub";
 const SCRIPT_SIZE_RATIO = 0.7;
 const SUPERSCRIPT_SHIFT_RATIO = 1 / 3;
 const SUBSCRIPT_SHIFT_RATIO = 1 / 6;
+/** Standard typographic small-caps sizing (~70-80% of the run's own size) — applied per-glyph to whichever characters were originally lowercase, see shapeParagraph. */
+const SMALL_CAPS_RATIO = 0.75;
 
 /** A shaped glyph, still paragraph-relative (not yet placed on a line). */
 interface ParagraphGlyph {
@@ -328,6 +334,12 @@ function isUnderline(node: PMNode): boolean {
 function isStrike(node: PMNode): boolean {
   return node.marks.some((m) => m.type.name === "strike");
 }
+function isAllCaps(node: PMNode): boolean {
+  return node.marks.some((m) => m.type.name === "allCaps");
+}
+function isSmallCaps(node: PMNode): boolean {
+  return node.marks.some((m) => m.type.name === "smallCaps");
+}
 /** superscript/subscript are schema-level mutually exclusive (see schema.ts's `excludes`), so a node never carries both — "super" wins if it somehow did. */
 function scriptOf(node: PMNode): ScriptValue {
   if (node.marks.some((m) => m.type.name === "superscript")) return "super";
@@ -379,6 +391,8 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       const color = colorOf(child);
       const family = familyOf(child);
       const script = scriptOf(child);
+      const allCaps = isAllCaps(child);
+      const smallCaps = isSmallCaps(child);
       const last = runs[runs.length - 1];
       if (
         last &&
@@ -389,11 +403,13 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
         last.fontSizePt === fontSizePt &&
         last.color === color &&
         last.family === family &&
-        last.script === script
+        last.script === script &&
+        last.allCaps === allCaps &&
+        last.smallCaps === smallCaps
       ) {
         last.text += text;
       } else {
-        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color, family, script });
+        runs.push({ text, startOffset: offset, bold, italic, underline, strike, fontSizePt, color, family, script, allCaps, smallCaps });
       }
     }
     offset += child.nodeSize;
@@ -410,6 +426,8 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
       color: null,
       family: null,
       script: "normal",
+      allCaps: false,
+      smallCaps: false,
     });
   }
   return runs;
@@ -435,12 +453,30 @@ function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null
     const runFontSizePt = scripted ? baseFontSizePt * SCRIPT_SIZE_RATIO : baseFontSizePt;
     const baselineShiftPt =
       run.script === "super" ? -baseFontSizePt * SUPERSCRIPT_SHIFT_RATIO : run.script === "sub" ? baseFontSizePt * SUBSCRIPT_SHIFT_RATIO : 0;
-    const scale = runFontSizePt / font.unitsPerEm;
-    for (const g of shapeText(font, run.text)) {
+    // Neither allCaps nor smallCaps touch the stored document text — only
+    // what gets shaped/painted. Shaping the uppercased form directly (not
+    // just painting glyphs bigger/smaller) is what makes a lowercase "fi"
+    // ligature correctly shape as separate "F"/"I" glyphs instead of a
+    // still-ligated-but-scaled mess. `g.cluster` on the shaped result
+    // still indexes into this uppercased string; since ordinary
+    // uppercasing is 1:1 for the vast majority of real text, that stays a
+    // valid offset into `run.text` too — a rare length-changing case (e.g.
+    // German "ß" -> "SS") is a known, accepted edge case, not handled
+    // specially.
+    const shapedText = run.allCaps || run.smallCaps ? run.text.toUpperCase() : run.text;
+    for (const g of shapeText(font, shapedText)) {
+      // smallCaps only shrinks a glyph whose ORIGINAL character was
+      // actually lowercase (a letter with a distinct upper/lower form) —
+      // a character already uppercase, a digit, or punctuation stays at
+      // the run's full size, matching real small-caps typography.
+      const originalChar = run.text[g.cluster] ?? "";
+      const isShrunkForSmallCaps = run.smallCaps && originalChar !== originalChar.toUpperCase();
+      const glyphFontSizePt = isShrunkForSmallCaps ? runFontSizePt * SMALL_CAPS_RATIO : runFontSizePt;
+      const scale = glyphFontSizePt / font.unitsPerEm;
       out.push({
         glyphId: g.glyphId,
         cluster: run.startOffset + g.cluster,
-        fontSizePt: runFontSizePt,
+        fontSizePt: glyphFontSizePt,
         advance: g.xAdvance * scale,
         fontId: font.id,
         underline: run.underline,

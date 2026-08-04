@@ -110,6 +110,8 @@ const underlineBtn = document.getElementById("underlineBtn") as HTMLButtonElemen
 const strikeBtn = document.getElementById("strikeBtn") as HTMLButtonElement;
 const superscriptBtn = document.getElementById("superscriptBtn") as HTMLButtonElement;
 const subscriptBtn = document.getElementById("subscriptBtn") as HTMLButtonElement;
+const allCapsBtn = document.getElementById("allCapsBtn") as HTMLButtonElement;
+const smallCapsBtn = document.getElementById("smallCapsBtn") as HTMLButtonElement;
 const colorInputEl = document.getElementById("colorInput") as HTMLInputElement;
 const bulletListBtn = document.getElementById("bulletListBtn") as HTMLButtonElement;
 const orderedListBtn = document.getElementById("orderedListBtn") as HTMLButtonElement;
@@ -423,6 +425,8 @@ function render(): void {
   underlineBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.underline));
   strikeBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.strike));
   superscriptBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.superscript));
+  allCapsBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.allCaps));
+  smallCapsBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.smallCaps));
   subscriptBtn.classList.toggle("active", isMarkActive(editorState, schema.marks.subscript));
   const currentColor = colorAt(editorState, BODY_COLOR_HEX);
   // "mixed" has no honest single-swatch representation on a native color
@@ -692,6 +696,14 @@ async function main(): Promise<void> {
   subscriptBtn.onclick = () => {
     controller.focus();
     dispatch(toggleMark(editorState, schema.marks.subscript));
+  };
+  allCapsBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.allCaps));
+  };
+  smallCapsBtn.onclick = () => {
+    controller.focus();
+    dispatch(toggleMark(editorState, schema.marks.smallCaps));
   };
   colorInputEl.onchange = () => {
     controller.focus();
@@ -1224,6 +1236,18 @@ async function main(): Promise<void> {
   };
 
   /**
+   * mammoth parses docx's `w:smallCaps`/`w:caps` run properties internally
+   * but has no DEFAULT HTML mapping for either (confirmed: without this,
+   * both vanish from convertToHtml's output entirely, unlike bold/italic/
+   * underline/strikethrough/sub/superscript, which all have a built-in
+   * fallback tag even with no style map). This opts them into the exact
+   * same inline-style vocabulary clipboard.ts's walkHtml already parses —
+   * font-variant:small-caps / text-transform:uppercase — matching what
+   * odtImport.ts emits for the same ODF properties too.
+   */
+  const DOCX_STYLE_MAP = ["small-caps => span[style='font-variant:small-caps']", "all-caps => span[style='text-transform:uppercase']"];
+
+  /**
    * Converts the picked .docx to HTML via mammoth (style/list/table-aware,
    * but one-way and lossy — mammoth targets clean semantic HTML, not exact
    * Word layout, and this app re-paginates everything with its own layout
@@ -1238,7 +1262,7 @@ async function main(): Promise<void> {
     if (!file) return;
     file
       .arrayBuffer()
-      .then((arrayBuffer) => mammoth.convertToHtml({ arrayBuffer }))
+      .then((arrayBuffer) => mammoth.convertToHtml({ arrayBuffer }, { styleMap: DOCX_STYLE_MAP }))
       .then((result) => {
         const nodes = parseHtmlToNodes(result.value);
         loadDocument(createStateFromNodes(nodes));

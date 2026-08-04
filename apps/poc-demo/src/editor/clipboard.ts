@@ -24,9 +24,17 @@ function renderTextNode(node: PMNode): string {
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
   const colorMark = schema.marks["color"]!.isInSet(node.marks);
   const fontFamilyMark = schema.marks["fontFamily"]!.isInSet(node.marks);
+  const allCapsMark = schema.marks["allCaps"]!.isInSet(node.marks);
+  const smallCapsMark = schema.marks["smallCaps"]!.isInSet(node.marks);
   const styleParts: string[] = [];
   if (fontSizeMark) styleParts.push(`font-size:${fontSizeMark.attrs["size"] as number}pt`);
   if (colorMark) styleParts.push(`color:${colorMark.attrs["color"] as string}`);
+  // Standard CSS properties, not a semantic tag (there isn't one) — also
+  // what odtImport.ts reads/writes directly (ODF's own fo:text-transform/
+  // fo:font-variant use these exact same names) and what main.ts's mammoth
+  // styleMap for docx import is configured to emit.
+  if (allCapsMark) styleParts.push("text-transform:uppercase");
+  if (smallCapsMark) styleParts.push("font-variant:small-caps");
   // Written as the real, human-readable family name (not the mark's own
   // FontOption id) so pasting into another app carries a font-family an
   // ordinary browser can actually use — parseFontFamilyId reverses this by
@@ -218,6 +226,9 @@ function rewrapBareListItems(slice: Slice, doc: PMNode, from: number): Slice {
 
 type ScriptValue = "normal" | "super" | "sub";
 
+/** Mirrors ScriptValue's own tri-state shape — allCaps/smallCaps are mutually exclusive at the schema level (see schema.ts's `excludes`), so representing them as one three-way value here (rather than two independent booleans) makes it structurally impossible to ever end up with both flagged at once, the same reason `script` isn't two separate `superscript`/`subscript` booleans either. */
+type CapsValue = "normal" | "all" | "small";
+
 interface HtmlRun {
   text: string;
   strong: boolean;
@@ -228,6 +239,7 @@ interface HtmlRun {
   color: string | null;
   fontFamily: string | null;
   script: ScriptValue;
+  caps: CapsValue;
 }
 
 const PX_PER_PT = 4 / 3;
@@ -304,6 +316,18 @@ function parseFontFamilyId(el: Element): string | null {
   return option ? option.id : null;
 }
 
+/** `<span style="text-transform:uppercase">` — what renderTextNode/odtImport.ts both emit, and the mammoth styleMap in main.ts is configured to produce for a docx `w:caps` run. */
+function parseTextTransformUppercase(el: Element): boolean {
+  const style = el.getAttribute("style");
+  return !!style && /(?:^|;)\s*text-transform:\s*uppercase/i.test(style);
+}
+
+/** `<span style="font-variant:small-caps">` (also accepts the newer `font-variant-caps` longhand some sources use) — what renderTextNode/odtImport.ts both emit, and the mammoth styleMap in main.ts is configured to produce for a docx `w:smallCaps` run. */
+function parseFontVariantSmallCaps(el: Element): boolean {
+  const style = el.getAttribute("style");
+  return !!style && /(?:^|;)\s*font-variant(?:-caps)?:\s*small-caps/i.test(style);
+}
+
 type TextAlign = "left" | "center" | "right" | "justify";
 
 /** Extracts a block's own alignment from its inline `style` attribute — the shape both mammoth's docx-to-HTML output and odtImport.ts's ODF-to-HTML output would use if they emitted it (mammoth currently doesn't; odtImport.ts does). */
@@ -364,13 +388,14 @@ function walkHtml(root: Node): HtmlBlock[] {
     color: string | null,
     fontFamily: string | null,
     script: ScriptValue,
+    caps: CapsValue,
     depth: number,
   ): void {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script });
+      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script, caps });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -414,8 +439,9 @@ function walkHtml(root: Node): HtmlBlock[] {
       const nextFontSize = parseFontSizePt(el) ?? fontSize;
       const nextColor = parseColorHex(el) ?? color;
       const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
+      const nextCaps: CapsValue = parseTextTransformUppercase(el) ? "all" : parseFontVariantSmallCaps(el) ? "small" : caps;
       for (const child of Array.from(el.childNodes))
-        visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, script, depth + 1);
+        visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, script, nextCaps, depth + 1);
       const current = blocks[blocks.length - 1]!;
       if (current.kind === "paragraph") {
         current.headingLevel = headingLevel;
@@ -429,14 +455,15 @@ function walkHtml(root: Node): HtmlBlock[] {
     const nextUnderline = underline || el.tagName === "U";
     const nextStrike = strike || el.tagName === "S" || el.tagName === "STRIKE" || el.tagName === "DEL";
     // Latest-wins (not OR'd like strong/em): a nested element's own explicit
-    // size/color/family/script overrides an ancestor's, matching real CSS
-    // inheritance — a <sup> inside a <sub> (or vice versa) resolves to
+    // size/color/family/script/caps overrides an ancestor's, matching real
+    // CSS inheritance — a <sup> inside a <sub> (or vice versa) resolves to
     // whichever is innermost, same as the mutual-exclusion the marks
     // themselves enforce once applied to the document.
     const nextFontSize = parseFontSizePt(el) ?? fontSize;
     const nextColor = parseColorHex(el) ?? color;
     const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
     const nextScript: ScriptValue = el.tagName === "SUP" ? "super" : el.tagName === "SUB" ? "sub" : script;
+    const nextCaps: CapsValue = parseTextTransformUppercase(el) ? "all" : parseFontVariantSmallCaps(el) ? "small" : caps;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
     // Captured before recursing so it still names the block this element's
     // own text landed in even after the children loop runs (which may push
@@ -450,7 +477,7 @@ function walkHtml(root: Node): HtmlBlock[] {
     // before it).
     const alignTarget = isBlock ? blocks[blocks.length - 1] : null;
     for (const child of Array.from(el.childNodes))
-      visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, depth + 1);
+      visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, nextCaps, depth + 1);
     if (alignTarget?.kind === "paragraph") {
       const align = parseTextAlign(el);
       if (align) alignTarget.align = align;
@@ -458,7 +485,7 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (isBlock) breakParagraph();
   }
 
-  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, null, "normal", 0);
+  for (const child of Array.from(root.childNodes)) visit(child, false, false, false, false, null, null, null, "normal", "normal", 0);
   // `blocks` always starts pre-seeded with one empty paragraph placeholder
   // (so `currentRuns()` always has somewhere to push text before the first
   // real paragraph break is seen) — dropped here like any other empty
@@ -557,6 +584,8 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
       if (r.fontFamily !== null) marks.push(schema.marks["fontFamily"]!.create({ family: r.fontFamily }));
       if (r.script === "super") marks.push(schema.marks["superscript"]!.create());
       if (r.script === "sub") marks.push(schema.marks["subscript"]!.create());
+      if (r.caps === "all") marks.push(schema.marks["allCaps"]!.create());
+      if (r.caps === "small") marks.push(schema.marks["smallCaps"]!.create());
       return schema.text(r.text, marks);
     });
 }

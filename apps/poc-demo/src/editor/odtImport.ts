@@ -8,6 +8,8 @@ const FO_NS = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
 
 type ScriptValue = "normal" | "super" | "sub";
 type TextAlign = "left" | "center" | "right" | "justify";
+/** Mirrors clipboard.ts's own CapsValue — allCaps/smallCaps are mutually exclusive at the schema level, so one three-way value here (not two independent booleans) makes both-at-once structurally impossible. */
+type CapsValue = "normal" | "all" | "small";
 
 interface TextProps {
   bold: boolean;
@@ -17,6 +19,7 @@ interface TextProps {
   script: ScriptValue;
   fontSizePt: number | null;
   color: string | null;
+  caps: CapsValue;
 }
 
 const EMPTY_PROPS: TextProps = {
@@ -27,6 +30,7 @@ const EMPTY_PROPS: TextProps = {
   script: "normal",
   fontSizePt: null,
   color: null,
+  caps: "normal",
 };
 
 interface StyleDef {
@@ -78,6 +82,14 @@ function parseTextProps(styleEl: Element): Partial<TextProps> {
   }
   const color = attr(tp, FO_NS, "color");
   if (color && /^#[0-9a-fA-F]{6}$/.test(color)) props.color = color.toLowerCase();
+  // Confirmed via a real LibreOffice-generated .odt: ODF uses these exact
+  // property names/values (fo:text-transform="uppercase",
+  // fo:font-variant="small-caps") — same CSS property names odtImport.ts's
+  // own HTML output and clipboard.ts's parser already share.
+  const textTransform = attr(tp, FO_NS, "text-transform");
+  const fontVariant = attr(tp, FO_NS, "font-variant");
+  if (textTransform === "uppercase") props.caps = "all";
+  else if (fontVariant === "small-caps") props.caps = "small";
   return props;
 }
 
@@ -197,6 +209,8 @@ function wrapRun(text: string, props: TextProps): string {
   const styleParts: string[] = [];
   if (props.fontSizePt !== null) styleParts.push(`font-size:${props.fontSizePt}pt`);
   if (props.color !== null) styleParts.push(`color:${props.color}`);
+  if (props.caps === "all") styleParts.push("text-transform:uppercase");
+  if (props.caps === "small") styleParts.push("font-variant:small-caps");
   if (styleParts.length > 0) out = `<span style="${styleParts.join(";")}">${out}</span>`;
   return out;
 }
