@@ -71,6 +71,7 @@ import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, selectionRectsFor 
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
+import { convertOdtToHtml } from "./editor/odtImport.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -85,6 +86,8 @@ const openBtn = document.getElementById("openBtn") as HTMLButtonElement;
 const openFileInput = document.getElementById("openFileInput") as HTMLInputElement;
 const importDocxBtn = document.getElementById("importDocxBtn") as HTMLButtonElement;
 const importDocxFileInput = document.getElementById("importDocxFileInput") as HTMLInputElement;
+const importOdtBtn = document.getElementById("importOdtBtn") as HTMLButtonElement;
+const importOdtFileInput = document.getElementById("importOdtFileInput") as HTMLInputElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
@@ -1207,6 +1210,33 @@ async function main(): Promise<void> {
         loadDocument(createStateFromNodes(nodes));
         const note = result.messages.length > 0 ? ` (${result.messages.length} formatting note(s) — some styling may not have carried over)` : "";
         resultEl.textContent = `Imported ${file.name}${note}.`;
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+      });
+  };
+
+  importOdtBtn.onclick = () => {
+    importOdtFileInput.click();
+  };
+
+  /**
+   * Same shape as the docx import above, minus mammoth — there's no
+   * mammoth-equivalent for ODF, so `convertOdtToHtml` hand-rolls the
+   * content.xml walk (see odtImport.ts), but converges on the exact same
+   * HTML vocabulary and the same `parseHtmlToNodes` pipeline from there.
+   */
+  importOdtFileInput.onchange = () => {
+    const file = importOdtFileInput.files?.[0];
+    importOdtFileInput.value = "";
+    if (!file) return;
+    file
+      .arrayBuffer()
+      .then((arrayBuffer) => convertOdtToHtml(arrayBuffer))
+      .then((html) => {
+        const nodes = parseHtmlToNodes(html);
+        loadDocument(createStateFromNodes(nodes));
+        resultEl.textContent = `Imported ${file.name}.`;
       })
       .catch((err: unknown) => {
         resultEl.textContent = `Couldn't import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;

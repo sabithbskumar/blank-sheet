@@ -39,6 +39,11 @@ function renderTextNode(node: PMNode): string {
   return text;
 }
 
+/** Omits the attribute entirely for "left" (the schema default) so plain unaligned content round-trips as plain `<p>`/`<h#>`, matching what `parseTextAlign` on the way back in treats as "no explicit alignment". */
+function alignStyleAttr(align: string): string {
+  return align && align !== "left" ? ` style="text-align:${align}"` : "";
+}
+
 /**
  * Hand-rolled serializer — avoids ProseMirror's DOMSerializer, which expects
  * a live DOM Document to build into, and this app has no DOM editing
@@ -73,7 +78,7 @@ export function serializeSliceToHtml(slice: Slice): string {
       node.content.forEach((child) => {
         if (child.isText) inner += renderTextNode(child);
       });
-      paragraphs.push(`<p>${inner}</p>`);
+      paragraphs.push(`<p${alignStyleAttr(node.attrs["align"] as string)}>${inner}</p>`);
     } else if (node.type === schema.nodes["heading"]) {
       flushInline();
       let inner = "";
@@ -81,7 +86,7 @@ export function serializeSliceToHtml(slice: Slice): string {
         if (child.isText) inner += renderTextNode(child);
       });
       const level = node.attrs["level"] as number;
-      paragraphs.push(`<h${level}>${inner}</h${level}>`);
+      paragraphs.push(`<h${level}${alignStyleAttr(node.attrs["align"] as string)}>${inner}</h${level}>`);
     } else if (node.type === schema.nodes["table"]) {
       flushInline();
       paragraphs.push(serializeTable(node));
@@ -299,8 +304,20 @@ function parseFontFamilyId(el: Element): string | null {
   return option ? option.id : null;
 }
 
+type TextAlign = "left" | "center" | "right" | "justify";
+
+/** Extracts a block's own alignment from its inline `style` attribute — the shape both mammoth's docx-to-HTML output and odtImport.ts's ODF-to-HTML output would use if they emitted it (mammoth currently doesn't; odtImport.ts does). */
+function parseTextAlign(el: Element): TextAlign | null {
+  const style = el.getAttribute("style");
+  if (!style) return null;
+  const match = /(?:^|;)\s*text-align:\s*([^;]+)/i.exec(style);
+  if (!match) return null;
+  const value = match[1]!.trim().toLowerCase();
+  return value === "left" || value === "center" || value === "right" || value === "justify" ? value : null;
+}
+
 type HtmlBlock =
-  | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number }
+  | { kind: "paragraph"; runs: HtmlRun[]; headingLevel: number; align: TextAlign }
   | { kind: "table"; el: Element }
   | { kind: "list"; el: Element }
   | { kind: "hr" }
@@ -327,14 +344,14 @@ function isPageBreakElement(el: Element): boolean {
 const HEADING_TAG_LEVEL: Record<string, number> = { H1: 1, H2: 2, H3: 3, H4: 4, H5: 5, H6: 6 };
 
 function walkHtml(root: Node): HtmlBlock[] {
-  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [], headingLevel: 0 }];
+  const blocks: HtmlBlock[] = [{ kind: "paragraph", runs: [], headingLevel: 0, align: "left" }];
   const currentRuns = (): HtmlRun[] | null => {
     const last = blocks[blocks.length - 1]!;
     return last.kind === "paragraph" ? last.runs : null;
   };
   const breakParagraph = (): void => {
     const last = blocks[blocks.length - 1];
-    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+    if (last?.kind === "paragraph" && last.runs.length > 0) blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
   };
 
   function visit(
@@ -366,25 +383,25 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (el.tagName === "TABLE") {
       breakParagraph();
       blocks.push({ kind: "table", el });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
       return;
     }
     if (el.tagName === "HR") {
       breakParagraph();
       blocks.push({ kind: "hr" });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
       return;
     }
     if (isPageBreakElement(el)) {
       breakParagraph();
       blocks.push({ kind: "pagebreak" });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
       return;
     }
     if (el.tagName === "UL" || el.tagName === "OL") {
       breakParagraph();
       blocks.push({ kind: "list", el });
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
       return;
     }
     const headingLevel = HEADING_TAG_LEVEL[el.tagName];
@@ -400,8 +417,11 @@ function walkHtml(root: Node): HtmlBlock[] {
       for (const child of Array.from(el.childNodes))
         visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, script, depth + 1);
       const current = blocks[blocks.length - 1]!;
-      if (current.kind === "paragraph") current.headingLevel = headingLevel;
-      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0 });
+      if (current.kind === "paragraph") {
+        current.headingLevel = headingLevel;
+        current.align = parseTextAlign(el) ?? current.align;
+      }
+      blocks.push({ kind: "paragraph", runs: [], headingLevel: 0, align: "left" });
       return;
     }
     const nextStrong = strong || el.tagName === "STRONG" || el.tagName === "B";
@@ -418,8 +438,23 @@ function walkHtml(root: Node): HtmlBlock[] {
     const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
     const nextScript: ScriptValue = el.tagName === "SUP" ? "super" : el.tagName === "SUB" ? "sub" : script;
     const isBlock = HTML_BLOCK_TAGS.has(el.tagName);
+    // Captured before recursing so it still names the block this element's
+    // own text landed in even after the children loop runs (which may push
+    // further blocks of its own, e.g. a nested <table>) — same
+    // "tag the block that was just filled, not whatever's current
+    // afterward" concern the heading branch above handles by isolating into
+    // a fresh block first; a plain P/DIV isn't isolated that way (its text
+    // can merge with whatever preceded it), so this is a best-effort target,
+    // sufficient for the common case (mammoth/odtImport.ts always emit a
+    // clean top-level `<p style="text-align:...">` with nothing dangling
+    // before it).
+    const alignTarget = isBlock ? blocks[blocks.length - 1] : null;
     for (const child of Array.from(el.childNodes))
       visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, depth + 1);
+    if (alignTarget?.kind === "paragraph") {
+      const align = parseTextAlign(el);
+      if (align) alignTarget.align = align;
+    }
     if (isBlock) breakParagraph();
   }
 
@@ -446,7 +481,7 @@ function parseSpanAttr(el: Element, name: string): number {
 
 function parseTableCell(cellEl: Element): PMNode {
   const paragraphBlocks = walkHtml(cellEl).filter((b): b is Extract<HtmlBlock, { kind: "paragraph" }> => b.kind === "paragraph" && b.runs.length > 0);
-  const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs)) : [schema.node("paragraph")];
+  const content = paragraphBlocks.length > 0 ? paragraphBlocks.map((b) => runsToParagraphNode(b.runs, b.align)) : [schema.node("paragraph")];
   const colspan = parseSpanAttr(cellEl, "colspan");
   const rowspan = parseSpanAttr(cellEl, "rowspan");
   return schema.node("table_cell", { colspan, rowspan }, content);
@@ -488,7 +523,7 @@ function parseTableElement(tableEl: Element): PMNode | null {
 function parseListItemElement(liEl: Element): PMNode {
   const children: PMNode[] = [];
   for (const block of walkHtml(liEl)) {
-    if (block.kind === "paragraph") children.push(runsToParagraphNode(block.runs));
+    if (block.kind === "paragraph") children.push(runsToParagraphNode(block.runs, block.align));
     else if (block.kind === "list") {
       const listNode = parseListElement(block.el);
       if (listNode) children.push(listNode);
@@ -527,15 +562,15 @@ function runsToTextNodes(runs: HtmlRun[]): PMNode[] {
 }
 
 /** Table cells and list items only ever hold plain paragraphs (their content models don't include heading) — any heading level walkHtml assigned in that context is deliberately dropped. */
-function runsToParagraphNode(runs: HtmlRun[]): PMNode {
-  return schema.node("paragraph", null, runsToTextNodes(runs));
+function runsToParagraphNode(runs: HtmlRun[], align: TextAlign = "left"): PMNode {
+  return schema.node("paragraph", { align }, runsToTextNodes(runs));
 }
 
 /** Top-level (or nested-list-item-leading-text) content: a heading level > 0 produces a real `heading` node instead of a `paragraph`, so pasted `<h1>`-`<h6>` text keeps its level. */
-function runsToBlockNode(runs: HtmlRun[], headingLevel: number): PMNode {
+function runsToBlockNode(runs: HtmlRun[], headingLevel: number, align: TextAlign = "left"): PMNode {
   const children = runsToTextNodes(runs);
-  if (headingLevel > 0) return schema.node("heading", { level: headingLevel }, children);
-  return schema.node("paragraph", null, children);
+  if (headingLevel > 0) return schema.node("heading", { level: headingLevel, align }, children);
+  return schema.node("paragraph", { align }, children);
 }
 
 /**
@@ -566,7 +601,7 @@ export function parseHtmlToSlice(html: string): Slice | null {
       if (b.kind === "list") return parseListElement(b.el);
       if (b.kind === "hr") return schema.node("horizontal_rule");
       if (b.kind === "pagebreak") return schema.node("page_break");
-      return runsToBlockNode(b.runs, b.headingLevel);
+      return runsToBlockNode(b.runs, b.headingLevel, b.align);
     })
     .filter((n): n is PMNode => n !== null);
   if (nodes.length === 0) return null;
