@@ -69,6 +69,79 @@
         gap: 24px;
         align-items: center;
       }
+      /*
+       * Normal document flow (not position:fixed) — sits right before
+       * #pages, in the same full-width containing block #pages' own
+       * flex `align-items: center` centers its page-wrappers within, so
+       * `margin: 0 auto` against an explicit (JS-set) width lines this up
+       * with the current page for free. Nothing else in this app's
+       * toolbar/page area is actually pinned during scroll either, so this
+       * scrolling away together with the toolbar is consistent, not a
+       * regression from some other element's own behavior.
+       */
+      #rulerBar {
+        position: relative;
+        display: block;
+        height: 28px;
+        margin: 0 auto 8px;
+      }
+      #rulerBar.ruler-inactive {
+        visibility: hidden;
+      }
+      .ruler-canvas {
+        display: block;
+        background: #f5f5f5;
+      }
+      .ruler-markers {
+        position: absolute;
+        top: 0;
+        left: 0;
+        height: 28px;
+        pointer-events: auto;
+      }
+      .ruler-marker {
+        position: absolute;
+        width: 0;
+        height: 0;
+        cursor: ew-resize;
+      }
+      .ruler-marker-firstline {
+        top: 0;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-top: 6px solid #1a56db;
+        transform: translateX(-5px);
+      }
+      .ruler-marker-hanging {
+        top: 10px;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-bottom: 6px solid #1a56db;
+        transform: translateX(-5px);
+      }
+      .ruler-marker-left {
+        top: 18px;
+        width: 8px;
+        height: 6px;
+        background: #1a56db;
+        transform: translateX(-4px);
+        cursor: move;
+      }
+      .ruler-marker-right {
+        top: 10px;
+        border-left: 5px solid transparent;
+        border-right: 5px solid transparent;
+        border-bottom: 6px solid #b91c1c;
+        transform: translateX(-5px);
+      }
+      .ruler-tabstop {
+        top: 16px;
+        width: 6px;
+        height: 6px;
+        background: #333;
+        transform: translateX(-3px);
+        cursor: pointer;
+      }
       canvas.page {
         background: white;
         box-shadow: 0 1px 4px rgba(0, 0, 0, 0.3);

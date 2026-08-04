@@ -31,6 +31,7 @@ import {
   fontSizeAt,
   footerTextAt,
   headingLevelAt,
+  indentAt,
   insertHorizontalRule,
   insertPageBreak,
   insertTable,
@@ -38,6 +39,7 @@ import {
   isListActive,
   isMarkActive,
   lineHeightAt,
+  listDepthAt,
   marginAt,
   mergeCells,
   orientationAt,
@@ -50,23 +52,28 @@ import {
   setFontFamily,
   setFontSize,
   setFooterText,
+  setIndent,
   setLineHeight,
   setMargin,
   setOrientation,
   setPageSize,
   setSelectionAt,
+  setTabStops,
   splitCell,
+  tabStopsAt,
   toggleHeading,
   toggleList,
   toggleMark,
   wordRangeAt,
   type AlignValue,
+  type IndentValue,
   type TableLocation,
 } from "./editor/state.js";
 import { setupInput, type EditorController } from "./editor/input.js";
 import { findMatches, type TextMatch } from "./editor/find.js";
 import { buildToc } from "./editor/toc.js";
 import { EditorOverlay } from "./editor/overlay.js";
+import { Ruler } from "./editor/ruler.js";
 import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
@@ -237,6 +244,28 @@ let currentMatchIndex = -1;
 let searchAnchorPos = 0;
 const overlay = new EditorOverlay();
 const pageScheduler = new PageScheduler(pagesEl, getCssPxPerPt(), getOnScreenPxPerPt());
+// Callbacks close over editorController/dispatch (module-scope bindings
+// assigned later, once setupInput() runs in main()) rather than needing
+// them passed in now — safe, since no drag can start before the app has
+// finished loading.
+const ruler = new Ruler({
+  onInteractionStart: () => editorController?.focus(),
+  onIndentDrag: (indent: IndentValue) => setIndent(editorState, dispatch, indent),
+  onAddTabStop: (pt: number) => {
+    setTabStops(editorState, dispatch, [...tabStopsAt(editorState), pt].sort((a, b) => a - b));
+  },
+  onRemoveTabStop: (pt: number) => {
+    setTabStops(
+      editorState,
+      dispatch,
+      tabStopsAt(editorState).filter((t) => t !== pt),
+    );
+  },
+});
+// Right before #pages, in normal document flow — see ruler.ts's render()
+// doc comment for why this (not position:fixed) is the right positioning
+// scheme in this app.
+pagesEl.before(ruler.el);
 recorder.init(() => editorState);
 
 let activeAbortController: AbortController | null = null;
@@ -418,6 +447,11 @@ function render(): void {
   deleteRowBtn.disabled = !inTable;
   deleteColumnBtn.disabled = !inTable;
   deleteTableBtn.disabled = !inTable;
+
+  // Table cells are out of scope for indent/tab-stops in v1 (see
+  // emitParagraph's own comment in doc-core) — no target wrapper there
+  // hides the ruler's marker layer entirely.
+  ruler.render(pageStyle, listDepthAt(editorState), indentAt(editorState), tabStopsAt(editorState), caret !== null && !inTable);
 
   resultEl.textContent = `${displayList.pages.length} page(s) — body font "${BODY_FONT_OPTION.family}".`;
 }
