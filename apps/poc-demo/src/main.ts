@@ -95,6 +95,8 @@ const importDocxBtn = document.getElementById("importDocxBtn") as HTMLButtonElem
 const importDocxFileInput = document.getElementById("importDocxFileInput") as HTMLInputElement;
 const importOdtBtn = document.getElementById("importOdtBtn") as HTMLButtonElement;
 const importOdtFileInput = document.getElementById("importOdtFileInput") as HTMLInputElement;
+const uploadFontBtn = document.getElementById("uploadFontBtn") as HTMLButtonElement;
+const uploadFontFileInput = document.getElementById("uploadFontFileInput") as HTMLInputElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
@@ -192,10 +194,10 @@ const BODY_COLOR_HEX = `#${[TYPOGRAPHY_STYLE.color.r, TYPOGRAPHY_STYLE.color.g, 
 /** Bumped whenever the shape Save writes (and Open must accept) changes in a non-backwards-compatible way. */
 const SAVE_FORMAT_VERSION = 1;
 
-/** Flattens every loaded family's four faces into one lookup, keyed by the font id each GlyphRunItem/FooterGlyphRunItem carries — renderers/exporters never need to know which family a given fontId belongs to, only that it's in here. */
-function fontsRecord(fontSets: FamilyFontSets): Record<string, LoadedFont> {
+/** Flattens every loaded family's four faces, plus every fallback tier's own four faces, into one lookup keyed by the font id each GlyphRunItem/FooterGlyphRunItem carries — renderers/exporters never need to know which family (or fallback tier) a given fontId belongs to, only that it's in here. Every call site must pass the same fallback tiers used for layout, or fallback glyphs render fine on-screen (a live LoadedFont object) but silently disappear from that call site's PDF (embedFont only embeds what's in this record). */
+function fontsRecord(fontSets: FamilyFontSets, fallbacks: FontSet[]): Record<string, LoadedFont> {
   const out: Record<string, LoadedFont> = {};
-  for (const fontSet of Object.values(fontSets)) {
+  for (const fontSet of [...Object.values(fontSets), ...fallbacks]) {
     out[fontSet.regular.id] = fontSet.regular;
     out[fontSet.bold.id] = fontSet.bold;
     out[fontSet.italic.id] = fontSet.italic;
@@ -222,6 +224,39 @@ function getFontSet(option: FontOption): Promise<FontSet> {
   return pending;
 }
 
+/** Loads Noto Sans directly by file path, deliberately not going through FontOption/getFontSet — those specifically back the user-facing font-family picker, and the fallback font must never appear there (see fixture.ts's FONT_OPTIONS and index.html's font-family <select>, neither of which reference this). */
+function loadFallbackFontSet(): Promise<FontSet> {
+  return (async () => {
+    const [regular, bold, italic, boldItalic] = await Promise.all([
+      loadFont("noto-sans-fallback-regular", "Noto Sans", "/fonts/NotoSans-Regular.ttf"),
+      loadFont("noto-sans-fallback-bold", "Noto Sans", "/fonts/NotoSans-Bold.ttf"),
+      loadFont("noto-sans-fallback-italic", "Noto Sans", "/fonts/NotoSans-Italic.ttf"),
+      loadFont("noto-sans-fallback-bold-italic", "Noto Sans", "/fonts/NotoSans-BoldItalic.ttf"),
+    ]);
+    return { regular, bold, italic, boldItalic };
+  })();
+}
+
+/**
+ * Builds a fallback FontSet from one user-uploaded font file. A single
+ * upload rarely comes with matching bold/italic/boldItalic weights, so
+ * (same "coverage over visual fidelity" call already made for the bundled
+ * Noto Sans tier) the same face is reused for all four slots — a
+ * fallback-rendered character in a bold run won't come out visually bold,
+ * but it renders instead of a tofu box, which is the actual goal.
+ * `URL.createObjectURL`/`loadFont`'s own `fetch()` is how the bytes get in
+ * — no new byte-loading path needed, `loadFont` already just fetches a URL.
+ */
+async function loadCustomFontSet(file: File): Promise<FontSet> {
+  const url = URL.createObjectURL(file);
+  try {
+    const font = await loadFont(`custom-fallback-${Date.now()}`, file.name, url);
+    return { regular: font, bold: font, italic: font, boldItalic: font };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 const firstFontOption = FONT_OPTIONS[0];
 if (!firstFontOption) throw new Error("No font options configured");
 
@@ -232,6 +267,14 @@ const BODY_FONT_OPTION: FontOption = firstFontOption;
 // complexity of loading a family lazily the first time a mark references
 // it (and having nothing to paint with in the meantime).
 let familyFontSets: FamilyFontSets = {};
+/** A broad-coverage font (Noto Sans) used automatically, per-glyph, whenever a run's own font has no glyph for a character — never user-selectable, so it's loaded separately from FONT_OPTIONS/familyFontSets rather than appearing in the family picker. */
+let fallbackFontSet: FontSet | null = null;
+/** An optional second fallback tier, loaded in-memory (not persisted — re-upload after a page reload) from a font file the user picked via the "Upload font" input, for glyphs even Noto Sans doesn't cover (e.g. CJK, which isn't bundled by default — see the plan's size rationale). Tried after fallbackFontSet in shapeParagraph's per-glyph fallback chain. */
+let customFallbackFontSet: FontSet | null = null;
+/** The ordered fallback chain actually passed to layoutDocument/fontsRecord — Noto Sans first, then the user's own upload if one is loaded. */
+function fallbackTiers(): FontSet[] {
+  return [fallbackFontSet, customFallbackFontSet].filter((fs): fs is FontSet => fs !== null);
+}
 let editorState: EditorState = createInitialState(PARAGRAPHS);
 let currentDisplayList: DisplayList | null = null;
 const layoutCache = createLayoutCache();
@@ -342,6 +385,15 @@ declare global {
      * per table once resizing/Add Column are involved).
      */
     __blankSheetPointForCell: (row: number, col: number, tableOccurrence?: number) => DebugPoint | null;
+    /**
+     * The fontId that actually rendered the START of the `occurrence`-th
+     * (0-based) match of `query` — lets e2e specs assert a character was
+     * shaped by a specific font (e.g. the Noto Sans fallback, not a
+     * document's own body font) without any visual pixel inspection. Reads
+     * straight off the last-rendered display list's GlyphRunItems, same
+     * "read the real render output" approach as __blankSheetPointForText.
+     */
+    __blankSheetFontIdForText: (query: string, occurrence?: number) => string | null;
   }
 }
 window.__blankSheetLoadDebugState = (doc, selection) => loadDocument(createStateFromJSON(doc, selection));
@@ -370,13 +422,23 @@ window.__blankSheetPointForCell = (row, col, tableOccurrence = 0) => {
   }
   return null;
 };
+window.__blankSheetFontIdForText = (query, occurrence = 0) => {
+  if (!currentDisplayList) return null;
+  const match = findMatches(editorState.doc, query)[occurrence];
+  if (!match) return null;
+  for (const { run } of allRunsInOrder(currentDisplayList)) {
+    if (match.from < run.docPosStart || match.from >= run.docPosEnd) continue;
+    return run.fontId;
+  }
+  return null;
+};
 
 function render(): void {
   const bodyFontSet = familyFontSets[BODY_FONT_OPTION.id];
-  if (!bodyFontSet) return;
-  const fonts = fontsRecord(familyFontSets);
+  if (!bodyFontSet || !fallbackFontSet) return;
+  const fonts = fontsRecord(familyFontSets, fallbackTiers());
   const pageStyle = buildPageStyle(editorState.doc, TYPOGRAPHY_STYLE);
-  const displayList = layoutDocument(editorState.doc, bodyFontSet, pageStyle, layoutCache, familyFontSets);
+  const displayList = layoutDocument(editorState.doc, bodyFontSet, pageStyle, layoutCache, familyFontSets, fallbackTiers());
   currentDisplayList = displayList;
 
   // Repaints only the page(s) actually on screen synchronously; pages
@@ -601,9 +663,12 @@ async function main(): Promise<void> {
     fontSelectEl.appendChild(el);
   }
 
-  familyFontSets = Object.fromEntries(
-    await Promise.all(FONT_OPTIONS.map(async (option) => [option.id, await getFontSet(option)] as const)),
-  );
+  const [loadedFamilyFontSets, loadedFallbackFontSet] = await Promise.all([
+    Promise.all(FONT_OPTIONS.map(async (option) => [option.id, await getFontSet(option)] as const)).then(Object.fromEntries),
+    loadFallbackFontSet(),
+  ]);
+  familyFontSets = loadedFamilyFontSets;
+  fallbackFontSet = loadedFallbackFontSet;
 
   const controller = setupInput(
     () => editorState,
@@ -1301,6 +1366,36 @@ async function main(): Promise<void> {
       });
   };
 
+  uploadFontBtn.onclick = () => {
+    uploadFontFileInput.click();
+  };
+
+  /**
+   * Loaded purely into JS memory (a HarfBuzz Face/Font over the file's
+   * bytes) as an extra fallback tier — never uploaded anywhere, never
+   * written to the save-file format, gone on page reload. Re-rendering
+   * afterward is what actually applies it: any character in the current
+   * document that was tofu a moment ago gets re-shaped against it the next
+   * time shapeParagraph runs.
+   */
+  uploadFontFileInput.onchange = () => {
+    const file = uploadFontFileInput.files?.[0];
+    uploadFontFileInput.value = "";
+    if (!file) return;
+    loadCustomFontSet(file)
+      .then((fontSet) => {
+        customFallbackFontSet = fontSet;
+        // render() unconditionally overwrites resultEl with its own "N
+        // page(s)" status, so this message must be set AFTER render() to
+        // actually be the one left visible.
+        render();
+        resultEl.textContent = `Loaded ${file.name} as a fallback font for missing glyphs.`;
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't load ${file.name} as a font: ${err instanceof Error ? err.message : String(err)}`;
+      });
+  };
+
   dumpActionsBtn.onclick = () => {
     const dump = recorder.dump(() => editorState);
     const blob = new Blob([JSON.stringify(dump)], { type: "application/json" });
@@ -1314,12 +1409,12 @@ async function main(): Promise<void> {
   };
 
   exportBtn.onclick = async () => {
-    if (!currentDisplayList || Object.keys(familyFontSets).length === 0) return;
+    if (!currentDisplayList || Object.keys(familyFontSets).length === 0 || !fallbackFontSet) return;
     const controller = new AbortController();
     activeAbortController = controller;
     setBusy(true);
     try {
-      const fonts = fontsRecord(familyFontSets);
+      const fonts = fontsRecord(familyFontSets, fallbackTiers());
       const pdfBytes = await renderToPdf(currentDisplayList, fonts, {
         signal: controller.signal,
         onProgress: ({ done, total }) => {
@@ -1359,7 +1454,7 @@ async function main(): Promise<void> {
   };
 
   diffBtn.onclick = async () => {
-    if (!currentDisplayList || Object.keys(familyFontSets).length === 0) return;
+    if (!currentDisplayList || Object.keys(familyFontSets).length === 0 || !fallbackFontSet) return;
     const displayList = currentDisplayList;
     const controller = new AbortController();
     activeAbortController = controller;
@@ -1367,7 +1462,7 @@ async function main(): Promise<void> {
     diffOutputEl.innerHTML = "";
     diffSummaryEl.textContent = "";
     try {
-      const fonts = fontsRecord(familyFontSets);
+      const fonts = fontsRecord(familyFontSets, fallbackTiers());
       const pdfBytes = await renderToPdf(displayList, fonts, {
         signal: controller.signal,
         onProgress: ({ done, total }) => {

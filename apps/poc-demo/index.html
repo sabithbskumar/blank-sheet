@@ -452,6 +452,14 @@
         data-recorder-skip
         hidden
       />
+      <button
+        id="uploadFontBtn"
+        data-recorder-skip
+        title="Load a font file (kept in memory for this session only) as an extra fallback for characters no bundled font covers"
+      >
+        Upload Font
+      </button>
+      <input type="file" id="uploadFontFileInput" accept="font/ttf,font/otf,.ttf,.otf" data-recorder-skip hidden />
       <button id="exportBtn" data-recorder-skip>Export PDF</button>
       <button id="exportHtmlBtn" data-recorder-skip>Export HTML</button>
       <button id="diffBtn" data-recorder-skip>Run Diff Check</button>

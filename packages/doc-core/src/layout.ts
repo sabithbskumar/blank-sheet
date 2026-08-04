@@ -1,6 +1,6 @@
 import type { Node as PMNode } from "prosemirror-model";
 import { pickFont, type FontSet, type LoadedFont } from "./fonts.js";
-import { shapeText } from "./shape.js";
+import { shapeText, type ShapedGlyph } from "./shape.js";
 import { findBreakOpportunities } from "./linebreak.js";
 import type {
   DisplayItem,
@@ -443,7 +443,13 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
  * regular — and, now, its own resolved size (an explicit fontSize mark, or
  * the block's own default when the run doesn't have one).
  */
-function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null) => FontSet, blockFontSizePt: number): ParagraphGlyph[] {
+function shapeParagraph(
+  runs: StyleRun[],
+  resolveFontSet: (family: string | null) => FontSet,
+  blockFontSizePt: number,
+  /** Ordered fallback tiers (e.g. the bundled Noto Sans, then a user-uploaded font) — tried in order per missing-glyph span, first tier that fully covers the span wins; if none do, the LAST tier's (still partly notdef) result is kept rather than trying to merge tiers glyph-by-glyph. Empty array = no fallback. */
+  fallbackFontSets: FontSet[],
+): ParagraphGlyph[] {
   const out: ParagraphGlyph[] = [];
   for (const run of runs) {
     if (run.text.length === 0) continue;
@@ -464,7 +470,11 @@ function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null
     // German "ß" -> "SS") is a known, accepted edge case, not handled
     // specially.
     const shapedText = run.allCaps || run.smallCaps ? run.text.toUpperCase() : run.text;
-    for (const g of shapeText(font, shapedText)) {
+
+    // A glyph carries whichever font actually shaped it — bold/italic still
+    // pick the fallback's own bold/italic face, so a fallback-rendered
+    // character in a bold run doesn't come out visually regular-weight.
+    const pushGlyph = (g: ShapedGlyph, glyphFont: LoadedFont): void => {
       // smallCaps only shrinks a glyph whose ORIGINAL character was
       // actually lowercase (a letter with a distinct upper/lower form) —
       // a character already uppercase, a digit, or punctuation stays at
@@ -472,18 +482,99 @@ function shapeParagraph(runs: StyleRun[], resolveFontSet: (family: string | null
       const originalChar = run.text[g.cluster] ?? "";
       const isShrunkForSmallCaps = run.smallCaps && originalChar !== originalChar.toUpperCase();
       const glyphFontSizePt = isShrunkForSmallCaps ? runFontSizePt * SMALL_CAPS_RATIO : runFontSizePt;
-      const scale = glyphFontSizePt / font.unitsPerEm;
+      const scale = glyphFontSizePt / glyphFont.unitsPerEm;
       out.push({
         glyphId: g.glyphId,
         cluster: run.startOffset + g.cluster,
         fontSizePt: glyphFontSizePt,
         advance: g.xAdvance * scale,
-        fontId: font.id,
+        fontId: glyphFont.id,
         underline: run.underline,
         strike: run.strike,
         color: run.color,
         baselineShiftPt,
       });
+    };
+
+    const primaryGlyphs = shapeText(font, shapedText);
+    const fallbackFonts = fallbackFontSets.map((fs) => pickFont(fs, run.bold, run.italic));
+    if (fallbackFonts.length === 0) {
+      for (const g of primaryGlyphs) pushGlyph(g, font);
+      continue;
+    }
+
+    // HarfBuzz's standard .notdef sentinel is glyph id 0 — a reliable "this
+    // font has no coverage for this character" signal with no per-font cmap
+    // inspection needed. But classifying covered-vs-notdef GLYPH BY GLYPH
+    // isn't safe for a complex script: multiple glyphs can share one
+    // cluster value (one grapheme, e.g. a Malayalam consonant + its
+    // reordering dependent vowel sign), and a font with zero understanding
+    // of the script can still assign a real, non-.notdef glyph id to a
+    // lone invisible format character inside that grapheme — confirmed via
+    // direct HarfBuzz inspection: Source Serif 4 maps ZWJ (U+200D) to its
+    // own space glyph even mid-Malayalam-conjunct, while the surrounding
+    // consonant/virama are genuinely .notdef. Classifying by glyph alone
+    // would treat that ZWJ as "covered" and split it off from its own
+    // grapheme, painting a stray visible space and orphaning the rest as a
+    // separately-refallen-back fragment. So: first group glyphs into
+    // cluster-runs (glyphs sharing one cluster are always contiguous in an
+    // LTR-shaped buffer), classify a WHOLE cluster-run as notdef if ANY of
+    // its glyphs are, then merge consecutive same-classification cluster-
+    // runs into spans exactly as before.
+    interface ClusterRun {
+      glyphStart: number;
+      glyphEnd: number;
+      cluster: number;
+      covered: boolean;
+    }
+    const clusterRuns: ClusterRun[] = [];
+    {
+      let i = 0;
+      while (i < primaryGlyphs.length) {
+        let j = i + 1;
+        while (j < primaryGlyphs.length && primaryGlyphs[j]!.cluster === primaryGlyphs[i]!.cluster) j++;
+        let covered = true;
+        for (let k = i; k < j; k++) if (primaryGlyphs[k]!.glyphId === 0) covered = false;
+        clusterRuns.push({ glyphStart: i, glyphEnd: j, cluster: primaryGlyphs[i]!.cluster, covered });
+        i = j;
+      }
+    }
+
+    let spanStart = 0;
+    while (spanStart < clusterRuns.length) {
+      const covered = clusterRuns[spanStart]!.covered;
+      let spanEnd = spanStart + 1;
+      while (spanEnd < clusterRuns.length && clusterRuns[spanEnd]!.covered === covered) spanEnd++;
+      const glyphStart = clusterRuns[spanStart]!.glyphStart;
+      const glyphEnd = clusterRuns[spanEnd - 1]!.glyphEnd;
+
+      if (covered) {
+        for (let i = glyphStart; i < glyphEnd; i++) pushGlyph(primaryGlyphs[i]!, font);
+      } else {
+        const minCluster = clusterRuns[spanStart]!.cluster;
+        // The end boundary is wherever the NEXT cluster-run starts (always
+        // a real, later text position when one exists) or the run's own
+        // text length when this span runs to the end — never arithmetic on
+        // clusters INSIDE the span, which (per the grouping above) can
+        // legitimately repeat.
+        const substringEnd = spanEnd < clusterRuns.length ? clusterRuns[spanEnd]!.cluster : shapedText.length;
+        const substring = shapedText.slice(minCluster, substringEnd);
+
+        // Try each tier in order; the first one that fully covers this span
+        // wins. If none do, fall through to the LAST tier's result (still
+        // partly tofu there, but no worse than having no fallback at all).
+        let chosen: { font: LoadedFont; glyphs: ShapedGlyph[] } | null = null;
+        for (const candidate of fallbackFonts) {
+          const glyphs = shapeText(candidate, substring);
+          if (glyphs.every((g) => g.glyphId !== 0)) {
+            chosen = { font: candidate, glyphs };
+            break;
+          }
+          chosen = { font: candidate, glyphs };
+        }
+        for (const g of chosen!.glyphs) pushGlyph({ ...g, cluster: g.cluster + minCluster }, chosen!.font);
+      }
+      spanStart = spanEnd;
     }
   }
   return out;
@@ -835,6 +926,8 @@ export function layoutDocument(
   style: PageStyle,
   cache?: LayoutCache,
   familyFontSets?: FamilyFontSets,
+  /** Ordered fallback tiers for missing-glyph coverage, e.g. [notoSans, userUploadedFont] — see shapeParagraph. */
+  fallbackFontSets?: FontSet[],
 ): DisplayList {
   const contentWidth = style.pageWidthPt - style.margin.left - style.margin.right;
   // The footer lives inside the existing bottom margin whenever the margin
@@ -858,7 +951,8 @@ export function layoutDocument(
           .map((id) => `${id}=${fontSetKey(familyFontSets[id]!)}`)
           .join(",")
       : "";
-    const generation = `${fontSetKey(fontSet)}:${style.fontSizePt}:${contentWidth}:${familyKeys}`;
+    const fallbackKey = (fallbackFontSets ?? []).map(fontSetKey).join(",");
+    const generation = `${fontSetKey(fontSet)}:${style.fontSizePt}:${contentWidth}:${familyKeys}:${fallbackKey}`;
     if (cache.generation !== generation) {
       cache.paragraphs = new WeakMap();
       cache.generation = generation;
@@ -903,7 +997,7 @@ export function layoutDocument(
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
-    const paragraphGlyphs = shapeParagraph(styleRuns, resolveFontSet, fontSizePt);
+    const paragraphGlyphs = shapeParagraph(styleRuns, resolveFontSet, fontSizePt, fallbackFontSets ?? []);
     const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify", tabStopsRelativePt, firstLineWidthPt);
     const built = buildCachedLines(lines);
     cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, tabStops: tabStopsKey, firstLineWidth: firstLineWidthPt, lines: built });
