@@ -13,6 +13,14 @@ import type {
   RGBA,
 } from "./displaylist.js";
 
+/** Decodes a base64 payload (no `data:...;base64,` prefix — callers strip that) into raw bytes. `atob` is a standard Web/Node global, no bundler polyfill needed. */
+function decodeBase64(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 export interface PageStyle {
   pageWidthPt: number;
   pageHeightPt: number;
@@ -1327,6 +1335,35 @@ export function layoutDocument(
   }
 
   /**
+   * A block-level image (schema.ts's `image` node) — its own line, like
+   * emitHorizontalRule, but painting real decoded bytes instead of a
+   * filled rect. `widthPt`/`heightPt` are the already-computed DISPLAYED
+   * size (clamped to fit content width at insert time, see main.ts) —
+   * layout doesn't re-derive them from the image's own natural pixels.
+   */
+  function emitImage(node: PMNode, depth: number): void {
+    const originXAtDepth = style.margin.left + INDENT_PT * depth;
+    const widthPt = node.attrs["widthPt"] as number;
+    const heightPt = node.attrs["heightPt"] as number;
+    if (cursorY + heightPt > contentHeight) flushPage();
+    const y = style.margin.top + cursorY;
+    const src = node.attrs["src"] as string;
+    const commaIndex = src.indexOf(",");
+    const bytes = decodeBase64(commaIndex >= 0 ? src.slice(commaIndex + 1) : src);
+    items.push({
+      type: "image",
+      x: originXAtDepth,
+      y,
+      w: widthPt,
+      h: heightPt,
+      bytes,
+      mimeType: node.attrs["mimeType"] as "image/png" | "image/jpeg",
+      cacheKey: src,
+    });
+    cursorY += heightPt;
+  }
+
+  /**
    * Walks any block-group parent's children (the doc itself, or a
    * list_item's post-paragraph tail, via `startIndex: 1` — the schema
    * allows "paragraph block*", so a list_item can have further paragraphs/
@@ -1348,6 +1385,8 @@ export function layoutDocument(
         layoutTable(child, childContentStart, depth);
       } else if (child.type.name === "horizontal_rule") {
         emitHorizontalRule(depth);
+      } else if (child.type.name === "image") {
+        emitImage(child, depth);
       } else if (child.type.name === "page_break") {
         // A manual page break has zero visual footprint of its own (stated
         // scope limit: no on-screen-only "this is where it breaks" marker,

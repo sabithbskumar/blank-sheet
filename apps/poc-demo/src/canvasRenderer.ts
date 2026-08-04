@@ -103,12 +103,29 @@ function paintDecorations(ctx: CanvasRenderingContext2D, item: PaintableGlyphRun
   }
 }
 
+// Decoded once per distinct image (keyed by ImageItem.cacheKey, since
+// emitImage re-decodes a fresh Uint8Array on every render — see its own
+// comment), reused across every occurrence and every repaint. This is the
+// one item type whose paint isn't inherently synchronous (createImageBitmap
+// is async), which is why paintPageToContext/createPageCanvas below are
+// async too — every other item type still paints purely synchronously
+// inside the same call.
+const imageBitmapCache = new Map<string, ImageBitmap>();
+
+async function getImageBitmap(item: { cacheKey: string; bytes: Uint8Array; mimeType: string }): Promise<ImageBitmap> {
+  const cached = imageBitmapCache.get(item.cacheKey);
+  if (cached) return cached;
+  const bitmap = await createImageBitmap(new Blob([item.bytes as BlobPart], { type: item.mimeType }));
+  imageBitmapCache.set(item.cacheKey, bitmap);
+  return bitmap;
+}
+
 /** Paints one page's display list into a 2D context already scaled so 1 unit = 1pt. */
-export function paintPageToContext(
+export async function paintPageToContext(
   ctx: CanvasRenderingContext2D,
   page: PageDisplayList,
   fonts: Record<string, LoadedFont>,
-): void {
+): Promise<void> {
   ctx.fillStyle = "white";
   ctx.fillRect(0, 0, page.size.width, page.size.height);
 
@@ -116,6 +133,11 @@ export function paintPageToContext(
     if (item.type === "rect") {
       ctx.fillStyle = rgbaToCss(item.fill);
       ctx.fillRect(item.x, item.y, item.w, item.h);
+      continue;
+    }
+    if (item.type === "image") {
+      const bitmap = await getImageBitmap(item);
+      ctx.drawImage(bitmap, item.x, item.y, item.w, item.h);
       continue;
     }
     const font = fonts[item.fontId];
@@ -139,11 +161,11 @@ export function paintPageToContext(
 }
 
 /** Creates a canvas sized for `page` at `pxPerPt` device pixels per point, and paints it. */
-export function createPageCanvas(
+export async function createPageCanvas(
   page: PageDisplayList,
   fonts: Record<string, LoadedFont>,
   pxPerPt: number,
-): HTMLCanvasElement {
+): Promise<HTMLCanvasElement> {
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(page.size.width * pxPerPt);
   canvas.height = Math.round(page.size.height * pxPerPt);
@@ -151,7 +173,7 @@ export function createPageCanvas(
   const ctx = canvas.getContext("2d");
   if (!ctx) throw new Error("2D context unavailable");
   ctx.scale(pxPerPt, pxPerPt);
-  paintPageToContext(ctx, page, fonts);
+  await paintPageToContext(ctx, page, fonts);
 
   return canvas;
 }

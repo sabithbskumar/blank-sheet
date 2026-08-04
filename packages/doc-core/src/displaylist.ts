@@ -108,7 +108,33 @@ export interface RectItem {
   fill: RGBA;
 }
 
-export type DisplayItem = GlyphRunItem | RectItem | FooterGlyphRunItem;
+/**
+ * A block-level image (see schema.ts's `image` node) — raw decoded bytes
+ * live directly on the item, not in a separate registry the way fonts
+ * are: an image realistically appears once per document, unlike a glyph
+ * shape reused thousands of times, so the registry indirection buys
+ * nothing here.
+ */
+export interface ImageItem {
+  type: "image";
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  bytes: Uint8Array;
+  mimeType: "image/png" | "image/jpeg";
+  /**
+   * The node's own `src` attr (the full base64 data URI) — `emitImage`
+   * re-decodes fresh `bytes` on every render (an image node isn't part of
+   * the paragraph shape cache), so a renderer wanting to cache an
+   * expensive derived resource (an on-screen `ImageBitmap`) needs a
+   * stable key that doesn't depend on that fresh `Uint8Array`'s own
+   * object identity.
+   */
+  cacheKey: string;
+}
+
+export type DisplayItem = GlyphRunItem | RectItem | FooterGlyphRunItem | ImageItem;
 
 export interface PageDisplayList {
   pageIndex: number;

@@ -102,11 +102,32 @@ export const schema = new Schema({
     // and computeTableGrid in tableUtil.ts for how they're interpreted.
     table_cell: { content: "paragraph+", defining: true, attrs: { colspan: { default: 1 }, rowspan: { default: 1 } } },
     // Leaf block nodes (no `content` spec — schema-empty, so ProseMirror
-    // treats them as atoms automatically). Both are "dead ends" for a
+    // treats them as atoms automatically). All three are "dead ends" for a
     // cursor the same way `table` is, so `ensureTrailingParagraphAfterTable`
     // in state.ts covers them too — see its own comment.
     horizontal_rule: { group: "block" },
     page_break: { group: "block" },
+    // Block-level only (own line, like horizontal_rule) — not inline/
+    // text-wrapping, a deliberate v1 scope cut (paragraph content is
+    // "text*", no other inline node exists). `src` is a base64 data: URI,
+    // never a blob: URL — it has to survive JSON.stringify(doc.toJSON())
+    // (Save, undo/redo history, the debug recorder dump) with zero extra
+    // persistence machinery, the same way every other attr already does.
+    // widthPt/heightPt are the DISPLAYED size (computed once at insert
+    // time, clamped to fit the page's content width); naturalWidthPx/
+    // naturalHeightPx are the intrinsic size, kept for a future resize
+    // feature's aspect-ratio math — not read by layout itself.
+    image: {
+      group: "block",
+      attrs: {
+        src: { default: "" },
+        mimeType: { default: "image/png" },
+        widthPt: { default: 0 },
+        heightPt: { default: 0 },
+        naturalWidthPx: { default: 0 },
+        naturalHeightPx: { default: 0 },
+      },
+    },
     text: {},
   },
   marks: {

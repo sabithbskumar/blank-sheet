@@ -149,7 +149,7 @@ export class PageScheduler {
         toRepaintLater.push(page.pageIndex);
       }
     }
-    for (const page of toRepaintNow) this.paintPage(page, fonts);
+    for (const page of toRepaintNow) void this.paintPage(page, fonts);
     this.scheduleDeferred(toRepaintLater);
   }
 
@@ -171,7 +171,7 @@ export class PageScheduler {
     for (const idx of this.intersecting) {
       if (!this.stalePages.has(idx)) continue;
       const page = displayList.pages[idx];
-      if (page) this.paintPage(page, fonts);
+      if (page) void this.paintPage(page, fonts);
     }
   }
 
@@ -199,10 +199,19 @@ export class PageScheduler {
     return wrapper;
   }
 
-  private paintPage(page: PageDisplayList, fonts: Record<string, LoadedFont>): void {
+  // async only because createPageCanvas is: painting a page containing an
+  // image needs createImageBitmap, the one inherently-async step in an
+  // otherwise fully synchronous paint (see canvasRenderer.ts). Callers
+  // deliberately don't await this (matching drainDeferred's own
+  // `void this.drainDeferred()` fire-and-forget convention below) — the
+  // scheduler's whole design already tolerates "briefly stale, then
+  // correct," and a page with no image resolves synchronously-fast
+  // regardless (the awaited microtask still yields, but there's no real
+  // decode work behind it).
+  private async paintPage(page: PageDisplayList, fonts: Record<string, LoadedFont>): Promise<void> {
     const wrapper = this.wrappers[page.pageIndex];
     if (!wrapper) return;
-    const canvas = createPageCanvas(page, fonts, this.onScreenPxPerPt);
+    const canvas = await createPageCanvas(page, fonts, this.onScreenPxPerPt);
     this.sizeCanvas(canvas, page);
     // The wrapper's own explicit size (set once at creation in
     // createEmptyWrapper) doesn't otherwise track a later ratio change —
@@ -243,7 +252,7 @@ export class PageScheduler {
           const idx = this.deferredQueue.shift()!;
           if (!this.stalePages.has(idx)) continue; // already painted (e.g. promoted via scroll)
           const page = displayList.pages[idx];
-          if (page) this.paintPage(page, fonts);
+          if (page) void this.paintPage(page, fonts);
         }
       }
       if (this.deferredQueue.length > 0) await yieldToBrowser();
@@ -304,7 +313,7 @@ export class PageScheduler {
 
     this.previousDisplayList = displayList;
 
-    for (const page of toRepaintNow) this.paintPage(page, fonts);
+    for (const page of toRepaintNow) void this.paintPage(page, fonts);
     this.scheduleDeferred(toRepaintLater);
 
     return this.wrappers;

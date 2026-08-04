@@ -60,13 +60,13 @@ async function renderPdfPageToCanvas(
   return canvas;
 }
 
-function comparePage(
+async function comparePage(
   page: PageDisplayList,
   fonts: Record<string, LoadedFont>,
   actualCanvas: HTMLCanvasElement,
   keepCanvases: boolean,
-): PageDiffDetail {
-  const expectedCanvas = createPageCanvas(page, fonts, DIFF_PX_PER_PT);
+): Promise<PageDiffDetail> {
+  const expectedCanvas = await createPageCanvas(page, fonts, DIFF_PX_PER_PT);
   const width = Math.min(expectedCanvas.width, actualCanvas.width);
   const height = Math.min(expectedCanvas.height, actualCanvas.height);
 
@@ -137,7 +137,7 @@ export async function diffAgainstPdf(
   const summaries: PageDiffSummary[] = [];
   for (const page of displayList.pages) {
     const actualCanvas = await renderPdfPageToCanvas(pdf, page.pageIndex + 1);
-    const detail = comparePage(page, fonts, actualCanvas, false);
+    const detail = await comparePage(page, fonts, actualCanvas, false);
     summaries.push({
       pageIndex: detail.pageIndex,
       width: detail.width,
@@ -163,7 +163,7 @@ export async function diffAgainstPdf(
     const page = displayList.pages[pageIndex];
     if (!page) continue;
     const actualCanvas = await renderPdfPageToCanvas(pdf, pageIndex + 1);
-    details.push(comparePage(page, fonts, actualCanvas, true));
+    details.push(await comparePage(page, fonts, actualCanvas, true));
     throwIfAborted(options?.signal);
     await yieldToBrowser();
   }

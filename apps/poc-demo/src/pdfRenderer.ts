@@ -114,6 +114,14 @@ export async function renderToPdf(
         });
         continue;
       }
+      if (item.type === "image") {
+        // Embedded lazily, per occurrence — unlike fonts, an image
+        // realistically appears once per document, so no dedup-by-bytes
+        // cache is worth the complexity here.
+        const embeddedImage = item.mimeType === "image/png" ? await pdfDoc.embedPng(item.bytes) : await pdfDoc.embedJpg(item.bytes);
+        pdfPage.drawImage(embeddedImage, { x: item.x, y: pageHeight - item.y - item.h, width: item.w, height: item.h });
+        continue;
+      }
       const embedded = embeddedFonts.get(item.fontId);
       if (!embedded) continue;
 
