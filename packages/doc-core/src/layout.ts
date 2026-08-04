@@ -732,6 +732,28 @@ function layoutParagraphLines(
 
   const breakPositions = new Set(findBreakOpportunities(text).map((b) => b.position));
 
+  // Multiple glyphs can share one `cluster` (character offset) — e.g. a
+  // Malayalam consonant plus its reordering dependent vowel sign are two
+  // glyphs but one atomic grapheme, which must never be separated by a
+  // line wrap. A break position is a character offset too, so it's only
+  // ever meaningful once per cluster, not once per glyph. Grouping here
+  // makes BOTH the soft break (lastBreakIndex) and the hard "no legal
+  // break, forced" overflow wrap operate on whole clusters — confirmed via
+  // a real report of Malayalam characters splitting mid-grapheme across a
+  // line wrap, and via direct simulation that treating only the break-
+  // recording side (not the forced-overflow side) still left the hard-
+  // wrap path free to land inside a cluster.
+  const clusterGroups: ParagraphGlyph[][] = [];
+  {
+    let i = 0;
+    while (i < glyphs.length) {
+      let j = i + 1;
+      while (j < glyphs.length && glyphs[j]!.cluster === glyphs[i]!.cluster) j++;
+      clusterGroups.push(glyphs.slice(i, j));
+      i = j;
+    }
+  }
+
   const rawLines: LineGlyph[][] = [];
   let lineGlyphs: LineGlyph[] = [];
   let cursorX = 0;
@@ -739,25 +761,29 @@ function layoutParagraphLines(
   let lastBreakIndex = -1;
   let lastBreakX = 0;
 
-  for (const g of glyphs) {
-    const isTab = text[g.cluster] === "\t";
-    const advance = isTab ? nextTabStop(cursorX, tabStopsRelativePt, DEFAULT_TAB_STOP_PT) - cursorX : g.advance;
+  for (const group of clusterGroups) {
+    const cluster = group[0]!.cluster;
+    // A tab is always its own cluster (never grouped with a neighbor), so
+    // treating `isTab`/its jump-advance at the group level matches the
+    // single-glyph behavior this had before grouping.
+    const isTab = text[cluster] === "\t";
+    const groupAdvance = isTab ? nextTabStop(cursorX, tabStopsRelativePt, DEFAULT_TAB_STOP_PT) - cursorX : group.reduce((sum, g) => sum + g.advance, 0);
     // rawLines is still empty while we're accumulating line 1's own glyphs.
     const lineWidthLimit = rawLines.length === 0 ? firstLineWidthPt : maxWidthPt;
 
-    if (lineGlyphs.length > 0 && breakPositions.has(g.cluster)) {
+    if (lineGlyphs.length > 0 && breakPositions.has(cluster)) {
       lastBreakIndex = lineGlyphs.length;
       lastBreakX = cursorX;
     }
 
-    if (!isTab && cursorX + advance > lineWidthLimit && lineGlyphs.length > 0) {
+    if (!isTab && cursorX + groupAdvance > lineWidthLimit && lineGlyphs.length > 0) {
       if (lastBreakIndex > 0) {
         const overflow = lineGlyphs.slice(lastBreakIndex);
         rawLines.push(lineGlyphs.slice(0, lastBreakIndex));
         lineGlyphs = overflow.map((og) => ({ ...og, x: og.x - lastBreakX }));
         cursorX -= lastBreakX;
       } else {
-        // No legal break on this line (single overlong word) — hard break.
+        // No legal break on this line (single overlong word/cluster) — hard break.
         rawLines.push(lineGlyphs);
         lineGlyphs = [];
         cursorX = 0;
@@ -766,20 +792,25 @@ function layoutParagraphLines(
       lastBreakX = 0;
     }
 
-    lineGlyphs.push({
-      glyphId: g.glyphId,
-      x: cursorX,
-      advance,
-      cluster: g.cluster,
-      fontId: g.fontId,
-      fontSizePt: g.fontSizePt,
-      underline: g.underline,
-      strike: g.strike,
-      color: g.color,
-      baselineShiftPt: g.baselineShiftPt,
-      isTab,
-    });
-    cursorX += advance;
+    let x = cursorX;
+    for (const g of group) {
+      const glyphAdvance = isTab ? groupAdvance : g.advance;
+      lineGlyphs.push({
+        glyphId: g.glyphId,
+        x,
+        advance: glyphAdvance,
+        cluster: g.cluster,
+        fontId: g.fontId,
+        fontSizePt: g.fontSizePt,
+        underline: g.underline,
+        strike: g.strike,
+        color: g.color,
+        baselineShiftPt: g.baselineShiftPt,
+        isTab,
+      });
+      x += glyphAdvance;
+    }
+    cursorX += groupAdvance;
   }
   rawLines.push(lineGlyphs);
   if (justify) applyJustify(rawLines, text, maxWidthPt, firstLineWidthPt);

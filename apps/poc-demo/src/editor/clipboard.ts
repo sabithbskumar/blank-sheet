@@ -404,6 +404,26 @@ function applyBlockLayout(el: Element, target: Extract<HtmlBlock, { kind: "parag
   if (tabStops !== null) target.tabStops = tabStops;
 }
 
+/**
+ * Same as `applyBlockLayout`, but applied to every paragraph-kind block
+ * from `startIndex` through the current end of `blocks` — a single source
+ * `<p style="text-align:center">Foo<br>Bar</p>` becomes TWO HtmlBlock
+ * entries (the `<br>` handler below splits into a fresh block, same as any
+ * other paragraph break), and both halves are still the SAME logical
+ * paragraph for styling purposes. Applying to only whichever one block
+ * happened to be referenced at a single point in time left the split-off
+ * half stuck at schema defaults (align "left") even though its source
+ * paragraph was centered — a real bug, found via an ODT import where a
+ * `<text:line-break/>`-containing centered paragraph came through with its
+ * first line centered and the line after the break left-aligned.
+ */
+function applyBlockLayoutToRange(el: Element, blocks: HtmlBlock[], startIndex: number): void {
+  for (let i = startIndex; i < blocks.length; i++) {
+    const block = blocks[i]!;
+    if (block.kind === "paragraph") applyBlockLayout(el, block);
+  }
+}
+
 /** Matches the `page-break-before:always`/`page-break-after:always` convention `serializeSliceToHtml` writes for a page_break node — also what Word/Google Docs' own HTML export uses, so a page break copied from either survives a paste into this app too. */
 function isPageBreakElement(el: Element): boolean {
   const style = el.getAttribute("style");
@@ -493,17 +513,21 @@ function walkHtml(root: Node): HtmlBlock[] {
       // first, visit this element's children into a fresh block, then tag
       // THAT block (not the next one) as the heading before moving on.
       breakParagraph();
+      const headingStartIndex = blocks.length - 1;
       const nextFontSize = parseFontSizePt(el) ?? fontSize;
       const nextColor = parseColorHex(el) ?? color;
       const nextFontFamily = parseFontFamilyId(el) ?? fontFamily;
       const nextCaps: CapsValue = parseTextTransformUppercase(el) ? "all" : parseFontVariantSmallCaps(el) ? "small" : caps;
       for (const child of Array.from(el.childNodes))
         visit(child, strong, em, underline, strike, nextFontSize, nextColor, nextFontFamily, script, nextCaps, depth + 1);
-      const current = blocks[blocks.length - 1]!;
-      if (current.kind === "paragraph") {
-        current.headingLevel = headingLevel;
-        applyBlockLayout(el, current);
+      // A <br> inside a heading's own content (rare, but the same shape of
+      // bug as the generic branch below) splits into more than one block —
+      // every one of them is still this same heading.
+      for (let i = headingStartIndex; i < blocks.length; i++) {
+        const block = blocks[i]!;
+        if (block.kind === "paragraph") block.headingLevel = headingLevel;
       }
+      applyBlockLayoutToRange(el, blocks, headingStartIndex);
       blocks.push(emptyParagraphBlock());
       return;
     }
@@ -532,10 +556,15 @@ function walkHtml(root: Node): HtmlBlock[] {
     // sufficient for the common case (mammoth/odtImport.ts always emit a
     // clean top-level `<p style="text-align:...">` with nothing dangling
     // before it).
-    const alignTarget = isBlock ? blocks[blocks.length - 1] : null;
+    const alignTargetIndex = isBlock ? blocks.length - 1 : -1;
     for (const child of Array.from(el.childNodes))
       visit(child, nextStrong, nextEm, nextUnderline, nextStrike, nextFontSize, nextColor, nextFontFamily, nextScript, nextCaps, depth + 1);
-    if (alignTarget?.kind === "paragraph") applyBlockLayout(el, alignTarget);
+    // A <br> among this element's children (e.g. a centered <p>Foo<br>Bar</p>)
+    // splits into more than one block, all still logically this same
+    // paragraph — applying to the whole range (not just whichever single
+    // block existed when we entered) keeps every split-off piece styled
+    // consistently, see applyBlockLayoutToRange's own comment.
+    if (isBlock) applyBlockLayoutToRange(el, blocks, alignTargetIndex);
     if (isBlock) breakParagraph();
   }
 

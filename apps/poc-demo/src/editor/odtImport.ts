@@ -486,10 +486,17 @@ export async function convertOdtToHtml(arrayBuffer: ArrayBuffer): Promise<string
   const bodyText = contentDoc.getElementsByTagNameNS(OFFICE_NS, "text")[0];
   if (!bodyText) throw new Error("Not a valid .odt file (missing office:text body)");
 
-  // No whitespace directly around the interpolated body: walkHtml (unlike a
-  // browser's own layout engine) visits every child node including
-  // whitespace-only text, so a "\n" placed right after <body> or right
-  // before </body> here would become a real (if invisible-looking) leading
-  // or trailing paragraph in the imported document.
-  return `<!DOCTYPE html>\n<html>\n<body>${bodyToHtml(bodyText, styles, listStyles)}</body>\n</html>\n`;
+  // No whitespace directly around the interpolated body, AND none after
+  // </body> either: walkHtml (unlike a browser's own layout engine) visits
+  // every child node including whitespace-only text, and per the HTML5
+  // parsing spec, whitespace character tokens seen in the "after body"/
+  // "after after body" insertion modes get reprocessed as if still inside
+  // <body> — so "\n" characters placed AFTER </body> (or after </html>,
+  // trailing) land right back inside doc.body as one merged trailing text
+  // node too, not just whitespace placed directly inside the tag. Confirmed
+  // directly: parsing "<body><p>Hello</p></body>\n</html>\n" produces a
+  // genuine extra trailing text-node child of body with content "\n\n" —
+  // which showed up as a real, visible tofu-box-rendering paragraph at the
+  // end of an imported document.
+  return `<!DOCTYPE html><html><body>${bodyToHtml(bodyText, styles, listStyles)}</body></html>`;
 }
