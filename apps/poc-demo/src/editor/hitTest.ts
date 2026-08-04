@@ -1,6 +1,7 @@
-import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
+import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
 import type { Node as PMNode } from "prosemirror-model";
 import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
+import { climbToGap } from "./gapCursor.js";
 import { findTableLocationAt } from "./state.js";
 import { computeTableGrid } from "./tableUtil.js";
 
@@ -79,6 +80,20 @@ export function findColumnResizeTarget(
 export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: number, yPt: number): number {
   const page = displayList.pages[pageIndex];
   if (!page) return 0;
+
+  // A click landing inside an image's own painted bounds has no glyph run
+  // to hit-test against at all (an ImageItem isn't type "glyphs") — without
+  // this, it would fall through to the glyph-only logic below and resolve
+  // to whatever text happens to be nearest in Y, which for a
+  // leading/trailing image can be a whole page away. Resolves to whichever
+  // edge (before/after the image) the click is closer to, so main.ts's
+  // setSelectionAt (routed through selectionNear) lands a real GapCursor
+  // there.
+  const hitImage = page.items.find(
+    (it): it is ImageItem => it.type === "image" && xPt >= it.x && xPt <= it.x + it.w && yPt >= it.y && yPt <= it.y + it.h,
+  );
+  if (hitImage) return yPt < hitImage.y + hitImage.h / 2 ? hitImage.docPosStart : hitImage.docPosEnd;
+
   let runs = page.items.filter((it): it is GlyphRunItem => it.type === "glyphs");
   if (runs.length === 0) return 0;
 
@@ -173,7 +188,7 @@ function findNextLine(
   return undefined;
 }
 
-export function moveVertical(displayList: DisplayList, pos: number, direction: 1 | -1): number {
+export function moveVertical(displayList: DisplayList, doc: PMNode, pos: number, direction: 1 | -1): number {
   const runs = allRunsInOrder(displayList);
   const current = findRunContaining(displayList, pos);
   if (!current) return pos;
@@ -207,7 +222,14 @@ export function moveVertical(displayList: DisplayList, pos: number, direction: 1
     // content follows/precedes it (top/bottom row, no adjacent cell).
     target = findNextLine(runs, currentIndex, direction, currentKey, () => true);
   }
-  if (!target) return pos; // already at the first/last line
+  // No further line in this direction anywhere in the document — before
+  // giving up, check whether a dead-end block (image/table/hr/page_break)
+  // sits beside `pos` at some enclosing depth (climbToGap, shared with
+  // moveHorizontal/selectionNear): a dead-end block contributes no glyph
+  // run of its own, so it's otherwise silently skipped by the line search
+  // above, leaving the caret motionless instead of landing on the same
+  // gap cursor a Left/Right press would already reach there.
+  if (!target) return climbToGap(doc, pos, direction) ?? pos;
 
   const caret = caretRectFor(displayList, pos);
   const x = caret ? caret.x : target.run.originX;

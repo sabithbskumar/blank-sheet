@@ -33,6 +33,7 @@ import {
   headingLevelAt,
   indentAt,
   insertHorizontalRule,
+  insertImage,
   insertPageBreak,
   insertTable,
   isInTable,
@@ -66,6 +67,7 @@ import {
   toggleMark,
   wordRangeAt,
   type AlignValue,
+  type ImageAttrs,
   type IndentValue,
   type TableLocation,
 } from "./editor/state.js";
@@ -74,8 +76,9 @@ import { findMatches, type TextMatch } from "./editor/find.js";
 import { buildToc } from "./editor/toc.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { Ruler } from "./editor/ruler.js";
-import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, gapCursorRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
+import { GapCursor } from "./editor/gapCursor.js";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { convertOdtToHtml } from "./editor/odtImport.js";
@@ -130,6 +133,8 @@ const alignBtns: [AlignValue, HTMLButtonElement][] = [
 const insertTableBtn = document.getElementById("insertTableBtn") as HTMLButtonElement;
 const insertHrBtn = document.getElementById("insertHrBtn") as HTMLButtonElement;
 const insertPageBreakBtn = document.getElementById("insertPageBreakBtn") as HTMLButtonElement;
+const insertImageBtn = document.getElementById("insertImageBtn") as HTMLButtonElement;
+const insertImageFileInput = document.getElementById("insertImageFileInput") as HTMLInputElement;
 const addRowBtn = document.getElementById("addRowBtn") as HTMLButtonElement;
 const addColumnBtn = document.getElementById("addColumnBtn") as HTMLButtonElement;
 const deleteRowBtn = document.getElementById("deleteRowBtn") as HTMLButtonElement;
@@ -255,6 +260,57 @@ async function loadCustomFontSet(file: File): Promise<FontSet> {
   } finally {
     URL.revokeObjectURL(url);
   }
+}
+
+/** A screen image's own pixels have no inherent physical size — 96dpi is the standard assumption (matching Word/Docs' own import behavior), giving 1px = 72/96 = 0.75pt. */
+const PX_TO_PT = 72 / 96;
+
+/**
+ * Reads a picked image file into insertImage's attrs: decodes its natural
+ * pixel size via createImageBitmap (closed immediately after — only the
+ * dimensions are needed here, canvasRenderer.ts's own bitmap cache does
+ * the real decode later, keyed off the resulting node's own `src`),
+ * computes a displayed size at the 96dpi assumption above, clamped to fit
+ * WITHIN A SINGLE PAGE'S content box in both dimensions (preserving
+ * aspect ratio) if that would overflow, and base64-encodes the file into
+ * `attrs.src` via `readAsDataURL` — the same data: URI shape the `src`
+ * attr always holds (see schema.ts), so nothing downstream needs to know
+ * this came from a fresh upload versus a save-file round-trip.
+ *
+ * Both dimensions matter, not just width: a tall/portrait image can be
+ * narrow enough to pass a width-only check while still being taller than
+ * an entire page's content height — emitImage's own page-break check
+ * (layout.ts) would then push it to a fresh page and it would STILL
+ * overflow past the bottom margin there too, since a fresh page isn't any
+ * taller. Using a single scale factor (the smaller of the two ratios)
+ * guarantees it fits both bounds at once.
+ */
+async function loadImageAttrs(file: File): Promise<ImageAttrs> {
+  const mimeType: ImageAttrs["mimeType"] = file.type === "image/jpeg" ? "image/jpeg" : "image/png";
+  const bitmap = await createImageBitmap(file);
+  const naturalWidthPx = bitmap.width;
+  const naturalHeightPx = bitmap.height;
+  bitmap.close();
+
+  let widthPt = naturalWidthPx * PX_TO_PT;
+  let heightPt = naturalHeightPx * PX_TO_PT;
+  const pageStyle = buildPageStyle(editorState.doc, TYPOGRAPHY_STYLE);
+  const contentWidthPt = pageStyle.pageWidthPt - pageStyle.margin.left - pageStyle.margin.right;
+  const contentHeightPt = pageStyle.pageHeightPt - pageStyle.margin.top - pageStyle.margin.bottom;
+  const scale = Math.min(1, contentWidthPt / widthPt, contentHeightPt / heightPt);
+  if (scale < 1) {
+    widthPt *= scale;
+    heightPt *= scale;
+  }
+
+  const src = await new Promise<string>((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result as string);
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read image file"));
+    reader.readAsDataURL(file);
+  });
+
+  return { src, mimeType, widthPt, heightPt, naturalWidthPx, naturalHeightPx };
 }
 
 const firstFontOption = FONT_OPTIONS[0];
@@ -453,8 +509,13 @@ function render(): void {
   const { from, to, head } = editorState.selection;
   // No blinking caret while a block of cells is selected — matches standard
   // editor convention, and there's no single meaningful caret position for
-  // a rectangular multi-cell selection anyway.
-  const caret = editorState.selection instanceof CellSelection ? null : caretRectFor(displayList, head);
+  // a rectangular multi-cell selection anyway. A GapCursor also gets no
+  // normal caret — it has no textblock/line to show a vertical text caret
+  // in — it gets the thin horizontal gapCursor rect below instead
+  // (mutually exclusive with `caret`, same as CellSelection already is).
+  const isGapCursor = editorState.selection instanceof GapCursor;
+  const caret = editorState.selection instanceof CellSelection || isGapCursor ? null : caretRectFor(displayList, head);
+  const gapCursor = isGapCursor ? gapCursorRectFor(displayList, head) : null;
   const selections =
     editorState.selection instanceof CellSelection ? cellSelectionRectsFor(displayList, editorState.selection) : selectionRectsFor(displayList, from, to);
 
@@ -474,7 +535,7 @@ function render(): void {
   // one" without needing a third highlight color.
   overlay.renderSearchHighlights(searchMatches.flatMap((m) => selectionRectsFor(displayList, m.from, m.to)));
   updateFindUI();
-  overlay.render(caret, selections);
+  overlay.render(caret, selections, gapCursor);
 
   // Same "only while visible" gating as the find bar above — the outline
   // must stay in sync with live edits (a heading's text changing, a new
@@ -991,6 +1052,22 @@ async function main(): Promise<void> {
   insertPageBreakBtn.onclick = () => {
     controller.focus();
     insertPageBreak(editorState, dispatch);
+  };
+  insertImageBtn.onclick = () => {
+    insertImageFileInput.click();
+  };
+  insertImageFileInput.onchange = () => {
+    const file = insertImageFileInput.files?.[0];
+    insertImageFileInput.value = "";
+    if (!file) return;
+    loadImageAttrs(file)
+      .then((attrs) => {
+        controller.focus();
+        insertImage(editorState, dispatch, attrs);
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't insert ${file.name} as an image: ${err instanceof Error ? err.message : String(err)}`;
+      });
   };
   addRowBtn.onclick = () => {
     controller.focus();

@@ -1,4 +1,4 @@
-import type { CaretRect, SelectionRect } from "./caretGeometry.js";
+import type { CaretRect, GapCursorRect, SelectionRect } from "./caretGeometry.js";
 import { getCssPxPerPt } from "./zoom.js";
 
 /**
@@ -11,9 +11,11 @@ import { getCssPxPerPt } from "./zoom.js";
 export class EditorOverlay {
   private pageWrappers: HTMLDivElement[] = [];
   private readonly caretEl: HTMLDivElement;
+  private readonly gapCursorEl: HTMLDivElement;
   private selectionEls: HTMLDivElement[] = [];
   private searchHighlightEls: HTMLDivElement[] = [];
   private lastCaret: CaretRect | null = null;
+  private lastGapCursor: GapCursorRect | null = null;
   // Starts false: the hidden textarea isn't focused until the user clicks
   // in (or Playwright explicitly focuses it), so the caret shouldn't
   // appear — let alone blink — before that first focus.
@@ -23,6 +25,9 @@ export class EditorOverlay {
     this.caretEl = document.createElement("div");
     this.caretEl.className = "editor-caret";
     this.caretEl.style.display = "none";
+    this.gapCursorEl = document.createElement("div");
+    this.gapCursorEl.className = "gap-cursor";
+    this.gapCursorEl.style.display = "none";
   }
 
   setPageWrappers(wrappers: HTMLDivElement[]): void {
@@ -36,7 +41,7 @@ export class EditorOverlay {
     this.applyCaret();
   }
 
-  render(caret: CaretRect | null, selections: SelectionRect[]): void {
+  render(caret: CaretRect | null, selections: SelectionRect[], gapCursor: GapCursorRect | null = null): void {
     for (const el of this.selectionEls) el.remove();
     this.selectionEls = [];
 
@@ -55,6 +60,7 @@ export class EditorOverlay {
     }
 
     this.lastCaret = caret;
+    this.lastGapCursor = gapCursor;
     this.applyCaret();
   }
 
@@ -89,6 +95,31 @@ export class EditorOverlay {
 
   private applyCaret(): void {
     this.caretEl.remove();
+    this.gapCursorEl.remove();
+
+    // Mutually exclusive with the normal caret, same as CellSelection
+    // already suppresses it (main.ts's own `caret` computation) — a
+    // GapCursor has no textblock/line to show a vertical text caret in,
+    // so it gets the thin horizontal indicator instead.
+    const gapCursor = this.lastGapCursor;
+    if (gapCursor && this.focused) {
+      const wrapper = this.pageWrappers[gapCursor.pageIndex];
+      if (wrapper) {
+        const ptToCssPx = getCssPxPerPt();
+        this.gapCursorEl.style.display = "block";
+        this.gapCursorEl.style.left = `${gapCursor.x * ptToCssPx}px`;
+        this.gapCursorEl.style.top = `${gapCursor.top * ptToCssPx}px`;
+        this.gapCursorEl.style.width = `${gapCursor.width * ptToCssPx}px`;
+        this.gapCursorEl.style.animation = "none";
+        wrapper.appendChild(this.gapCursorEl);
+        void this.gapCursorEl.offsetHeight; // force reflow before re-enabling the animation
+        this.gapCursorEl.style.animation = "";
+      }
+      this.caretEl.style.display = "none";
+      return;
+    }
+    this.gapCursorEl.style.display = "none";
+
     const caret = this.lastCaret;
     if (caret && this.focused) {
       const wrapper = this.pageWrappers[caret.pageIndex];
@@ -136,5 +167,6 @@ export class EditorOverlay {
    */
   scrollCaretIntoView(): void {
     if (this.caretEl.isConnected) this.caretEl.scrollIntoView({ block: "nearest", inline: "nearest" });
+    else if (this.gapCursorEl.isConnected) this.gapCursorEl.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 }

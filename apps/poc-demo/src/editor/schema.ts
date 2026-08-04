@@ -103,7 +103,7 @@ export const schema = new Schema({
     table_cell: { content: "paragraph+", defining: true, attrs: { colspan: { default: 1 }, rowspan: { default: 1 } } },
     // Leaf block nodes (no `content` spec — schema-empty, so ProseMirror
     // treats them as atoms automatically). All three are "dead ends" for a
-    // cursor the same way `table` is, so `ensureTrailingParagraphAfterTable`
+    // cursor the same way `table` is, so `ensureParagraphAroundDeadEndBlocks`
     // in state.ts covers them too — see its own comment.
     horizontal_rule: { group: "block" },
     page_break: { group: "block" },

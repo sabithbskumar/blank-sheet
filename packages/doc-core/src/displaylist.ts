@@ -121,6 +121,9 @@ export interface ImageItem {
   y: number;
   w: number;
   h: number;
+  /** PM position right before the image node, and right after it — a leaf/atom node's own nodeSize-1 span, same convention doc-position-bearing items use elsewhere. Lets hitTest.ts resolve a click on the image itself to the nearest gap-cursor position (before or after it), which — unlike a GlyphRunItem — this item otherwise carries nothing else position-related to hit-test against. */
+  docPosStart: number;
+  docPosEnd: number;
   bytes: Uint8Array;
   mimeType: "image/png" | "image/jpeg";
   /**

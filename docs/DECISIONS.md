@@ -419,19 +419,20 @@ silently never appeared there. Fixed by giving each page-segment its own
 per-column `cellBounds` objects, with height patched in once the segment's
 real height is known after it finishes packing lines.
 
-**Trailing-paragraph invariant.** A table left as the doc's very last block
-was a dead end: `doc` content is `block+` and `table` is a `block`-group
-node like any other, so there was no textblock after a trailing table to
-click into, arrow-down onto, or place a cursor in at all — no way to add a
-paragraph below it. Rather than special-case this in `insertTable` alone
-(which wouldn't cover a table becoming last via deleting whatever used to
-follow it, or a paste), it's enforced as a ProseMirror `appendTransaction`
-plugin: any transaction that leaves a table as `doc.lastChild` gets an empty
-paragraph appended after it in the same `apply()` call, transparently,
-regardless of which command caused it. This matches standard document-
-editor convention (Google Docs, Word, and most ProseMirror-based table
-implementations all maintain the same invariant) and needed no changes to
-any individual table command.
+**Trailing-paragraph invariant (superseded — see §15's gap cursor).** A
+table left as the doc's very last block was a dead end: `doc` content is
+`block+` and `table` is a `block`-group node like any other, so there was no
+textblock after a trailing table to click into, arrow-down onto, or place a
+cursor in at all — no way to add a paragraph below it. Originally enforced
+as a ProseMirror `appendTransaction` plugin: any transaction that left a
+table as `doc.lastChild` got an empty paragraph appended after it in the
+same `apply()` call, transparently, regardless of which command caused it.
+Functionally correct, but it permanently reserved a full line of vertical
+space in the saved document whether or not it was ever used — replaced
+outright by the gap cursor (§15), which reaches the same position with no
+document mutation until the user actually types there. This same dead-end
+shape (and fix) applies identically to `horizontal_rule`/`page_break`/
+`image`, not just `table`.
 
 ## 5. Rich text formatting: size, color, family, decorations, alignment
 
@@ -963,3 +964,92 @@ possible.
   user-supplied document and a real uploaded font, not just synthetic
   probe strings — the three real bugs it found would not have been caught
   by testing only with characters known in advance to be missing.
+
+## 15. Block-level images and the gap cursor
+
+**Images, block-level only.** `image` is a new atom `block`-group node
+(`src` a base64 data URI — the only format that survives `JSON.stringify
+(doc.toJSON())` for Save/undo/redo/the debug recorder dump the same as
+every other attr — plus `mimeType`/`widthPt`/`heightPt`/`naturalWidthPx`/
+`naturalHeightPx`). Deliberately not inline/text-wrapping — that would need
+float-like layout this engine's paragraph-at-a-time model doesn't have.
+Uploaded natural pixel dimensions are converted at 96dpi (`PX_TO_PT =
+72/96`) and clamped via one `Math.min(1, widthRatio, heightRatio)` scale
+factor so an image always fits within a single page's content box in both
+dimensions — a large portrait image otherwise overflowed past the bottom
+margin even on an empty page. `canvasRenderer.ts`/`pageScheduler.ts`/
+`diff.ts` all gained `async` paint paths for `createImageBitmap`, the one
+genuinely asynchronous step in an otherwise fully-synchronous layout/paint
+pipeline; `pdfRenderer.ts` embeds the same bytes via pdf-lib's `embedPng`/
+`embedJpg`.
+
+**Gap cursor — replaces an unconditional auto-inserted paragraph.** Images
+(and, structurally, `table`/`horizontal_rule`/`page_break` too) are atom or
+otherwise-dead-end block nodes with no textblock of their own — nowhere to
+place an ordinary text caret directly adjacent to one when it's the
+document's first/last child, or between two of them. Initial testing while
+building the images feature found real bugs here: a leading image made the
+document silently untypable-before, and `ArrowLeft` next to a leading image
+visually teleported the caret to the bottom of the document — root-caused
+to two compounding issues, both fixed:
+- `findRunContaining`'s (`caretGeometry.ts`) fallback for "pos matches no
+  glyph run" unconditionally picked the *last* run in the whole document —
+  correct for genuine end-of-document, wrong for a mid-document dead-end
+  gap (a leading image, in this case). Fixed to pick whichever run's own
+  range is nearest `pos` by distance instead.
+- `TextSelection.near(pos, dir)` does not always return a `TextSelection`
+  despite its own type signature — confirmed via direct instrumentation
+  that beside a leaf atom it can return a real `NodeSelection` selecting
+  that atom instead, which this app had (and still has) zero rendering
+  support for.
+
+Rather than keep patching around `NodeSelection`, the actual fix was a
+hand-rolled `GapCursor` — the view-independent half of what
+`prosemirror-gapcursor` provides (that package itself can't be used
+directly: it's a `prosemirror-view` decoration/keymap plugin, and this app
+deliberately has no `prosemirror-view`, §1). `editor/gapCursor.ts` follows
+the exact same "real `Selection` subclass wired through this app's own
+hand-rolled dispatch/render pipeline" shape `CellSelection` already
+established: `map`/`eq`/`toJSON`/`fromJSON` overrides, registered via
+`Selection.jsonID`, with explicit `instanceof GapCursor` branches at the
+handful of call sites that need it (`insertText`, `deleteBackward`/
+`deleteForward`, `setSelectionAt`, `moveHorizontal`, `insertLeafBlock`).
+Reaching a gap cursor causes **no document mutation** — only actually
+typing there materializes a real paragraph, on demand, which is what makes
+it strictly better than the trailing-paragraph invariant (§4) it replaces:
+that invariant reserved a full line of vertical space in the saved document
+unconditionally, whether or not the user ever used it.
+
+Two further navigation gaps surfaced once the shallow (top-level,
+one-hop-away) cases worked and deeper/orthogonal ones were tried:
+- **Left/Right out of deeply nested dead-end structure (e.g. a table that's
+  the document's very first child) appeared stuck.** Root cause:
+  `TextSelection.near` can silently give up searching the *requested*
+  direction when nothing is reachable that way at *any* enclosing depth,
+  and transparently search the *opposite* direction instead — for a raw
+  one-position step backward out of a table cell's first paragraph, that
+  reversal quietly re-lands exactly back where the search started,
+  looking like the key did nothing. Detected via a cheap signal (the
+  result's position moved the "wrong" way relative to the requested bias)
+  and, when it fires, resolved instead by `climbToGap` — walking outward
+  through each enclosing block boundary checking for a dead-end neighbor,
+  the same gap a shallower case reaches in one hop directly.
+- **Up/Down arrow never stopped at a gap cursor at all**, unlike Left/Right
+  — `moveVertical` (`hitTest.ts`) is purely glyph-run/line based, and a
+  dead-end block contributes no glyph run of its own, so it was silently
+  skipped rather than landing on the same gap a horizontal move would.
+  Fixed by falling back to the same shared `climbToGap` whenever the line
+  search finds nothing further in that direction.
+- `setSelectionAt` also gained a direct `gapAllowed` check on the exact
+  requested position *before* any bias-guessing — `selectionNear`'s bias is
+  necessarily a guess when the caller didn't move character-by-character
+  (Ctrl+Home/End, `moveVertical`'s own resolved target), and guessing wrong
+  could walk an already-exact gap position back off it into adjacent real
+  text instead.
+
+Click-to-gap-cursor is in scope for images specifically (`hitTestPoint`
+resolves a click inside an image's painted bounds to whichever edge —
+before/after — is closer) but not yet generalized to the empty page-space
+around a trailing table/hr/page_break, which has no single bounding-box
+`DisplayItem` to hit-test against the way an image does — a stated, narrower
+scope limit, not an oversight.

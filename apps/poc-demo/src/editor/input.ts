@@ -178,13 +178,13 @@ export function setupInput(
         return;
       case "ArrowUp": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, -1);
+        const pos = moveVertical(getDisplayList(), state.doc, state.selection.head, -1);
         moveCaretTo(pos, e.shiftKey);
         return;
       }
       case "ArrowDown": {
         e.preventDefault();
-        const pos = moveVertical(getDisplayList(), state.selection.head, 1);
+        const pos = moveVertical(getDisplayList(), state.doc, state.selection.head, 1);
         moveCaretTo(pos, e.shiftKey);
         return;
       }

@@ -1,10 +1,11 @@
-import { AllSelection, EditorState, Plugin, Selection, TextSelection, type Transaction } from "prosemirror-state";
+import { AllSelection, EditorState, Selection, TextSelection, type Transaction } from "prosemirror-state";
 import { history } from "prosemirror-history";
 import { Node as PMNode, type Mark, type MarkType, type NodeType } from "prosemirror-model";
 import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { HEADING_FONT_SIZES } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import { CellSelection } from "./cellSelection.js";
+import { CURSOR_DEAD_END_TYPES, GapCursor, gapAllowed, selectionNear } from "./gapCursor.js";
 import {
   buildEmptyCell,
   computeTableGrid,
@@ -27,28 +28,6 @@ import {
 export type { TableLocation };
 export { findTableLocationAt };
 
-/** Block node types with no textblock of their own to click into, Down-arrow onto, or place a cursor in — see `ensureTrailingParagraphAfterTable`. */
-const CURSOR_DEAD_END_TYPES = new Set([schema.nodes["table"], schema.nodes["horizontal_rule"], schema.nodes["page_break"]]);
-
-/**
- * Enforces that a table/horizontal_rule/page_break is never the doc's very
- * last block. Each is a `block`-group node like any other, and `doc`'s
- * content is `block+` — so any of them trailing is a dead end: there's no
- * textblock after it to click into, Down-arrow onto, or place a cursor in
- * at all, leaving no way to add a paragraph below it. Implemented as an
- * appendTransaction hook (rather than special-cased in each insert command
- * alone) so the invariant holds no matter how the node ends up last —
- * inserting one at the end of the doc, pasting one in, or deleting whatever
- * used to follow it.
- */
-const ensureTrailingParagraphAfterTable = new Plugin({
-  appendTransaction(transactions, _oldState, newState) {
-    if (!transactions.some((tr) => tr.docChanged)) return null;
-    if (!newState.doc.lastChild || !CURSOR_DEAD_END_TYPES.has(newState.doc.lastChild.type)) return null;
-    return newState.tr.insert(newState.doc.content.size, schema.nodes["paragraph"]!.create());
-  },
-});
-
 export function createInitialState(paragraphs: string[]): EditorState {
   const doc = schema.node(
     "doc",
@@ -58,7 +37,7 @@ export function createInitialState(paragraphs: string[]): EditorState {
   return EditorState.create({
     doc,
     selection: TextSelection.create(doc, 1),
-    plugins: [history(), ensureTrailingParagraphAfterTable],
+    plugins: [history()],
   });
 }
 
@@ -71,7 +50,7 @@ export function createInitialState(paragraphs: string[]): EditorState {
 export function createStateFromJSON(docJSON: unknown, selectionJSON?: unknown): EditorState {
   const doc = PMNode.fromJSON(schema, docJSON);
   const selection = selectionJSON ? Selection.fromJSON(doc, selectionJSON) : TextSelection.create(doc, 1);
-  return EditorState.create({ doc, selection, plugins: [history(), ensureTrailingParagraphAfterTable] });
+  return EditorState.create({ doc, selection, plugins: [history()] });
 }
 
 /**
@@ -88,7 +67,7 @@ export function createStateFromNodes(nodes: PMNode[]): EditorState {
   return EditorState.create({
     doc,
     selection: TextSelection.create(doc, 1),
-    plugins: [history(), ensureTrailingParagraphAfterTable],
+    plugins: [history()],
   });
 }
 
@@ -108,6 +87,20 @@ export function insertText(state: EditorState, text: string): Transaction {
     state.selection.replace(tr);
     return tr.insertText(text, tr.selection.from, tr.selection.to);
   }
+  // A GapCursor has no textblock to insert into at all — typing there
+  // materializes exactly one fresh paragraph AT the gap's own position
+  // first, then inserts the typed text into it. This is the one place a
+  // real paragraph node gets created for a dead-end gap; it's created on
+  // demand, not kept around unconditionally the way the old
+  // ensureParagraphAroundDeadEndBlocks invariant did.
+  if (state.selection instanceof GapCursor) {
+    const pos = state.selection.head;
+    const textStart = pos + 1;
+    const tr = state.tr.insert(pos, schema.nodes["paragraph"]!.create());
+    tr.insertText(text, textStart, textStart);
+    tr.setSelection(TextSelection.create(tr.doc, textStart + text.length));
+    return tr;
+  }
   // The explicit-position overload (`insertText(text, from, to)`) only
   // re-collapses the selection when ITS OWN post-step selection still looks
   // like a plain caret/range at exactly `from + text.length` — true for an
@@ -124,6 +117,18 @@ export function insertText(state: EditorState, text: string): Transaction {
 }
 
 export function deleteBackward(state: EditorState): Transaction | null {
+  // A GapCursor's own "delete the adjacent atom" case — the same
+  // convention a plain caret right after a leaf sibling already has below,
+  // just reachable at a dead-end gap (leading/trailing/between two such
+  // nodes) that a plain caret never sits at.
+  if (state.selection instanceof GapCursor) {
+    const pos = state.selection.head;
+    const before = state.selection.$from.nodeBefore;
+    if (!before || !CURSOR_DEAD_END_TYPES.has(before.type)) return null;
+    const tr = state.tr.delete(pos - before.nodeSize, pos);
+    tr.setSelection(selectionNear(tr.doc, tr.mapping.map(pos), -1));
+    return tr;
+  }
   const { $from, from, to, empty } = state.selection;
   if (!empty) return state.tr.deleteSelection();
   if (from <= 1) return null; // nothing before the start of the document
@@ -183,6 +188,15 @@ export function deleteBackward(state: EditorState): Transaction | null {
 }
 
 export function deleteForward(state: EditorState): Transaction | null {
+  // Mirrors deleteBackward's own GapCursor case above.
+  if (state.selection instanceof GapCursor) {
+    const pos = state.selection.head;
+    const after = state.selection.$from.nodeAfter;
+    if (!after || !CURSOR_DEAD_END_TYPES.has(after.type)) return null;
+    const tr = state.tr.delete(pos, pos + after.nodeSize);
+    tr.setSelection(selectionNear(tr.doc, tr.mapping.map(pos), 1));
+    return tr;
+  }
   const { $from, from, to, empty } = state.selection;
   if (!empty) return state.tr.deleteSelection();
   if (to >= state.doc.content.size - 1) return null; // nothing after the end of the document
@@ -304,7 +318,33 @@ export function splitHeadingToParagraph(state: EditorState): Transaction {
 }
 
 export function setSelectionAt(state: EditorState, anchor: number, head: number = anchor): Transaction {
-  return state.tr.setSelection(TextSelection.create(state.doc, anchor, head));
+  // A collapsed target (the common case: TOC/find-bar click, moveVertical)
+  // routes through selectionNear so landing exactly at a dead-end gap
+  // (e.g. Up/Down arrowing to the line right above/below a leading/
+  // trailing image) resolves to a GapCursor instead of TextSelection
+  // .create's own strict resolution, which has no degrade-gracefully
+  // behavior for a position with no textblock. A genuine anchor!==head
+  // range selection is out of scope for gap-cursor awareness — it stays
+  // on the plain, strict path.
+  //
+  // gapAllowed is checked directly against `head` FIRST, before handing
+  // off to selectionNear's own (necessarily direction-guessing) bias:
+  // selectionNear is only ever given a fixed bias of 1 here regardless of
+  // which direction the caller actually moved in (moveVertical's own
+  // gap-climbing, in particular, already resolves the exact target gap
+  // position itself) — passing an already-exact gap position through
+  // selectionNear's bias-1 guess can walk it back OFF the gap into
+  // adjacent real text instead (bias picks a direction that happens to
+  // find text right there), silently losing the gap the caller meant to
+  // land on.
+  const clampedHead = Math.max(0, Math.min(state.doc.content.size, head));
+  const selection =
+    anchor === head
+      ? gapAllowed(state.doc.resolve(clampedHead))
+        ? new GapCursor(state.doc.resolve(clampedHead))
+        : selectionNear(state.doc, anchor, 1)
+      : TextSelection.create(state.doc, anchor, head);
+  return state.tr.setSelection(selection);
 }
 
 /**
@@ -773,10 +813,13 @@ export function setFooterText(state: EditorState, dispatch: (tr: Transaction) =>
 // the caret would otherwise fall through into whatever unrelated content
 // used to follow it, silently prepending typed text there instead of
 // starting a fresh line.
-function insertLeafBlock(state: EditorState, dispatch: (tr: Transaction) => void, nodeType: NodeType): void {
+// Takes a pre-built node (not a NodeType to `.create()` internally) so
+// callers that need attrs (image's src/mimeType/widthPt/heightPt) can
+// build the node themselves — horizontal_rule/page_break just pass a
+// no-attrs `.create()` call at their own call sites instead.
+function insertLeafBlock(state: EditorState, dispatch: (tr: Transaction) => void, node: PMNode): void {
   const { $from, empty } = state.selection;
   const wasAtEmptyParagraphCaret = empty && $from.parent.type === schema.nodes["paragraph"] && $from.parent.content.size === 0;
-  const node = nodeType.create();
   const tr = state.tr.replaceSelectionWith(node, false);
   let nodePos = -1;
   tr.doc.descendants((n, pos) => {
@@ -790,18 +833,48 @@ function insertLeafBlock(state: EditorState, dispatch: (tr: Transaction) => void
   if (nodePos !== -1) {
     const afterPos = nodePos + node.nodeSize;
     const nextSibling = tr.doc.nodeAt(afterPos);
-    if (wasAtEmptyParagraphCaret || !nextSibling?.isTextblock) tr.insert(afterPos, schema.nodes["paragraph"]!.create());
-    tr.setSelection(TextSelection.near(tr.doc.resolve(afterPos), 1));
+    if (wasAtEmptyParagraphCaret && nextSibling?.isTextblock) {
+      // Caret was on a deliberately blank line with REAL content already
+      // following — without this, the caret would silently fall through
+      // into that unrelated existing text instead of staying on its own
+      // fresh line (replaceSelectionWith consumed the blank paragraph
+      // entirely; it isn't preserved as a split-off empty half). This is
+      // orthogonal to the dead-end-gap problem a GapCursor solves below —
+      // it's about not merging into unrelated content, not about having
+      // nowhere to land at all — so it stays a real inserted paragraph
+      // even post-gap-cursor.
+      tr.insert(afterPos, schema.nodes["paragraph"]!.create());
+      tr.setSelection(TextSelection.near(tr.doc.resolve(afterPos), 1));
+    } else {
+      // No real textblock follows (including the plain "nothing follows
+      // at all" case, e.g. inserting into an empty document) — a GapCursor
+      // covers this with no document change, unlike the old unconditional
+      // paragraph-insertion this replaces.
+      tr.setSelection(selectionNear(tr.doc, afterPos, 1));
+    }
   }
   dispatch(tr);
 }
 
 export function insertHorizontalRule(state: EditorState, dispatch: (tr: Transaction) => void): void {
-  insertLeafBlock(state, dispatch, schema.nodes["horizontal_rule"]!);
+  insertLeafBlock(state, dispatch, schema.nodes["horizontal_rule"]!.create());
 }
 
 export function insertPageBreak(state: EditorState, dispatch: (tr: Transaction) => void): void {
-  insertLeafBlock(state, dispatch, schema.nodes["page_break"]!);
+  insertLeafBlock(state, dispatch, schema.nodes["page_break"]!.create());
+}
+
+export interface ImageAttrs {
+  src: string;
+  mimeType: "image/png" | "image/jpeg";
+  widthPt: number;
+  heightPt: number;
+  naturalWidthPx: number;
+  naturalHeightPx: number;
+}
+
+export function insertImage(state: EditorState, dispatch: (tr: Transaction) => void, attrs: ImageAttrs): void {
+  insertLeafBlock(state, dispatch, schema.nodes["image"]!.create(attrs));
 }
 
 // --- Tables ---------------------------------------------------------------
@@ -1238,7 +1311,7 @@ export function moveHorizontal(state: EditorState, dir: 1 | -1, extend: boolean)
     raw = selection.head + dir;
   }
   raw = Math.max(0, Math.min(state.doc.content.size, raw));
-  const near = TextSelection.near(state.doc.resolve(raw), dir);
+  const near = selectionNear(state.doc, raw, dir);
   const newSelection = extend ? TextSelection.create(state.doc, selection.anchor, near.head) : near;
   return state.tr.setSelection(newSelection);
 }

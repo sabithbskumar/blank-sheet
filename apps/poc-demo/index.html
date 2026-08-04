@@ -161,6 +161,18 @@
            back on screen, instead of snapping it to the exact viewport edge. */
         scroll-margin: 80px;
       }
+      /* A GapCursor (editor/gapCursor.ts) — a thin HORIZONTAL indicator at
+         a dead-end block's own edge, replacing the tall vertical
+         .editor-caret bar there (the two are mutually exclusive, see
+         overlay.ts's applyCaret). */
+      .gap-cursor {
+        position: absolute;
+        height: 1.5px;
+        background: #1a56db;
+        animation: caret-blink 1s step-end infinite;
+        pointer-events: none;
+        scroll-margin: 80px;
+      }
       .editor-selection {
         position: absolute;
         background: rgba(61, 133, 242, 0.35);
@@ -425,6 +437,8 @@
       <button id="insertTableBtn" title="Insert a 3×3 table">Insert Table</button>
       <button id="insertHrBtn" title="Insert horizontal rule">Insert Rule</button>
       <button id="insertPageBreakBtn" title="Insert page break (Ctrl+Enter)">Page Break</button>
+      <button id="insertImageBtn" data-recorder-skip title="Insert an image">Insert Image</button>
+      <input type="file" id="insertImageFileInput" accept="image/png,image/jpeg" data-recorder-skip hidden />
       <button id="addRowBtn" title="Add row below">+Row</button>
       <button id="addColumnBtn" title="Add column right">+Col</button>
       <button id="deleteRowBtn" title="Delete current row">-Row</button>

@@ -1,4 +1,4 @@
-import type { DisplayList, GlyphRunItem } from "@blank-sheet/doc-core";
+import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
 import type { CellSelection } from "./cellSelection.js";
 import { findTableLocationAt } from "./tableUtil.js";
 
@@ -13,6 +13,17 @@ export interface CaretRect {
   top: number;
   height: number;
 }
+
+/** A thin HORIZONTAL indicator (unlike CaretRect's vertical bar) — `top`/`x` position its left end, `width` how far right it extends. */
+export interface GapCursorRect {
+  pageIndex: number;
+  x: number;
+  top: number;
+  width: number;
+}
+
+/** A modest, fixed visual width for the gap-cursor indicator — not derived from the adjacent block's own width, which for a full-page-width image/table would make the line visually indistinguishable from a border. */
+const GAP_CURSOR_WIDTH_PT = 36;
 
 export interface SelectionRect {
   pageIndex: number;
@@ -58,7 +69,31 @@ export function findRunContaining(displayList: DisplayList, pos: number): RunLoc
   for (const loc of runs) {
     if (pos === loc.run.docPosEnd) return loc;
   }
-  return runs[runs.length - 1] ?? null;
+  // Neither pass matched — pos falls in a gap no "glyphs" run covers at
+  // all: the token(s) immediately around a leaf block (image/
+  // horizontal_rule/page_break/table) produce no glyph run of their own
+  // (allRunsInOrder only collects type === "glyphs" items). Falling back
+  // to "the last run in the whole document" unconditionally is only
+  // correct when pos is genuinely PAST everything (true end-of-
+  // document) — for a gap in the MIDDLE of the document (e.g. the
+  // position bridging a leading image and the paragraph right after it)
+  // it silently teleported the caret to the very bottom of a long
+  // document, a real reported bug (ArrowLeft off the start of the text
+  // right after a leading image). Pick whichever run's own range is
+  // nearest to pos instead — for true end-of-document that's still the
+  // last run (nothing is closer), and for a leaf-block gap it's
+  // whichever adjacent paragraph is actually nearby.
+  if (runs.length === 0) return null;
+  let best = runs[0]!;
+  let bestDistance = Math.min(Math.abs(pos - best.run.docPosStart), Math.abs(pos - best.run.docPosEnd));
+  for (const loc of runs) {
+    const distance = Math.min(Math.abs(pos - loc.run.docPosStart), Math.abs(pos - loc.run.docPosEnd));
+    if (distance < bestDistance) {
+      best = loc;
+      bestDistance = distance;
+    }
+  }
+  return best;
 }
 
 /**
@@ -107,6 +142,33 @@ export function caretRectFor(displayList: DisplayList, pos: number): CaretRect |
     top: loc.run.originY - loc.run.lineHeightPt * 0.82,
     height: loc.run.lineHeightPt,
   };
+}
+
+/**
+ * Geometry for a `GapCursor` (editor/gapCursor.ts) at `pos` — a thin
+ * horizontal indicator at the top or bottom edge of the adjacent
+ * dead-end block, not the normal vertical caret bar `caretRectFor`
+ * produces. Only `ImageItem`s carry the `docPosStart`/`docPosEnd` this
+ * needs directly (added specifically for this); a gap beside a
+ * horizontal_rule/page_break/table (whose own `DisplayItem`s carry no
+ * doc-position info at all) falls back to `caretRectFor`'s own
+ * nearest-run approximation instead — a real caret-shaped indicator
+ * lands close enough there, so no image-only precision is lost, it's
+ * only somewhat less exact for those three lower-priority cases.
+ */
+export function gapCursorRectFor(displayList: DisplayList, pos: number): GapCursorRect | null {
+  for (const page of displayList.pages) {
+    for (const item of page.items) {
+      if (item.type !== "image") continue;
+      const img = item as ImageItem;
+      if (img.docPosStart !== pos && img.docPosEnd !== pos) continue;
+      const atStart = img.docPosStart === pos;
+      return { pageIndex: page.pageIndex, x: img.x, top: atStart ? img.y : img.y + img.h, width: Math.min(img.w, GAP_CURSOR_WIDTH_PT) };
+    }
+  }
+  const caret = caretRectFor(displayList, pos);
+  if (!caret) return null;
+  return { pageIndex: caret.pageIndex, x: caret.x, top: caret.top, width: GAP_CURSOR_WIDTH_PT };
 }
 
 /**

@@ -1341,7 +1341,7 @@ export function layoutDocument(
    * size (clamped to fit content width at insert time, see main.ts) —
    * layout doesn't re-derive them from the image's own natural pixels.
    */
-  function emitImage(node: PMNode, depth: number): void {
+  function emitImage(node: PMNode, contentStart: number, depth: number): void {
     const originXAtDepth = style.margin.left + INDENT_PT * depth;
     const widthPt = node.attrs["widthPt"] as number;
     const heightPt = node.attrs["heightPt"] as number;
@@ -1350,12 +1350,19 @@ export function layoutDocument(
     const src = node.attrs["src"] as string;
     const commaIndex = src.indexOf(",");
     const bytes = decodeBase64(commaIndex >= 0 ? src.slice(commaIndex + 1) : src);
+    // An atom/leaf node's own nodeSize is 1 (no separate open/close
+    // tokens) — contentStart (the same "position right after this node's
+    // own opening token" convention emitParagraph's callers already use)
+    // is exactly one past this node's own start, and exactly this node's
+    // own end, for a 1-token atom.
     items.push({
       type: "image",
       x: originXAtDepth,
       y,
       w: widthPt,
       h: heightPt,
+      docPosStart: contentStart - 1,
+      docPosEnd: contentStart,
       bytes,
       mimeType: node.attrs["mimeType"] as "image/png" | "image/jpeg",
       cacheKey: src,
@@ -1386,7 +1393,7 @@ export function layoutDocument(
       } else if (child.type.name === "horizontal_rule") {
         emitHorizontalRule(depth);
       } else if (child.type.name === "image") {
-        emitImage(child, depth);
+        emitImage(child, childContentStart, depth);
       } else if (child.type.name === "page_break") {
         // A manual page break has zero visual footprint of its own (stated
         // scope limit: no on-screen-only "this is where it breaks" marker,

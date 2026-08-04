@@ -19,6 +19,16 @@ async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDo
   return JSON.parse(fs.readFileSync(path, "utf8"));
 }
 
+/** Like dumpDoc, but via #saveBtn — includes the live `selection` JSON dumpDoc's recorder-based format doesn't expose directly. Refocuses the textarea afterward since clicking any real DOM button steals focus. */
+async function saveDoc(page: import("@playwright/test").Page): Promise<{ doc: { content: unknown[] }; selection: { type?: string } }> {
+  const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#saveBtn").click()]);
+  const path = await download.path();
+  if (!path) throw new Error("save download produced no path");
+  const result = JSON.parse(fs.readFileSync(path, "utf8"));
+  await page.evaluate(() => (document.querySelector("textarea") as HTMLTextAreaElement).focus());
+  return result;
+}
+
 test("T1: Insert Table toolbar button creates a 3x3 table that renders identically on canvas and in the exported PDF", async ({
   page,
 }) => {
@@ -532,37 +542,52 @@ test("T15: hovering a column boundary inside an oversized row's overflow page st
   expect(cursor, "a resize cursor shows on page 2, inside the oversized row's own continuation").toBe("col-resize");
 });
 
-test("T16: a table left as the doc's last block always gets an auto-appended paragraph after it, so there's somewhere to exit into (regression)", async ({
+test("T16: a table left as the doc's last block is exitable via a gap cursor, with no auto-inserted paragraph reserved for it (regression)", async ({
   page,
 }) => {
   // Regression test for a real bug: `doc` content is `block+` and `table`
   // is a `block`-group node like any other, so a table left as the very
   // last block was a dead end — no textblock after it to click into or
   // arrow-down onto, so there was no way to add a paragraph below it.
-  // Fixed via an appendTransaction plugin (state.ts) that guarantees a
-  // trailing paragraph after a table whenever one would otherwise be last.
+  // Originally fixed via an appendTransaction plugin that unconditionally
+  // inserted a trailing paragraph after any such table — functionally
+  // correct, but it permanently reserved a full line of vertical space in
+  // the saved document whether or not the user ever used it. Superseded by
+  // a proper gap cursor (editor/gapCursor.ts): a collapsed, positional
+  // selection that can rest right after the table with NO document change,
+  // and only materializes a real paragraph once the user actually types
+  // there.
   await page.locator("textarea").focus();
   await page.keyboard.press("Control+a");
   await page.locator("#insertTableBtn").click();
   await waitForIdle(page);
 
   let dump = await dumpDoc(page);
-  expect(dump.finalDoc.content.map((n) => (n as { type: string }).type), "table is followed by an auto-inserted paragraph").toEqual([
+  expect(dump.finalDoc.content.map((n) => (n as { type: string }).type), "table is the doc's only block — no auto-inserted paragraph").toEqual([
     "table",
-    "paragraph",
   ]);
+  // dumpDoc clicks a real DOM button, stealing focus from the hidden
+  // textarea (standard browser behavior) — refocus before the next
+  // keyboard-driven step, or it silently reaches nothing.
+  await page.evaluate(() => (document.querySelector("textarea") as HTMLTextAreaElement).focus());
 
-  // Click in the empty space below the table — the realistic user path for
-  // "exiting" the table, not just Ctrl+End.
-  const wrapper = page.locator(".page-wrapper").nth(0);
-  const box = await wrapper.boundingBox();
-  if (!box) throw new Error("page-wrapper[0] has no bounding box");
-  await page.mouse.click(box.x + 300, box.y + 280);
+  // Ctrl+End first lands inside the table's last cell (the same convention
+  // Ctrl+Home already uses to land in a leading table's first cell) — an
+  // explicit further ArrowDown from there is what reaches the gap cursor
+  // just past the table, mirroring how ArrowLeft/Up already reach a gap
+  // cursor beside a leading dead-end block from within adjacent real text.
+  await page.keyboard.press("Control+End");
   await waitForIdle(page);
+  await page.keyboard.press("ArrowDown");
+  await waitForIdle(page);
+  const saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
   await page.keyboard.type("after-table");
   await waitForIdle(page);
 
   dump = await dumpDoc(page);
+  expect(dump.finalDoc.content.map((n) => (n as { type: string }).type)).toEqual(["table", "paragraph"]);
   const last = dump.finalDoc.content.at(-1) as { type: string; content?: [{ text?: string }] };
   expect(last.type).toBe("paragraph");
   expect(last.content?.[0]?.text).toBe("after-table");
