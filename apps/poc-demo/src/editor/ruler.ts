@@ -2,12 +2,9 @@ import { INDENT_PT, type PageStyle } from "@blank-sheet/doc-core";
 import { getCssPxPerPt } from "./zoom.js";
 import type { IndentValue } from "./state.js";
 
-/** CSS px, fixed regardless of page geometry — #pages reserves this much margin-top so the fixed ruler bar never overlaps the first page. */
-export const RULER_HEIGHT_PX = 28;
-
 const TICK_AREA_PX = 16;
 const MAJOR_TICK_PT = 72; // 1 inch
-const MINOR_TICK_PT = 18; // 1/4 inch
+const MINOR_TICK_PT = 18; // 1/4 inch — also the drag-snap grid for every indent marker.
 const MARGIN_SHADE = "rgba(0, 0, 0, 0.08)";
 const TICK_COLOR = "#888";
 const MAJOR_TICK_COLOR = "#555";
@@ -97,42 +94,93 @@ export class Ruler {
     return (this.pageStyle?.margin.left ?? 0) + INDENT_PT * this.listDepth;
   }
 
+  /** Snaps an ABSOLUTE (page-relative) x to the nearest ruler tick — every marker lands exactly on a drawn tick, never between them. */
+  private snapAbsX(pt: number): number {
+    return Math.round(pt / MINOR_TICK_PT) * MINOR_TICK_PT;
+  }
+
   private wireIndentDrag(el: HTMLDivElement, kind: "firstline" | "hanging" | "left" | "right"): void {
     el.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || !this.pageStyle) return;
       e.preventDefault();
       e.stopPropagation();
       this.callbacks.onInteractionStart();
+      // Forced on `<body>` for the drag's whole duration, not just relied
+      // on via the marker element's own CSS `cursor` — once the mouse is
+      // captured (mousemove tracked on `window`), the pointer moves off
+      // the marker's own tiny (a few px) hit area almost immediately, and
+      // the cursor shown mid-drag is whatever's under the pointer at that
+      // moment (the canvas below, an ordinary text cursor), not the
+      // marker's. Confirmed as a real bug via manual testing.
+      const previousCursor = document.body.style.cursor;
+      document.body.style.cursor = kind === "left" ? "move" : "ew-resize";
       const startIndent = this.indent;
       const startPtX = this.ptForClientX(e.clientX);
+      const baseX = this.baseXPt();
+      const marginLeftX = this.pageStyle.margin.left;
+      const rightMarginX = this.pageStyle.pageWidthPt - this.pageStyle.margin.right;
+      // Every marker's own drag is bounded both by the ruler's visible
+      // white (content) region — [margin.left, pageWidth - margin.right]
+      // — AND by the OTHER side's CURRENT (undragged) position: the
+      // hanging/left/first-line markers can't be dragged past wherever the
+      // right marker currently sits, and the right marker can't be dragged
+      // past whichever of hanging/first-line is currently further along —
+      // matching real Word (indent markers can't cross the opposite side),
+      // confirmed via direct user testing after an earlier version allowed
+      // exactly this crossing.
+      const hangingBoundX = baseX + startIndent.left; // "b" — the hanging/left marker's current position
+      const firstLineBoundX = hangingBoundX + startIndent.firstLine; // "a"
+      const rightBoundX = rightMarginX - startIndent.right; // "c"
 
       const onMove = (ev: MouseEvent): void => {
         const deltaPt = this.ptForClientX(ev.clientX) - startPtX;
         const next: IndentValue = { ...startIndent };
         if (kind === "firstline") {
-          next.firstLine = startIndent.firstLine + deltaPt;
+          // Only "a" moves; "b" stays put and can't itself be crossed by
+          // this drag pushing "a" past it in the other direction — real
+          // Word allows a itself to freely cross b either way (that's a
+          // hanging vs. first-line indent), only the OUTER bounds (margin,
+          // and not past "c") apply here.
+          const rawAbs = firstLineBoundX + deltaPt;
+          const snappedAbs = this.snapAbsX(Math.max(marginLeftX, Math.min(rightBoundX, rawAbs)));
+          next.firstLine = snappedAbs - baseX - startIndent.left;
         } else if (kind === "hanging") {
           // Body (2nd+ line) indent alone — indentFirstLine is recomputed
-          // so the first-line marker's ABSOLUTE screen position stays put;
-          // only the body moves, which is what actually produces/adjusts a
-          // hanging indent's visible "hang".
-          next.left = startIndent.left + deltaPt;
-          next.firstLine = startIndent.firstLine - deltaPt;
+          // so the first-line marker's ABSOLUTE screen position stays put
+          // (so it can't be pushed past "c" by this drag either); only the
+          // body ("b") moves, bounded by the margin and by "c".
+          const rawAbs = hangingBoundX + deltaPt;
+          const snappedAbs = this.snapAbsX(Math.max(marginLeftX, Math.min(rightBoundX, rawAbs)));
+          next.left = snappedAbs - baseX;
+          next.firstLine = startIndent.firstLine - (next.left - startIndent.left);
         } else if (kind === "left") {
-          // Moves both together: indentLeft shifts, indentFirstLine (the
-          // delta between first-line and body) stays CONSTANT, so the
-          // first-line marker moves along with the body by the same
-          // amount — the "whole paragraph" square, as opposed to
-          // "hanging"'s body-alone drag above.
-          next.left = startIndent.left + deltaPt;
+          // Moves both "a" and "b" together, indentFirstLine held CONSTANT
+          // — whichever of the two sits further right determines the
+          // binding upper bound (so NEITHER crosses "c"), and whichever
+          // sits further left determines the binding lower bound (so
+          // NEITHER crosses the left margin).
+          const offset = startIndent.firstLine;
+          const upper = rightBoundX - Math.max(0, offset);
+          const lower = marginLeftX - Math.min(0, offset);
+          const rawAbs = hangingBoundX + deltaPt;
+          const snappedAbs = this.snapAbsX(Math.max(lower, Math.min(upper, rawAbs)));
+          next.left = snappedAbs - baseX;
         } else if (kind === "right") {
-          // Dragging the right marker LEFTWARD narrows the paragraph, i.e.
-          // increases the right indent — inverse sign from the others.
-          next.right = startIndent.right - deltaPt;
+          // The marker's own ABSOLUTE position always follows the mouse
+          // directly (+deltaPt), same as every other marker — the sign
+          // inversion belongs only in converting that position back to
+          // indentRight (rightMarginX - absX), not in the drag itself.
+          // Bounded below by whichever of "a"/"b" currently sits further
+          // right, so "c" can't cross either of them.
+          const lower = Math.max(hangingBoundX, firstLineBoundX);
+          const rawAbs = rightBoundX + deltaPt;
+          const snappedAbs = this.snapAbsX(Math.max(lower, Math.min(rightMarginX, rawAbs)));
+          next.right = rightMarginX - snappedAbs;
         }
         this.callbacks.onIndentDrag(next);
       };
       const onUp = (): void => {
+        document.body.style.cursor = previousCursor;
         window.removeEventListener("mousemove", onMove);
         window.removeEventListener("mouseup", onUp);
       };
@@ -154,10 +202,11 @@ export class Ruler {
     if (e.button !== 0 || !this.pageStyle) return;
     const target = e.target as HTMLElement;
     if (target === this.markersEl) {
-      // Clicked the layer itself (not a marker/flag child) — add a stop.
+      // Clicked the layer itself (not a marker/flag child) — add a stop,
+      // snapped to the same tick grid the indent markers snap to.
       e.preventDefault();
       this.callbacks.onInteractionStart();
-      this.callbacks.onAddTabStop(this.ptForClientX(e.clientX));
+      this.callbacks.onAddTabStop(this.snapAbsX(this.ptForClientX(e.clientX)));
       return;
     }
     if (target.classList.contains("ruler-tabstop")) {

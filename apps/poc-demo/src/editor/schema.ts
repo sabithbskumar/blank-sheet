@@ -47,7 +47,10 @@ export const schema = new Schema({
         indentLeft: { default: 0, validate: "number" },
         indentFirstLine: { default: 0, validate: "number" },
         indentRight: { default: 0, validate: "number" },
-        // Ruler-placed tab stops, points from margin.left, sorted ascending.
+        // Ruler-placed tab stops, points from the page's own physical left
+        // edge (the same coordinate space the ruler's own ticks and
+        // originX/originXAtDepth use — NOT offset further by margin.left),
+        // sorted ascending.
         // A literal Tab character advances to the first one past the
         // cursor, or the 36pt default interval if none/past the last one.
         tabStops: { default: [] },

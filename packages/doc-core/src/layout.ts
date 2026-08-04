@@ -228,6 +228,8 @@ interface CachedParagraph {
   align: AlignValue;
   /** Serialized (comma-joined) paragraph-relative tab stops — a tab-stop-only change doesn't touch `width`, so it needs its own key field to bust glyph x positions a tab's jump target depends on. */
   tabStops: string;
+  /** Line 1's own wrap width (see layoutParagraphLines) — an indentFirstLine-only change doesn't touch `width` either, since that only reflects indentLeft/indentRight. */
+  firstLineWidth: number;
   lines: CachedLine[];
 }
 
@@ -257,7 +259,7 @@ function indentRightOf(node: PMNode): number {
   return typeof raw === "number" && Number.isFinite(raw) ? raw : 0;
 }
 
-/** Ruler-placed tab stops, points from margin.left — raw, not yet paragraph-relative (see emitParagraph, which subtracts originXAtDepth before handing these to getCachedLines/layoutParagraphLines). Missing/malformed falls back to no custom stops (the 36pt default interval still applies). */
+/** Ruler-placed tab stops, points from the page's own physical left edge (same coordinate space as originX) — raw, not yet paragraph-relative (see emitParagraph, which subtracts originXAtDepth before handing these to getCachedLines/layoutParagraphLines). Missing/malformed falls back to no custom stops (the 36pt default interval still applies). */
 function tabStopsOf(node: PMNode): number[] {
   const raw = node.attrs["tabStops"] as number[] | undefined;
   return Array.isArray(raw) ? raw.filter((n) => typeof n === "number" && Number.isFinite(n)) : [];
@@ -515,10 +517,11 @@ function buildFooterItem(
  * safe to mutate in place here since these arrays are still exclusively
  * owned by this one call.
  */
-function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number): void {
+function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number, firstLineWidthPt: number): void {
   for (let i = 0; i < rawLines.length - 1; i++) {
     const line = rawLines[i]!;
     if (line.length === 0) continue;
+    const lineWidthLimit = i === 0 ? firstLineWidthPt : maxWidthPt;
 
     // A finished (non-last) line's own last glyph is often a TRAILING
     // SPACE: UAX #14 break positions mark the start of the NEXT word, so
@@ -533,7 +536,7 @@ function applyJustify(rawLines: LineGlyph[][], text: string, maxWidthPt: number)
     if (lastVisible < 0) continue; // an all-space line can't be stretched
 
     const lastGlyph = line[lastVisible]!;
-    const extra = maxWidthPt - (lastGlyph.x + lastGlyph.advance);
+    const extra = lineWidthLimit - (lastGlyph.x + lastGlyph.advance);
     if (extra <= 0) continue;
 
     const gapIndices: number[] = [];
@@ -580,8 +583,24 @@ function nextTabStop(cursorX: number, customStopsAscending: number[], defaultInt
  * would need the jump recomputed against the POST-wrap cursorX — instead
  * of that circularity, an oversized tab just runs past maxWidthPt, same
  * "let it overflow" behavior most editors give a large tab.
+ *
+ * `firstLineWidthPt` (usually equal to maxWidthPt, narrower when a
+ * paragraph has a positive first-line indent) is the wrap limit for ONLY
+ * the very first line — see emitParagraph, which derives it from
+ * indentFirstLine. Without this, a first-line indent was purely a
+ * post-wrap rendering offset (line 1 wrapped as if the full body width
+ * were available, THEN shifted right), which could push an
+ * already-maximum-width line past the page edge entirely — confirmed as a
+ * real bug via manual testing, not just a theoretical edge case.
  */
-function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt: number, justify: boolean, tabStopsRelativePt: number[]): Line[] {
+function layoutParagraphLines(
+  text: string,
+  glyphs: ParagraphGlyph[],
+  maxWidthPt: number,
+  justify: boolean,
+  tabStopsRelativePt: number[],
+  firstLineWidthPt: number,
+): Line[] {
   if (text.length === 0) return [{ glyphs: [], charStart: 0, charEnd: 0 }];
 
   const breakPositions = new Set(findBreakOpportunities(text).map((b) => b.position));
@@ -596,13 +615,15 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
   for (const g of glyphs) {
     const isTab = text[g.cluster] === "\t";
     const advance = isTab ? nextTabStop(cursorX, tabStopsRelativePt, DEFAULT_TAB_STOP_PT) - cursorX : g.advance;
+    // rawLines is still empty while we're accumulating line 1's own glyphs.
+    const lineWidthLimit = rawLines.length === 0 ? firstLineWidthPt : maxWidthPt;
 
     if (lineGlyphs.length > 0 && breakPositions.has(g.cluster)) {
       lastBreakIndex = lineGlyphs.length;
       lastBreakX = cursorX;
     }
 
-    if (!isTab && cursorX + advance > maxWidthPt && lineGlyphs.length > 0) {
+    if (!isTab && cursorX + advance > lineWidthLimit && lineGlyphs.length > 0) {
       if (lastBreakIndex > 0) {
         const overflow = lineGlyphs.slice(lastBreakIndex);
         rawLines.push(lineGlyphs.slice(0, lastBreakIndex));
@@ -634,7 +655,7 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
     cursorX += advance;
   }
   rawLines.push(lineGlyphs);
-  if (justify) applyJustify(rawLines, text, maxWidthPt);
+  if (justify) applyJustify(rawLines, text, maxWidthPt, firstLineWidthPt);
 
   // charStart/charEnd are derived from character offsets, not glyph count, so
   // ligatures (one glyph covering multiple source characters) don't corrupt
@@ -657,6 +678,8 @@ function layoutParagraphLines(text: string, glyphs: ParagraphGlyph[], maxWidthPt
 export const INDENT_PT = 18;
 /** Gap between a list marker's own left edge and the indent stop it sits in front of. */
 const MARKER_GAP_PT = 4;
+/** Floor for a first-line-indent-shrunk wrap width — keeps an extreme indentFirstLine value from producing a zero/negative-width line 1 (e.g. an infinite-loop risk in the line-breaker) rather than just an ugly one. */
+const MIN_FIRST_LINE_WIDTH_PT = 20;
 /**
  * Per-heading-level font size, fixed layout constants like INDENT_PT — line
  * height is derived from these via the body style's own ratio, not a second
@@ -828,18 +851,26 @@ export function layoutDocument(
     forceBold: boolean,
     align: AlignValue,
     tabStopsRelativePt: number[],
+    firstLineWidthPt: number,
   ): CachedLine[] {
     const tabStopsKey = tabStopsRelativePt.join(",");
     const existing = cache?.paragraphs.get(node);
-    if (existing && existing.depth === depth && existing.width === widthAtDepth && existing.align === align && existing.tabStops === tabStopsKey)
+    if (
+      existing &&
+      existing.depth === depth &&
+      existing.width === widthAtDepth &&
+      existing.align === align &&
+      existing.tabStops === tabStopsKey &&
+      existing.firstLineWidth === firstLineWidthPt
+    )
       return existing.lines;
 
     const text = node.textContent;
     const styleRuns = splitIntoStyleRuns(node, forceBold);
     const paragraphGlyphs = shapeParagraph(styleRuns, resolveFontSet, fontSizePt);
-    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify", tabStopsRelativePt);
+    const lines = layoutParagraphLines(text, paragraphGlyphs, widthAtDepth, align === "justify", tabStopsRelativePt, firstLineWidthPt);
     const built = buildCachedLines(lines);
-    cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, tabStops: tabStopsKey, lines: built });
+    cache?.paragraphs.set(node, { depth, width: widthAtDepth, align, tabStops: tabStopsKey, firstLineWidth: firstLineWidthPt, lines: built });
     return built;
   }
 
@@ -1054,15 +1085,19 @@ export function layoutDocument(
     // v1 scope cut, see the ruler plan.
     const widthAtDepth = override ? override.widthPt : contentWidth - INDENT_PT * depth - indentLeftOf(node) - indentRightOf(node);
     const originXAtDepth = override ? override.originX : style.margin.left + INDENT_PT * depth + indentLeftOf(node);
-    // A pure rendering offset for line 1 only — deliberately does NOT
-    // shrink line 1's own wrap width (still wraps at the uniform
-    // widthAtDepth), same "can overflow in extreme values" simplification
-    // CSS's own text-indent makes. Avoids reworking layoutParagraphLines'
-    // single maxWidthPt signature for what's a rare, usually-small offset.
     const firstLineIndent = override ? 0 : indentFirstLineOf(node);
-    // Tab stops are stored absolute (points from margin.left) but
-    // layoutParagraphLines works in paragraph-relative coordinates (cursorX
-    // starts at 0 at the paragraph's own, already-indented, left edge) —
+    // Line 1's own wrap width shrinks when indentFirstLine pushes it right
+    // (floored well above zero so an extreme value can't produce a
+    // zero-width line) and grows when negative (a hanging indent gives
+    // line 1 more room, which is correct/expected) — without this, line 1
+    // wrapped as if the full body width were available, then got shifted
+    // right at paint time, which could push an already-maximum-width line
+    // past the page edge entirely (confirmed as a real bug via manual
+    // testing, not just a theoretical edge case).
+    const firstLineWidthPt = override ? widthAtDepth : Math.max(MIN_FIRST_LINE_WIDTH_PT, widthAtDepth - firstLineIndent);
+    // Tab stops are stored absolute (points from the page's own left edge)
+    // but layoutParagraphLines works in paragraph-relative coordinates
+    // (cursorX starts at 0 at the paragraph's own, already-indented, left edge) —
     // convert here, same table-cell scope cut as indent above (override
     // paragraphs just get the 36pt default interval, no custom stops).
     const tabStopsRelativePt = override
@@ -1072,7 +1107,7 @@ export function layoutDocument(
           .filter((t) => t > 0)
           .sort((a, b) => a - b);
     const align = alignOf(node);
-    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align, tabStopsRelativePt);
+    const cachedLines = getCachedLines(node, depth, widthAtDepth, metrics.fontSizePt, forceBold, align, tabStopsRelativePt, firstLineWidthPt);
     let consumed = 0;
 
     cachedLines.forEach((line, lineIndex) => {
@@ -1093,7 +1128,13 @@ export function layoutDocument(
       }
       const y = override ? override.startY + consumed : style.margin.top + cursorY;
       const originY = y + extraLeadingPt / 2 + ascenderPt;
-      const lineOriginX = originXAtDepth + (lineIndex === 0 ? firstLineIndent : 0) + alignOffsetFor(align, widthAtDepth, line);
+      // Line 1's center/right align offset is computed against its own
+      // (possibly narrower/wider) firstLineWidthPt, not the body's
+      // widthAtDepth — otherwise a center/right-aligned paragraph with a
+      // first-line indent would center/right-align line 1 against the
+      // wrong box.
+      const lineOriginX =
+        originXAtDepth + (lineIndex === 0 ? firstLineIndent : 0) + alignOffsetFor(align, lineIndex === 0 ? firstLineWidthPt : widthAtDepth, line);
 
       if (!override?.measureOnly) {
         pushLineItems(line, contentStart, lineIndex, lineOriginX, originY, lineMetrics, marker, depth, override?.cellBounds);
@@ -1259,10 +1300,11 @@ export function layoutDocument(
         const paraContentStart = cellContentStart + paraOffset + 1;
         const metrics = computeLineMetrics(para, 0);
         const align = alignOf(para);
-        // Table cells are out of scope for tab stops in v1 (same cut as
-        // indent, see emitParagraph) — always the empty array, so a tab
-        // character here just uses the 36pt default interval.
-        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold, align, []);
+        // Table cells are out of scope for tab stops/first-line-indent in
+        // v1 (same cut as indent generally, see emitParagraph) — empty tab
+        // stops (a tab uses the 36pt default interval) and firstLineWidth
+        // == innerColWidth (no first-line narrowing).
+        const cachedLines = getCachedLines(para, depth, innerColWidth, metrics.fontSizePt, metrics.forceBold, align, [], innerColWidth);
         cachedLines.forEach((line, lineIndex) => {
           stream.push({
             contentStart: paraContentStart,

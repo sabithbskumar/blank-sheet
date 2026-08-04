@@ -687,7 +687,7 @@ export function setIndent(state: EditorState, dispatch: (tr: Transaction) => voi
   dispatch(tr);
 }
 
-/** Tab stops at the selection's anchor, points from margin.left — for the ruler's flag markers. */
+/** Tab stops at the selection's anchor, points from the page's own left edge (see schema.ts's tabStops attr comment) — for the ruler's flag markers. */
 export function tabStopsAt(state: EditorState): number[] {
   const { $from } = state.selection;
   return ($from.parent.attrs["tabStops"] as number[] | undefined) ?? [];
