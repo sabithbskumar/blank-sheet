@@ -106,6 +106,17 @@ export interface RectItem {
   w: number;
   h: number;
   fill: RGBA;
+  /**
+   * PM position right before/after the node this rect belongs to — set only
+   * for a `horizontal_rule`'s own rule line (an atom/leaf node's own
+   * nodeSize is 1, same docPosStart/docPosEnd convention `ImageItem` uses),
+   * so hitTest.ts can resolve a click on/near the rule to the nearer
+   * gap-cursor position. Left unset for every other "rect" use (table cell
+   * borders) — those aren't a document position of their own, and setting
+   * this on them would make a border click resolve into a bogus gap.
+   */
+  docPosStart?: number;
+  docPosEnd?: number;
 }
 
 /**

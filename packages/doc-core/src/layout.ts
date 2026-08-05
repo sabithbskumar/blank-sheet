@@ -1318,19 +1318,28 @@ export function layoutDocument(
 
   /**
    * A thin horizontal line spanning the content width at `depth`, with a
-   * fixed gap above/below — purely decorative (no glyph run, so it's
-   * invisible to hit-testing/caret code, which only ever look at "glyphs"
-   * items; clicking near it just resolves to whichever surrounding
-   * paragraph line is nearest in Y, the existing nearest-line fallback in
-   * hitTestPoint).
+   * fixed gap above/below. Carries its own docPosStart/docPosEnd (same
+   * atom/leaf convention `emitImage` uses — its nodeSize is 1, so
+   * `contentStart - 1`/`contentStart` are its only two boundary positions)
+   * so hitTest.ts can resolve a click on/near the rule to a gap cursor,
+   * mirroring how a click on an image already resolves to the nearer edge.
    */
-  function emitHorizontalRule(depth: number): void {
+  function emitHorizontalRule(contentStart: number, depth: number): void {
     const widthAtDepth = contentWidth - INDENT_PT * depth;
     const originXAtDepth = style.margin.left + INDENT_PT * depth;
     const totalHeight = HR_TOP_GAP_PT + HR_THICKNESS_PT + HR_BOTTOM_GAP_PT;
     if (cursorY + totalHeight > contentHeight) flushPage();
     const y = style.margin.top + cursorY + HR_TOP_GAP_PT;
-    items.push({ type: "rect", x: originXAtDepth, y, w: widthAtDepth, h: HR_THICKNESS_PT, fill: HR_COLOR });
+    items.push({
+      type: "rect",
+      x: originXAtDepth,
+      y,
+      w: widthAtDepth,
+      h: HR_THICKNESS_PT,
+      fill: HR_COLOR,
+      docPosStart: contentStart - 1,
+      docPosEnd: contentStart,
+    });
     cursorY += totalHeight;
   }
 
@@ -1391,7 +1400,7 @@ export function layoutDocument(
       } else if (child.type.name === "table") {
         layoutTable(child, childContentStart, depth);
       } else if (child.type.name === "horizontal_rule") {
-        emitHorizontalRule(depth);
+        emitHorizontalRule(childContentStart, depth);
       } else if (child.type.name === "image") {
         emitImage(child, childContentStart, depth);
       } else if (child.type.name === "page_break") {

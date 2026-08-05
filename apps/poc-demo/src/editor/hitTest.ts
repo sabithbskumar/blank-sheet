@@ -1,9 +1,10 @@
-import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
+import type { DisplayList, GlyphRunItem, ImageItem, RectItem } from "@blank-sheet/doc-core";
 import type { Node as PMNode } from "prosemirror-model";
 import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
-import { climbToDeadEndAdjacency, climbToGap } from "./gapCursor.js";
+import { climbToDeadEndAdjacency, climbToGap, gapAllowed } from "./gapCursor.js";
+import { schema } from "./schema.js";
 import { findTableLocationAt } from "./state.js";
-import { computeTableGrid } from "./tableUtil.js";
+import { computeTableGrid, posInCell } from "./tableUtil.js";
 
 type CellBounds = NonNullable<GlyphRunItem["cellBounds"]>;
 
@@ -151,6 +152,25 @@ export function hitTestPoint(displayList: DisplayList, doc: PMNode, pageIndex: n
   );
   if (hitImage) return yPt < hitImage.y + hitImage.h / 2 ? hitImage.docPosStart : hitImage.docPosEnd;
 
+  // A click on/near a horizontal_rule's own thin line — same idea as
+  // hitImage above, just with a generous vertical tolerance since the
+  // line's own painted height (HR_THICKNESS_PT, 1pt) is far smaller than
+  // the actual gap reserved around it (layout.ts's HR_TOP_GAP_PT/
+  // HR_BOTTOM_GAP_PT, 8pt each) that a real click naturally lands in.
+  // `docPosStart`/`docPosEnd` are only ever set on a "rect" item for a rule
+  // (table-border rects never carry them), so this can't misfire there.
+  const RULE_CLICK_TOLERANCE_PT = 10;
+  const hitRule = page.items.find(
+    (it): it is RectItem & { docPosStart: number; docPosEnd: number } =>
+      it.type === "rect" &&
+      it.docPosStart !== undefined &&
+      xPt >= it.x &&
+      xPt <= it.x + it.w &&
+      yPt >= it.y - RULE_CLICK_TOLERANCE_PT &&
+      yPt <= it.y + it.h + RULE_CLICK_TOLERANCE_PT,
+  );
+  if (hitRule) return yPt < hitRule.y + hitRule.h / 2 ? hitRule.docPosStart : hitRule.docPosEnd;
+
   let runs = page.items.filter((it): it is GlyphRunItem => it.type === "glyphs");
   if (runs.length === 0) return 0;
 
@@ -266,6 +286,48 @@ function findNextLine(
 
 export function moveVertical(displayList: DisplayList, doc: PMNode, pos: number, direction: 1 | -1): number {
   const runs = allRunsInOrder(displayList);
+
+  // Continuing a vertical move FROM a gap cursor (beside, or between, a
+  // dead-end block — image/table/hr/page_break): the gap position has no
+  // glyph run of its own, so the ordinary current-run lookup below can't
+  // tell which side to search from — `findRunContaining`'s own nearest-
+  // neighbor fallback always resolves to the SAME side regardless of
+  // `direction` (whichever run is closest/first in document order, which
+  // for a position exactly AT a boundary is deterministic either way), so
+  // continuing past the gap in `direction` would just re-derive the
+  // identical gap position forever. Two real reported bugs: pressing Down
+  // from the gap between two adjacent tables never actually entered the
+  // second table, and pressing Down again from the gap after a leading
+  // image (with real text right after it) never actually reached that
+  // text. Handled explicitly here instead of falling through to that
+  // generic lookup.
+  const $gapPos = doc.resolve(pos);
+  if (gapAllowed($gapPos)) {
+    const neighbor = direction > 0 ? $gapPos.nodeAfter : $gapPos.nodeBefore;
+    if (!neighbor) return pos; // doc edge in this direction — nothing further to reach
+    if (neighbor.type === schema.nodes["table"]) {
+      // Land inside the table's first (Down) or last (Up) row — the same
+      // "enter a table at its nearest edge" convention real word
+      // processors use. No real "sticky x" survives a gap (the gap
+      // position itself carries no horizontal caret info), so this lands
+      // at the first/last column rather than trying to match whatever x
+      // the caret had before it entered the gap.
+      const tableStart = direction > 0 ? pos : pos - neighbor.nodeSize;
+      const grid = computeTableGrid(neighbor);
+      const rowIndex = direction > 0 ? 0 : grid.rowCount - 1;
+      const colIndex = direction > 0 ? 0 : grid.colCount - 1;
+      return posInCell(tableStart, neighbor, rowIndex, colIndex);
+    }
+    // Anything else adjacent to a gap — an atomic leaf (image/hr/
+    // page_break, always nodeSize 1, so `pos ± 1` lands exactly on its far
+    // boundary) or an ordinary block (paragraph/heading/list, landing just
+    // inside its first/last content) — the caller's own gapAllowed/
+    // selectionNear resolution downstream then decides whether that
+    // position is itself another gap (a further dead-end block right
+    // after) or ordinary reachable text.
+    return direction > 0 ? pos + 1 : pos - 1;
+  }
+
   const current = findRunContaining(displayList, pos);
   if (!current) return pos;
 

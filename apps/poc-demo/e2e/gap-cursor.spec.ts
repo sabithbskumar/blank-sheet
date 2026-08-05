@@ -208,16 +208,37 @@ test("G8: two directly adjacent tables (no paragraph between) are reachable via 
 
   await page.keyboard.press("Control+End");
   await waitForIdle(page);
-  await page.keyboard.press("ArrowUp"); // table B: last row -> first row
-  await waitForIdle(page);
-  await page.keyboard.press("ArrowUp"); // exit table B upward -> the gap between the tables
-  await waitForIdle(page);
+  // Ctrl+End can itself land directly on table B's own TRAILING gap (past
+  // the very end of the doc) rather than inside its last cell — a
+  // different gap than the one between the two tables — and however many
+  // more ArrowUp presses it then takes to actually reach the intertable gap
+  // depends on table node-size arithmetic (same caveat G6 notes). Keep
+  // pressing and probing (type, check the doc split correctly into
+  // ["table","paragraph","table"], undo if not) until it lands on the real
+  // gap BETWEEN the two tables specifically.
+  let reachedIntertableGap = false;
   let saved = await saveDoc(page);
-  expect(saved.selection.type).toBe("gap");
+  for (let i = 0; i < 6 && !reachedIntertableGap; i++) {
+    await page.keyboard.press("ArrowUp");
+    await waitForIdle(page);
+    saved = await saveDoc(page);
+    if (saved.selection.type !== "gap") continue;
+    await page.keyboard.type("BETWEEN");
+    await waitForIdle(page);
+    saved = await saveDoc(page);
+    if (
+      saved.doc.content.map((n) => n.type).join(",") === "table,paragraph,table" &&
+      saved.doc.content[1]?.content?.[0]?.text === "BETWEEN"
+    ) {
+      reachedIntertableGap = true;
+    } else {
+      await page.keyboard.press("Control+z");
+      await waitForIdle(page);
+      saved = await saveDoc(page);
+    }
+  }
 
-  await page.keyboard.type("BETWEEN");
-  await waitForIdle(page);
-  saved = await saveDoc(page);
+  expect(reachedIntertableGap).toBe(true);
   expect(saved.doc.content.map((n) => n.type)).toEqual(["table", "paragraph", "table"]);
   expect(saved.doc.content[1]?.content?.[0]?.text).toBe("BETWEEN");
 });
@@ -312,4 +333,70 @@ test("G12: Backspace on a blank trailing paragraph removes the blank line itself
   const saved = await saveDoc(page);
   expect(saved.doc.content.map((n) => n.type)).toEqual(["paragraph", "image"]);
   expect(saved.selection.type).toBe("gap");
+});
+
+test("G13: ArrowDown from the last cell of the first of two adjacent tables reaches the gap, then the second table (regression)", async ({
+  page,
+}) => {
+  // Regression test: once ArrowDown reached the gap between two adjacent
+  // tables (climbToDeadEndAdjacency, see G8), pressing ArrowDown AGAIN from
+  // that gap re-derived the SAME gap position forever instead of entering
+  // the second table — `moveVertical`'s current-run lookup has no glyph run
+  // to start from at a gap position, so its nearest-neighbor fallback
+  // always resolved back to the same side regardless of direction.
+  await loadDebugState(page, [tableNode(), tableNode()]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab");
+  await page.keyboard.press("Tab"); // last cell (row 1, col 1) of the first table
+  await waitForIdle(page);
+
+  await page.keyboard.press("ArrowDown");
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.press("ArrowDown");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("text");
+
+  await page.keyboard.type("X");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  const secondTableFirstCellText = saved.doc.content[1]?.content?.[0]?.content?.[0]?.content?.[0]?.content?.[0]?.text as string | undefined;
+  expect(secondTableFirstCellText).toContain("X");
+});
+
+test("G14: ArrowDown through two adjacent images reaches the paragraph after them, one gap at a time (regression)", async ({ page }) => {
+  // Same underlying bug as G13, for the atomic (no-cells) dead-end case:
+  // continuing Down from the gap right after image2 (still gapAllowed,
+  // since its own nodeBefore is a dead end) used to re-derive that same gap
+  // forever instead of reaching the real paragraph right after it.
+  await loadDebugState(page, [imageNode(), imageNode(), para("After.")]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+
+  await page.keyboard.press("ArrowDown"); // gap between image1 and image2
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.press("ArrowDown"); // gap right after image2
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.press("ArrowDown"); // into the paragraph
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("text");
+
+  await page.keyboard.type("X");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.doc.content.at(-1)?.content?.[0]?.text).toContain("X");
 });

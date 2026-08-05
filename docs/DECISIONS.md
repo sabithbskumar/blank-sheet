@@ -1139,3 +1139,60 @@ around it were (or weren't) wired up:
 
 Permanent regression coverage: `tables.spec.ts` T21-T25 (A-D), `gap-cursor
 .spec.ts` G8-G12 (E, F).
+
+### 15.2 Two more follow-ups: vertical navigation stuck at a gap, and horizontal_rule's missing click target
+
+Continued real-world use surfaced two more bugs, both distinct from 15.1's
+six:
+
+- **(G) `moveVertical` re-deriving the SAME gap forever instead of
+  continuing past it.** Reported as "insert two tables, go to the last
+  cell of the first, press Down, the cursor doesn't move" — Down (and Up)
+  from a `GapCursor` position got permanently stuck, for *any* dead-end
+  adjacency, not just tables. Root cause: a gap position has no glyph run
+  of its own, so `moveVertical`'s current-run lookup (`findRunContaining`)
+  falls back to "nearest run by distance" — which resolves to the SAME
+  side regardless of `direction` (whichever run happens to be closest,
+  deterministic either way for a position exactly at a boundary), so every
+  further press just re-derived the identical gap. Fixed by handling a gap
+  starting position explicitly at the top of `moveVertical`, before the
+  generic lookup: resolve the neighbor node in `direction` directly from
+  the doc (`$pos.nodeAfter`/`nodeBefore`) and either land inside a `table`
+  neighbor's first/last row (via `posInCell`, matching the same "enter at
+  the near edge" convention `insertTable` already uses), or step to
+  `pos ± 1` for anything else — correct for both an atomic leaf (image/hr/
+  page_break, always nodeSize 1, so this lands exactly on its far
+  boundary) and an ordinary block (landing just inside its first/last
+  content), with the caller's own `gapAllowed`/`selectionNear` resolution
+  downstream deciding whether that position is itself another gap or real
+  text. This changed (corrected) how many keypresses it takes to cross a
+  *trailing* gap specifically — entering a table from its own trailing
+  edge now lands in the last row first, rather than skipping it via the
+  old nearest-fallback's incidental (never deliberate) behavior — so
+  `gap-cursor.spec.ts` G8 and `tables.spec.ts` T21/T25 were updated to
+  loop-and-probe for the expected outcome rather than assume a fixed
+  keypress count, the same defensive style G6 already used for Ctrl+End's
+  own table-arithmetic-dependent landing.
+- **(H) `horizontal_rule` had no click target at all.** Reported as "can't
+  place the cursor between the rules if they're adjacent." Unlike an image
+  (`ImageItem` carries its own `docPosStart`/`docPosEnd`) or a table (after
+  15.1(E)'s `findTableGapAt`), a horizontal_rule's `emitHorizontalRule`
+  pushed a bare `"rect"` `DisplayItem` with no document position
+  whatsoever — explicitly documented as "invisible to hit-testing," a
+  known, never-fixed limitation predating this session. A click near a
+  rule always fell through to whichever paragraph line was nearest in Y,
+  never a gap cursor — and between two *adjacent* rules there's no nearby
+  paragraph at all to fall back to, so the click landed nowhere useful.
+  Fixed by adding optional `docPosStart`/`docPosEnd` fields directly to
+  `RectItem` (`displaylist.ts`) — left unset for the type's other use
+  (table cell border rects), set only by `emitHorizontalRule` using the
+  same atom/leaf convention `emitImage` already established (nodeSize 1,
+  so `contentStart - 1`/`contentStart` are its only two boundary
+  positions). `hitTest.ts` gained a `hitRule` check mirroring `hitImage`,
+  with a generous vertical tolerance (the rule's own painted thickness is
+  1pt, far smaller than the ~8pt gap actually reserved around it that a
+  real click lands in). Keyboard navigation between adjacent rules already
+  worked once (G) landed — this was purely the click path.
+
+Permanent regression coverage: `gap-cursor.spec.ts` G13-G14 (G),
+`horizontal-rule.spec.ts` HR6-HR9 (H).
