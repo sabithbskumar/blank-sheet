@@ -1,4 +1,4 @@
-import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
+import type { DisplayList, GlyphRunItem, ImageItem, RectItem } from "@blank-sheet/doc-core";
 import type { CellSelection } from "./cellSelection.js";
 import { findTableLocationAt } from "./tableUtil.js";
 
@@ -148,13 +148,13 @@ export function caretRectFor(displayList: DisplayList, pos: number): CaretRect |
  * Geometry for a `GapCursor` (editor/gapCursor.ts) at `pos` — a thin
  * horizontal indicator at the top or bottom edge of the adjacent
  * dead-end block, not the normal vertical caret bar `caretRectFor`
- * produces. Only `ImageItem`s carry the `docPosStart`/`docPosEnd` this
- * needs directly (added specifically for this); a gap beside a
- * horizontal_rule/page_break/table (whose own `DisplayItem`s carry no
+ * produces. `ImageItem`s and `RectItem`s (horizontal_rule's own paint
+ * item) carry the `docPosStart`/`docPosEnd` this needs directly; a gap
+ * beside a table/page_break (whose own `DisplayItem`s carry no
  * doc-position info at all) falls back to `caretRectFor`'s own
  * nearest-run approximation instead — a real caret-shaped indicator
- * lands close enough there, so no image-only precision is lost, it's
- * only somewhat less exact for those three lower-priority cases.
+ * lands close enough there, so no precision is lost for those, it's
+ * only somewhat less exact for those two lower-priority cases.
  */
 export function gapCursorRectFor(displayList: DisplayList, pos: number): GapCursorRect | null {
   for (const page of displayList.pages) {
@@ -165,6 +165,23 @@ export function gapCursorRectFor(displayList: DisplayList, pos: number): GapCurs
       const atStart = img.docPosStart === pos;
       return { pageIndex: page.pageIndex, x: img.x, top: atStart ? img.y : img.y + img.h, width: Math.min(img.w, GAP_CURSOR_WIDTH_PT) };
     }
+  }
+  for (const page of displayList.pages) {
+    // A gap between two adjacent rules matches BOTH the earlier rule's
+    // docPosEnd and the later rule's docPosStart at once — average their
+    // edges so the indicator sits centered in the visual gap rather than
+    // snapping to whichever rule happens to be found first.
+    let before: (RectItem & { y: number; h: number }) | undefined;
+    let after: (RectItem & { y: number }) | undefined;
+    for (const item of page.items) {
+      if (item.type !== "rect" || item.docPosStart === undefined || item.docPosEnd === undefined) continue;
+      if (item.docPosEnd === pos) before = item;
+      if (item.docPosStart === pos) after = item;
+    }
+    const rule = before ?? after;
+    if (!rule) continue;
+    const top = before && after ? (before.y + before.h + after.y) / 2 : before ? before.y + before.h : after!.y;
+    return { pageIndex: page.pageIndex, x: rule.x, top, width: Math.min(rule.w, GAP_CURSOR_WIDTH_PT) };
   }
   const caret = caretRectFor(displayList, pos);
   if (!caret) return null;

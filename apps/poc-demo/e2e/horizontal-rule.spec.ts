@@ -436,3 +436,61 @@ test("HR12: clicking between the SECOND and THIRD of three adjacent horizontal_r
   }
   expect(landedOnTargetGap, "some click in the vertical sweep reached the gap between rule 2 and rule 3 specifically").toBe(true);
 });
+
+test("HR13: the RENDERED gap-cursor indicator between two adjacent rules sits visually between them, not snapped to the paragraph after (regression)", async ({
+  page,
+}) => {
+  // Regression test for a visual-only bug: selectionNear/GapCursor's own
+  // logical position was already correct (HR7/HR9 confirm this — typing at
+  // the gap materializes a paragraph in the right place), but
+  // caretGeometry.ts's gapCursorRectFor had no doc-position-aware handling
+  // for horizontal_rule (only ImageItem carried docPosStart/docPosEnd at
+  // the time), so it fell back to caretRectFor's "nearest glyph run"
+  // approximation — with no glyph run anywhere between two adjacent rules,
+  // that snapped to the paragraph AFTER both rules instead. The reported
+  // symptom was "internally correct (typing after ArrowUp twice works) but
+  // visually below the bottom rule instead of between the two rules."
+  const doc = {
+    type: "doc",
+    content: [{ type: "horizontal_rule" }, { type: "horizontal_rule" }, { type: "paragraph", content: [{ type: "text", text: "After." }] }],
+  };
+  const wrapper = page.locator(".page-wrapper").first();
+
+  // First, find the real on-screen y a CLICK lands the gap BETWEEN the two
+  // rules at (pos 1) — independent ground truth for where that gap
+  // actually renders, not derived from gapCursorRectFor itself.
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper has no bounding box");
+  let clickDy = -1;
+  for (let dy = 20; dy <= 220; dy += 4) {
+    await page.mouse.click(box.x + 100, box.y + dy);
+    await waitForIdle(page);
+    const saved = await saveDoc(page);
+    if (saved.selection.type === "gap" && saved.selection.pos === 1) {
+      clickDy = dy;
+      break;
+    }
+  }
+  expect(clickDy, "a click reached the gap between the two rules").toBeGreaterThan(-1);
+
+  // Now reach that SAME gap via keyboard instead, and read where the
+  // rendered indicator actually is.
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowRight");
+  await waitForIdle(page);
+  const saved = await saveDoc(page);
+  expect(saved.selection).toEqual({ type: "gap", pos: 1 });
+
+  const gapBox = await page.locator(".gap-cursor").boundingBox();
+  if (!gapBox) throw new Error(".gap-cursor has no bounding box");
+  const gapDy = gapBox.y - box.y;
+
+  // Both should describe the same on-screen location. Old (buggy) code put
+  // the indicator down near "After." — tens of pixels further down than
+  // where a click actually reaches pos 1 — so a generous but still
+  // discriminating tolerance is enough to catch the regression.
+  expect(Math.abs(gapDy - clickDy), `rendered gap indicator (dy=${gapDy}) should be near the click-reachable dy=${clickDy}`).toBeLessThan(20);
+});

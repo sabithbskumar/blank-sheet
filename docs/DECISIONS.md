@@ -1251,3 +1251,44 @@ documents were tried. Two more distinct bugs, one per remaining axis
 
 Permanent regression coverage: `horizontal-rule.spec.ts` HR10 (I), HR11
 (J), HR12 (click, confirms already-working).
+
+### 15.4 Gap cursor between two adjacent rules was logically correct but rendered in the wrong place
+
+Follow-up report after 15.3 landed: "the cursor position internally seems
+correct — pressing Up twice and typing works — but visually the cursor is
+below the bottom horizontal rule, not between them." A genuinely separate
+bug from all of 15.1-15.3: `selectionNear`/`GapCursor` (`gapCursor.ts`) had
+the right doc position the whole time (confirmed: HR7/HR9/HR10 all already
+covered the *logical* position and passed); the bug was entirely in
+`caretGeometry.ts`'s `gapCursorRectFor`, which computes the on-screen rect
+for the little horizontal gap-cursor indicator. That function only had
+doc-position-aware handling for `ImageItem` (added when block images
+landed); a gap beside a `horizontal_rule` fell through to `caretRectFor`'s
+generic "nearest glyph run" fallback — and since neither rule in a
+`[hr, hr]` pair contributes a glyph run, "nearest run" resolved to whatever
+real paragraph came after both rules, rendering the indicator down there
+instead of in the visual gap between the rules.
+
+Fixed by giving `gapCursorRectFor` a second doc-position-aware branch,
+mirroring the existing `ImageItem` one, using the `RectItem.docPosStart`/
+`docPosEnd` fields 15.2(H) already added to horizontal_rule's own paint
+item for `hitTest.ts`'s click handling — no new fields needed, just a new
+reader of the ones already there. A gap position that sits between two
+adjacent rules matches BOTH the earlier rule's `docPosEnd` and the later
+rule's `docPosStart` at once; the fix averages their edges so the indicator
+centers in the visual gap rather than snapping to whichever rule the scan
+happens to hit first. Table and page_break gaps still fall back to
+`caretRectFor`'s approximation, same as before — out of scope for this fix,
+not reported as broken.
+
+Confirmed as a real regression (not just a hypothetical) by reverting the
+fix locally and re-running the new test below against the unmodified
+`caretGeometry.ts`: the rendered indicator's y-offset was off by ~21px
+(snapped to the "After." paragraph) versus the y-offset an actual click on
+the same gap reaches; with the fix, the two match.
+
+Permanent regression coverage: `horizontal-rule.spec.ts` HR13 — reads the
+real `.gap-cursor` DOM element's on-screen position after a keyboard
+arrival and asserts it's within a few pixels of where an independent click
+sweep proves the same gap is actually clickable, rather than trusting
+`gapCursorRectFor`'s own output as ground truth.
