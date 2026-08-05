@@ -88,6 +88,34 @@ export function climbToGap(doc: PMNode, pos: number, bias: 1 | -1): number | nul
 }
 
 /**
+ * Like `climbToGap`, but only returns a boundary when continuing further in
+ * `bias`'s direction from it would lead straight into ANOTHER dead-end
+ * block (or off the edge of the document entirely) — i.e. a genuine
+ * "between two dead ends" gap, not just "beside one dead end with ordinary
+ * reachable content right after it."
+ *
+ * That distinction matters because `gapAllowed` itself is direction-
+ * agnostic (true if EITHER side is a dead-end type), so plain `climbToGap`
+ * would also fire immediately after any table/image/hr/page_break even when
+ * a normal, directly-typable paragraph sits right on the other side — which
+ * is exactly the position `TextSelection.near` already resolves into
+ * cleanly today (tested, correct, existing behavior). This stricter check
+ * is for callers that want to proactively offer a gap stop *before* even
+ * asking `TextSelection.near` — needed because when the far side has real
+ * reachable content (a cell in another table, in particular), `near` never
+ * bounces and so never triggers `selectionNear`'s own reactive gap fallback
+ * — it just walks straight through the boundary between two adjacent
+ * dead-end blocks as if it weren't there at all.
+ */
+export function climbToDeadEndAdjacency(doc: PMNode, pos: number, bias: 1 | -1): number | null {
+  const climbed = climbToGap(doc, pos, bias);
+  if (climbed === null) return null;
+  const $c = doc.resolve(climbed);
+  const onward = bias < 0 ? $c.nodeBefore : $c.nodeAfter;
+  return !onward || CURSOR_DEAD_END_TYPES.has(onward.type) ? climbed : null;
+}
+
+/**
  * The general-purpose replacement for a raw `TextSelection.near(...)`
  * call: resolves to a real `TextSelection` wherever one is genuinely
  * reachable (the common case, unchanged from today), but at a dead-end

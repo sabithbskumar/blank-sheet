@@ -192,3 +192,124 @@ test("G7: clicking in the empty space around a leading image lands the same gap 
   const saved = await saveDoc(page);
   expect(saved.selection.type).toBe("gap");
 });
+
+test("G8: two directly adjacent tables (no paragraph between) are reachable via keyboard in both directions and typable (regression)", async ({
+  page,
+}) => {
+  // Regression test for the reported bug ("cannot type text if two tables
+  // are adjacent"): `TextSelection.near` never bounces crossing from one
+  // table straight into a directly-adjacent one — real, reachable content
+  // (the next table's own first cell) sits right there — so the existing
+  // reactive gap-cursor fallback (built for "nothing reachable this way at
+  // all") never fired, and the boundary between the two tables was
+  // structurally unreachable by any means. `climbToDeadEndAdjacency`
+  // proactively checks for this specific adjacency instead.
+  await loadDebugState(page, [tableNode(), tableNode()]);
+
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // table B: last row -> first row
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // exit table B upward -> the gap between the tables
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.type("BETWEEN");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.doc.content.map((n) => n.type)).toEqual(["table", "paragraph", "table"]);
+  expect(saved.doc.content[1]?.content?.[0]?.text).toBe("BETWEEN");
+});
+
+test("G9: clicking in the blank strip between two adjacent tables lands the same gap cursor a keyboard arrival would (regression)", async ({
+  page,
+}) => {
+  // Unlike an image (a single ImageItem with its own paintable bounds), a
+  // table has no bounding-box DisplayItem of its own — only one GlyphRunItem
+  // per cell line — so a click in the blank strip between two tables used to
+  // fall through to the whole-page nearest-Y search and resolve into
+  // whichever cell happened to be closest, never the gap between them.
+  await loadDebugState(page, [tableNode(), tableNode()]);
+  await waitForIdle(page);
+
+  const wrapper = page.locator(".page-wrapper").first();
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper has no bounding box");
+
+  // Sweep a vertical band since the exact gap position depends on table
+  // layout — the first click that lands on a gap cursor confirms the strip
+  // is reachable at all, which is what this test is actually checking.
+  let landedOnGap = false;
+  for (let dy = 20; dy <= 260 && !landedOnGap; dy += 5) {
+    await page.mouse.click(box.x + 100, box.y + dy);
+    await waitForIdle(page);
+    const saved = await saveDoc(page);
+    if (saved.selection.type === "gap") landedOnGap = true;
+  }
+  expect(landedOnGap, "some click in the vertical sweep reached the gap between the two tables").toBe(true);
+});
+
+test("G10: two directly adjacent images (no paragraph between) are reachable via keyboard in both directions and typable", async ({
+  page,
+}) => {
+  // Companion to G8 for images — images are fully atomic (unlike a table's
+  // cells, which are themselves textblock-reachable), so `TextSelection
+  // .near` already returns a `NodeSelection` crossing between two adjacent
+  // images, which the existing (pre-`climbToDeadEndAdjacency`) gap-cursor
+  // fallback already caught correctly. Kept as a permanent regression test
+  // since it was verified as part of diagnosing the tables case above.
+  await loadDebugState(page, [imageNode(), imageNode()]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowRight"); // gap between the two images
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.type("MID");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.doc.content.map((n) => ({ type: n.type, text: n.content?.map((t) => t.text).join("") }))).toEqual([
+    { type: "image", text: undefined },
+    { type: "paragraph", text: "MID" },
+    { type: "image", text: undefined },
+  ]);
+});
+
+test("G11: Delete on a blank leading paragraph removes the blank line itself, not the image after it (regression)", async ({ page }) => {
+  // Regression test: `deleteForward`'s "caret right before a leaf sibling"
+  // branch used to fire whenever the cursor sat at the END of its
+  // paragraph's content — true for a genuinely EMPTY paragraph too, since
+  // an empty paragraph's content.size is 0. That meant Delete on a blank
+  // line right before an image deleted the IMAGE instead of the blank
+  // line — and Backspace couldn't help either, since a leading blank line
+  // has nothing before it. There was no way to remove it at all.
+  await loadDebugState(page, [para(), imageNode(), para("Body text.")]);
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Delete");
+  await waitForIdle(page);
+
+  const saved = await saveDoc(page);
+  expect(saved.doc.content.map((n) => n.type)).toEqual(["image", "paragraph"]);
+  expect(saved.selection.type).toBe("gap");
+});
+
+test("G12: Backspace on a blank trailing paragraph removes the blank line itself, not the image before it (regression)", async ({
+  page,
+}) => {
+  // Mirror of G11 for Backspace and a trailing blank line.
+  await loadDebugState(page, [para("Body text."), imageNode(), para()]);
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+
+  await page.keyboard.press("Backspace");
+  await waitForIdle(page);
+
+  const saved = await saveDoc(page);
+  expect(saved.doc.content.map((n) => n.type)).toEqual(["paragraph", "image"]);
+  expect(saved.selection.type).toBe("gap");
+});

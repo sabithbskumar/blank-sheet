@@ -1,9 +1,11 @@
 import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
 import type { Node as PMNode } from "prosemirror-model";
 import { allRunsInOrder, caretRectFor, findRunContaining, type RunLocation } from "./caretGeometry.js";
-import { climbToGap } from "./gapCursor.js";
+import { climbToDeadEndAdjacency, climbToGap } from "./gapCursor.js";
 import { findTableLocationAt } from "./state.js";
 import { computeTableGrid } from "./tableUtil.js";
+
+type CellBounds = NonNullable<GlyphRunItem["cellBounds"]>;
 
 export interface ColumnResizeTarget {
   tablePos: number;
@@ -69,6 +71,61 @@ export function findColumnResizeTarget(
 }
 
 /**
+ * A click landing in the blank strip directly above/below a table — unlike
+ * an image (a single `ImageItem` with its own paintable bounds to hit-test
+ * against), a table has no single bounding-box `DisplayItem`: it's only
+ * ever represented as one `GlyphRunItem` per cell line. Reconstructs each
+ * table's own bounding rect by grouping this page's cell runs by their
+ * enclosing table (`findTableLocationAt`, the same disambiguation
+ * `moveVertical`'s own table-scoped search uses), then — for the table
+ * whose horizontal extent contains `xPt` and whose top/bottom edge is
+ * within `TOLERANCE_PT` of `yPt` — resolves to the gap cursor at that
+ * edge, exactly like arrow-key navigation now does at the same boundary
+ * (`climbToDeadEndAdjacency`). Returns `null` for an ordinary click that
+ * isn't near any table edge at all, so the caller's own whole-page
+ * nearest-Y fallback still handles everything else unchanged.
+ */
+const TABLE_GAP_TOLERANCE_PT = 30;
+
+function findTableGapAt(displayList: DisplayList, doc: PMNode, pageIndex: number, xPt: number, yPt: number): number | null {
+  const page = displayList.pages[pageIndex];
+  if (!page) return null;
+
+  const byTable = new Map<number, { table: PMNode; left: number; right: number; top: number; bottom: number }>();
+  for (const item of page.items) {
+    if (item.type !== "glyphs" || !item.cellBounds) continue;
+    const loc = findTableLocationAt(doc.resolve(item.docPosStart));
+    if (!loc) continue;
+    const cb = item.cellBounds;
+    const existing = byTable.get(loc.tablePos);
+    if (existing) {
+      existing.left = Math.min(existing.left, cb.x);
+      existing.right = Math.max(existing.right, cb.x + cb.w);
+      existing.top = Math.min(existing.top, cb.y);
+      existing.bottom = Math.max(existing.bottom, cb.y + cb.h);
+    } else {
+      byTable.set(loc.tablePos, { table: loc.table, left: cb.x, right: cb.x + cb.w, top: cb.y, bottom: cb.y + cb.h });
+    }
+  }
+
+  let best: { pos: number; dist: number } | null = null;
+  for (const [tablePos, bbox] of byTable) {
+    if (xPt < bbox.left || xPt > bbox.right) continue;
+    const distBelow = yPt - bbox.bottom;
+    const distAbove = bbox.top - yPt;
+    if (distBelow >= 0 && distBelow <= TABLE_GAP_TOLERANCE_PT) {
+      const climbed = climbToDeadEndAdjacency(doc, tablePos + bbox.table.nodeSize, 1);
+      if (climbed !== null && (!best || distBelow < best.dist)) best = { pos: climbed, dist: distBelow };
+    }
+    if (distAbove >= 0 && distAbove <= TABLE_GAP_TOLERANCE_PT) {
+      const climbed = climbToDeadEndAdjacency(doc, tablePos, -1);
+      if (climbed !== null && (!best || distAbove < best.dist)) best = { pos: climbed, dist: distAbove };
+    }
+  }
+  return best?.pos ?? null;
+}
+
+/**
  * Maps a point on one page (in points, page-local) to the nearest doc
  * position. A visual line can be made of multiple GlyphRunItems sharing one
  * originY (a style boundary — e.g. regular text followed by bold), so this
@@ -77,7 +134,7 @@ export function findColumnResizeTarget(
  * single nearest-by-Y run would miss glyphs on any other sub-run of the
  * same line.
  */
-export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: number, yPt: number): number {
+export function hitTestPoint(displayList: DisplayList, doc: PMNode, pageIndex: number, xPt: number, yPt: number, preferredCellBounds?: CellBounds): number {
   const page = displayList.pages[pageIndex];
   if (!page) return 0;
 
@@ -101,7 +158,16 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
   // lines, so the whole-page nearest-Y search below can spuriously match a
   // different cell's line at a similar Y. If the click point falls inside
   // some run's cell, scope the search to just that cell first.
-  const hitCell = runs.find(
+  //
+  // `preferredCellBounds` (set only by `moveVertical`'s own sticky-x re-hit)
+  // takes priority over the geometric check: it's the exact cell the
+  // caller's own row/column search already resolved, so trust it directly
+  // rather than re-deriving from x/y — a sticky x carried over from a wider
+  // cell above/below (e.g. a colspan header) can fall outside the narrower
+  // target cell's own bounds, which would otherwise make the geometric
+  // check miss and fall through to the unscoped whole-page search below,
+  // landing in the wrong column.
+  const hitCell = preferredCellBounds ?? runs.find(
     (r) =>
       r.cellBounds &&
       xPt >= r.cellBounds.x &&
@@ -109,7 +175,17 @@ export function hitTestPoint(displayList: DisplayList, pageIndex: number, xPt: n
       yPt >= r.cellBounds.y &&
       yPt <= r.cellBounds.y + r.cellBounds.h,
   )?.cellBounds;
-  if (hitCell) runs = runs.filter((r) => r.cellBounds === hitCell);
+  if (hitCell) {
+    runs = runs.filter((r) => r.cellBounds === hitCell);
+  } else if (!preferredCellBounds) {
+    // Not inside any cell (and not an already-resolved sticky-x re-hit) —
+    // check whether the click landed in the blank strip right above/below
+    // a table before falling through to the unscoped nearest-Y search
+    // below, which would otherwise resolve it into whatever cell happens
+    // to be nearest in Y regardless of the table boundary in between.
+    const tableGap = findTableGapAt(displayList, doc, pageIndex, xPt, yPt);
+    if (tableGap !== null) return tableGap;
+  }
 
   let bestY = runs[0]!.originY;
   let bestDist = Math.abs(bestY - yPt);
@@ -204,23 +280,83 @@ export function moveVertical(displayList: DisplayList, doc: PMNode, pos: number,
     // through a neighboring, taller cell's extra wrapped lines before ever
     // reaching the next row.
     target = findNextLine(runs, currentIndex, direction, currentKey, (c) => c.run.cellBounds === currentCell);
+    // `cellBounds` itself carries no table identity (just
+    // `{x,y,w,h,row,col}`) — resolving the enclosing table via
+    // `findTableLocationAt` (same disambiguation `caretGeometry.ts`'s
+    // `cellSelectionRectsFor` already uses) lets both remaining checks
+    // below stay scoped to THIS table specifically.
+    const currentLoc = findTableLocationAt(doc.resolve(current.run.docPosStart));
     if (!target) {
       // Ran out of lines within this cell (at its first/last line) — jump
-      // to the same column's cell in the adjacent row.
+      // to the same column's cell in the adjacent row. Matching on `col`
+      // alone (without the table check) can walk straight into an
+      // unrelated table sharing the same grid column further down the
+      // document (very common — most tables start at col 0), skipping
+      // right over any content between them.
       target = findNextLine(
         runs,
         currentIndex,
         direction,
         currentKey,
-        (c) => c.run.cellBounds !== undefined && c.run.cellBounds.col === currentCell.col,
+        (c) =>
+          c.run.cellBounds !== undefined &&
+          c.run.cellBounds.col === currentCell.col &&
+          findTableLocationAt(doc.resolve(c.run.docPosStart))?.tablePos === currentLoc?.tablePos,
       );
+    }
+    if (!target && currentLoc) {
+      // Exiting this table entirely in `direction` (no more lines within
+      // it) — before falling through to the fully unrestricted search
+      // below, which would walk straight into whatever real content comes
+      // next including another table's own first row, check whether this
+      // table is directly adjacent to ANOTHER dead-end block with nothing
+      // in between. If so, stop at the gap first, mirroring
+      // `moveHorizontal`'s own proactive check in state.ts and for the
+      // same reason: the next table's cells are genuinely reachable
+      // content, so nothing here would otherwise ever pause at the
+      // boundary between the two tables.
+      //
+      // Seeded from the table's own already-known structural boundary
+      // (not the raw sticky-x caret `pos`, which usually sits mid-line,
+      // not at the cell's exact tail character) — `climbToGap`'s "is there
+      // more content this way" check only makes sense character-by-
+      // character, the way horizontal movement reaches it; a vertical
+      // move already knows it's exhausted every line in this table the
+      // moment both searches above fail, regardless of where in the last
+      // line's text the caret happens to sit.
+      const tableBoundary = direction > 0 ? currentLoc.tablePos + currentLoc.table.nodeSize : currentLoc.tablePos;
+      const climbed = climbToDeadEndAdjacency(doc, tableBoundary, direction);
+      if (climbed !== null) return climbed;
     }
   }
   if (!target) {
     // Unrestricted search — today's original behavior for non-table
     // content, and also how a vertical move exits a table into whatever
     // content follows/precedes it (top/bottom row, no adjacent cell).
-    target = findNextLine(runs, currentIndex, direction, currentKey, () => true);
+    // Still direction-checked though: `layoutTable` emits row-major, and
+    // within one row each cell's own wrapped lines are pushed contiguously
+    // before the next cell's — so at a table's first/last row, an earlier
+    // column with more wrapped lines than the current (later) column can
+    // sit right before it in array order despite its last line's Y being
+    // visually BELOW the current line. Without this check, Up could move
+    // the caret down (or Down move it up) right at that boundary. A
+    // candidate on a different page is accepted purely by page order (its
+    // own Y is reset per page, not comparable to the current page's Y);
+    // same-page candidates must actually lie in the requested direction.
+    target = findNextLine(
+      runs,
+      currentIndex,
+      direction,
+      currentKey,
+      (c) =>
+        c.pageIndex !== current.pageIndex
+          ? direction > 0
+            ? c.pageIndex > current.pageIndex
+            : c.pageIndex < current.pageIndex
+          : direction > 0
+            ? c.run.originY >= current.run.originY
+            : c.run.originY <= current.run.originY,
+    );
   }
   // No further line in this direction anywhere in the document — before
   // giving up, check whether a dead-end block (image/table/hr/page_break)
@@ -233,5 +369,5 @@ export function moveVertical(displayList: DisplayList, doc: PMNode, pos: number,
 
   const caret = caretRectFor(displayList, pos);
   const x = caret ? caret.x : target.run.originX;
-  return hitTestPoint(displayList, target.pageIndex, x, target.run.originY);
+  return hitTestPoint(displayList, doc, target.pageIndex, x, target.run.originY, target.run.cellBounds);
 }

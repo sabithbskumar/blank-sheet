@@ -5,7 +5,7 @@ import { liftListItem, wrapInList } from "prosemirror-schema-list";
 import { HEADING_FONT_SIZES } from "@blank-sheet/doc-core";
 import { schema } from "./schema.js";
 import { CellSelection } from "./cellSelection.js";
-import { CURSOR_DEAD_END_TYPES, GapCursor, gapAllowed, selectionNear } from "./gapCursor.js";
+import { climbToDeadEndAdjacency, CURSOR_DEAD_END_TYPES, GapCursor, gapAllowed, selectionNear } from "./gapCursor.js";
 import {
   buildEmptyCell,
   computeTableGrid,
@@ -155,6 +155,22 @@ export function deleteBackward(state: EditorState): Transaction | null {
     return tr;
   }
 
+  // A genuinely EMPTY textblock sitting right after a dead-end block
+  // (image/table/hr/page_break) — Backspace here should discard the empty
+  // blank line itself, not the dead-end block before it (that's a
+  // separate, deliberate action, already covered by the GapCursor branch
+  // above once the blank line is gone). Scoped to top-level blocks
+  // (`parentDepth === 0`) since a nested container like a list_item can
+  // require a leading paragraph specifically — this doesn't try to
+  // second-guess that.
+  if ($from.parent.content.size === 0 && parentDepth === 0 && prevSibling && CURSOR_DEAD_END_TYPES.has(prevSibling.type)) {
+    const blockStart = $from.before($from.depth);
+    const blockEnd = $from.after($from.depth);
+    const tr = state.tr.delete(blockStart, blockEnd);
+    tr.setSelection(selectionNear(tr.doc, tr.mapping.map(blockStart), -1));
+    return tr;
+  }
+
   // Caret right after a leaf block sibling (horizontal_rule/page_break) —
   // Backspace removes just that node, the same "delete the adjacent atom"
   // convention word processors use, rather than falling into the generic
@@ -211,6 +227,22 @@ export function deleteForward(state: EditorState): Transaction | null {
   const nextSibling = siblingIndex < parent.childCount - 1 ? parent.child(siblingIndex + 1) : null;
   if ($from.parentOffset === $from.parent.content.size && nextSibling?.type === $from.parent.type) {
     return state.tr.join(from + 1);
+  }
+
+  // Mirrors deleteBackward's own new case above: a genuinely EMPTY
+  // textblock sitting right before a dead-end block (image/table/hr/
+  // page_break) — Delete here should discard the empty blank line itself,
+  // not the dead-end block after it. Without this, an empty paragraph
+  // placed before an image had no way to be removed at all: Backspace on
+  // it does nothing when it's the doc's first block (nothing before the
+  // start of the document), and Delete used to fall straight into the
+  // leaf-sibling branch below and delete the image instead.
+  if ($from.parent.content.size === 0 && parentDepth === 0 && nextSibling && CURSOR_DEAD_END_TYPES.has(nextSibling.type)) {
+    const blockStart = $from.before($from.depth);
+    const blockEnd = $from.after($from.depth);
+    const tr = state.tr.delete(blockStart, blockEnd);
+    tr.setSelection(selectionNear(tr.doc, tr.mapping.map(blockStart), 1));
+    return tr;
   }
 
   // Mirrors deleteBackward's leaf-sibling case above — Delete at the end of
@@ -907,6 +939,22 @@ export function insertTable(state: EditorState, dispatch: (tr: Transaction) => v
     rowNodes.push(schema.nodes["table_row"]!.create(null, cells));
   }
   const table = schema.nodes["table"]!.create(null, rowNodes);
+
+  // `table_cell`'s content is "paragraph+" and it's `defining: true`, so a
+  // table can never nest inside another table's cell — `replaceSelectionWith`
+  // below would find no valid slot for it there and silently drop the whole
+  // insert (no step added, no error). Detect that case directly and insert
+  // the new table as a sibling right after the enclosing one instead, the
+  // same place a real editor would put it.
+  const enclosing = findTableLocation(state);
+  if (enclosing) {
+    const insertPos = enclosing.tablePos + enclosing.table.nodeSize;
+    const tr = state.tr.insert(insertPos, table);
+    tr.setSelection(TextSelection.near(tr.doc.resolve(posInCell(insertPos, table, 0, 0))));
+    dispatch(tr);
+    return;
+  }
+
   // inheritMarks: false — a table isn't inline content and doesn't allow
   // marks (no `marks` spec given for a non-inline node defaults to none),
   // so there's nothing meaningful to inherit from the cursor's stored marks.
@@ -1303,6 +1351,24 @@ export function moveToNextCell(state: EditorState, dispatch: ((tr: Transaction) 
 
 export function moveHorizontal(state: EditorState, dir: 1 | -1, extend: boolean): Transaction {
   const { selection } = state;
+  // Before doing the ordinary "next reachable position" search below: when
+  // the caret is a plain collapsed selection right at the trailing edge of
+  // a dead-end block (table/image/hr/page_break) and continuing this
+  // direction would cross straight into ANOTHER dead-end block, stop at
+  // the gap between them first. `TextSelection.near` (inside `selectionNear`
+  // below) never bounces here — real content genuinely exists just past the
+  // boundary (e.g. the next table's own first cell) — so its own reactive
+  // gap fallback never fires, and without this the caret would walk right
+  // through the boundary as if it weren't there, making it impossible to
+  // ever place a cursor between two directly-adjacent dead-end blocks.
+  // `climbToDeadEndAdjacency` is a no-op (returns null) for every ordinary
+  // move, including exiting a dead-end block into a normal, directly-
+  // reachable paragraph — it only fires for this specific adjacency.
+  if (!extend && selection.empty && !(selection instanceof GapCursor)) {
+    const climbed = climbToDeadEndAdjacency(state.doc, selection.head, dir);
+    if (climbed !== null) return state.tr.setSelection(new GapCursor(state.doc.resolve(climbed)));
+  }
+
   let raw: number;
   if (!extend && !selection.empty) {
     // Arrow key with an active selection and no shift: collapse to that edge.

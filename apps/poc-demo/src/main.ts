@@ -696,7 +696,7 @@ interface PointerHit extends PageRelativePoint {
 function handlePointer(e: MouseEvent): PointerHit | null {
   const p = pageRelativePoint(e);
   if (!p || !currentDisplayList) return null;
-  const pos = hitTestPoint(currentDisplayList, p.pageIndex, p.xPt, p.yPt);
+  const pos = hitTestPoint(currentDisplayList, editorState.doc, p.pageIndex, p.xPt, p.yPt);
   return { ...p, pos };
 }
 
@@ -1248,7 +1248,7 @@ async function main(): Promise<void> {
     // an existing selection preserves it.
     const point = pageRelativePoint(e);
     if (point && currentDisplayList) {
-      const pos = hitTestPoint(currentDisplayList, point.pageIndex, point.xPt, point.yPt);
+      const pos = hitTestPoint(currentDisplayList, editorState.doc, point.pageIndex, point.xPt, point.yPt);
       const { from, to } = editorState.selection;
       if (pos < from || pos > to) dispatch(setSelectionAt(editorState, pos, pos));
     }

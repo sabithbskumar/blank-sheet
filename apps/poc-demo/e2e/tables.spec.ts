@@ -20,13 +20,46 @@ async function dumpDoc(page: import("@playwright/test").Page): Promise<{ finalDo
 }
 
 /** Like dumpDoc, but via #saveBtn — includes the live `selection` JSON dumpDoc's recorder-based format doesn't expose directly. Refocuses the textarea afterward since clicking any real DOM button steals focus. */
-async function saveDoc(page: import("@playwright/test").Page): Promise<{ doc: { content: unknown[] }; selection: { type?: string } }> {
+async function saveDoc(page: import("@playwright/test").Page): Promise<{ doc: { content: unknown[] }; selection: { type?: string; pos?: number } }> {
   const [download] = await Promise.all([page.waitForEvent("download", { timeout: 30_000 }), page.locator("#saveBtn").click()]);
   const path = await download.path();
   if (!path) throw new Error("save download produced no path");
   const result = JSON.parse(fs.readFileSync(path, "utf8"));
   await page.evaluate(() => (document.querySelector("textarea") as HTMLTextAreaElement).focus());
   return result;
+}
+
+interface DumpNode {
+  type: string;
+  text?: string;
+  content?: DumpNode[];
+  attrs?: Record<string, unknown>;
+}
+
+/** Loads an exact doc via the debug hook, bypassing typing/clicking entirely — see gap-cursor.spec.ts's own copy of this helper for why the refocus is needed. */
+async function loadDebugState(page: import("@playwright/test").Page, content: DumpNode[]): Promise<void> {
+  await page.evaluate((doc) => (window as unknown as { __blankSheetLoadDebugState: (d: unknown) => void }).__blankSheetLoadDebugState({ type: "doc", content: doc }), content);
+  await page.evaluate(() => document.querySelector("textarea")?.focus());
+  await waitForIdle(page);
+}
+
+function para(text = ""): DumpNode {
+  return { type: "paragraph", content: text ? [{ type: "text", text }] : [] };
+}
+
+function cell(text: string, attrs?: Record<string, unknown>): DumpNode {
+  return { type: "table_cell", content: [para(text)], ...(attrs ? { attrs } : {}) };
+}
+
+function row(cells: DumpNode[]): DumpNode {
+  return { type: "table_row", content: cells };
+}
+
+function simpleTable(rows: number, cols: number, prefix: string): DumpNode {
+  return {
+    type: "table",
+    content: Array.from({ length: rows }, (_, r) => row(Array.from({ length: cols }, (_, c) => cell(`${prefix}${r}C${c}`)))),
+  };
 }
 
 test("T1: Insert Table toolbar button creates a 3x3 table that renders identically on canvas and in the exported PDF", async ({
@@ -750,4 +783,163 @@ test("T20: copying a cell selection produces an HTML table trimmed to exactly th
   for (const outside of ["R0C2", "R1C2", "R2C0", "R2C1", "R2C2"]) {
     expect(copy["text/html"], `${outside} is outside the selected rectangle`).not.toContain(outside);
   }
+});
+
+test("T21: ArrowDown/Up between two tables with a paragraph between them lands in the paragraph, not the other table (regression)", async ({
+  page,
+}) => {
+  // Regression test: `moveVertical`'s "same column, adjacent row" search
+  // used to match on grid column alone, with no table identity — a same-
+  // column cell in a completely unrelated later/earlier table matched
+  // before the correct, closer paragraph in between ever got a chance,
+  // teleporting the caret straight into the far table.
+  await loadDebugState(page, [simpleTable(2, 2, "A"), para("middle"), simpleTable(2, 2, "B")]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowDown"); // table A: row 0 -> row 1
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowDown"); // exit table A -> the paragraph between the tables
+  await waitForIdle(page);
+  await page.keyboard.type("X");
+  await waitForIdle(page);
+
+  let saved = await saveDoc(page);
+  let docContent = saved.doc.content as unknown as DumpNode[];
+  expect(docContent.map((n) => n.type)).toEqual(["table", "paragraph", "table"]);
+  expect(docContent[1]?.content?.[0]?.text).toContain("X");
+
+  // Mirror check going the other way: ArrowUp from table B back into the
+  // same paragraph, not table A.
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // table B: row 1 -> row 0
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // exit table B -> the paragraph
+  await waitForIdle(page);
+  await page.keyboard.type("Y");
+  await waitForIdle(page);
+
+  saved = await saveDoc(page);
+  docContent = saved.doc.content as unknown as DumpNode[];
+  expect(docContent[1]?.content?.[0]?.text).toContain("Y");
+});
+
+test("T22: ArrowDown out of a wide (colspan) cell stays in the column `moveVertical` actually picked, even when sticky-x geometrically overshoots it (regression)", async ({
+  page,
+}) => {
+  // Regression test: `moveVertical`'s sticky-x re-hit-test used to call
+  // `hitTestPoint` with only `(pageIndex, x, y)` — independently re-deriving
+  // "which cell" purely by geometric x/y containment, discarding the column
+  // `moveVertical`'s own grid-column-index search had already committed to.
+  // A colspan-2 header's caret sits at column index 0 (its own top-left grid
+  // position) regardless of how far right its text visually extends, so
+  // ArrowDown always targets row 1's column-0 cell — but the header's wide
+  // text can put the sticky x well past that narrow cell's own right edge,
+  // which used to make the old geometric re-derivation independently (and
+  // wrongly) pick column 1 instead.
+  await loadDebugState(page, [
+    {
+      type: "table",
+      attrs: { colWidths: [80, 300] },
+      content: [row([cell("MEDIUMLENGTHHEADER", { colspan: 2 })]), row([cell("R1C0"), cell("R1C1")])],
+    },
+  ]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("End"); // header's text end — well past column 0's own 80pt width
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowDown");
+  await waitForIdle(page);
+  await page.keyboard.type("X");
+  await waitForIdle(page);
+
+  const saved = await saveDoc(page);
+  const row1 = (saved.doc.content[0] as unknown as DumpNode).content![1]!;
+  const cell0Text = row1.content![0]!.content?.[0]?.content?.[0]?.text ?? "";
+  const cell1Text = row1.content![1]!.content?.[0]?.content?.[0]?.text ?? "";
+  expect(cell0Text, "stays in column 0, matching the header's own grid column").toContain("X");
+  expect(cell1Text, "does not spill into column 1 just because sticky-x overshot column 0's width").not.toContain("X");
+});
+
+test("T23: ArrowUp from a table's top row never moves the caret visually downward into a neighboring wrapped cell (regression)", async ({
+  page,
+}) => {
+  // Regression test: `layoutTable` emits row-major, but within one row each
+  // cell's own wrapped lines are pushed contiguously before the next
+  // cell's — so at the table's top row, an earlier (narrower) column
+  // wrapping to several lines can sit right before a later column's single
+  // line in array order, despite its last line's Y being visually BELOW
+  // that line. The old fully-unrestricted step-4 search picked it anyway,
+  // so ArrowUp could move the caret down instead of to the real content
+  // above the table.
+  const wrappingText = "AAAAA BBBBB CCCCC DDDDD EEEEE FFFFF GGGGG HHHHH";
+  await loadDebugState(page, [
+    para("above"),
+    { type: "table", attrs: { colWidths: [50, 400] }, content: [row([cell(wrappingText), cell("short")])] },
+  ]);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("Tab"); // into the short, single-line second column
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // nothing above but the paragraph — must not jump sideways instead
+  await waitForIdle(page);
+  await page.keyboard.type("Y");
+  await waitForIdle(page);
+
+  const saved = await saveDoc(page);
+  const first = saved.doc.content[0] as unknown as DumpNode;
+  expect(first.type, "landed in the real paragraph above the table").toBe("paragraph");
+  expect(first.content?.[0]?.text).toContain("Y");
+  expect(JSON.stringify(saved.doc.content[1]), "neither table cell was touched").not.toContain("Y");
+});
+
+test("T24: inserting a table while the cursor is already inside another table creates two real sibling tables (regression)", async ({
+  page,
+}) => {
+  // Regression test: `insertTable` called `replaceSelectionWith` unconditionally
+  // — a `table` can never nest inside a `table_cell` (content is
+  // "paragraph+", `defining: true`), so ProseMirror's fitting logic found
+  // no valid slot and silently dropped the whole insert: no error, no
+  // visual change, the second table simply never appeared.
+  await loadDebugState(page, [simpleTable(2, 2, "A")]);
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+
+  await page.locator("#insertTableBtn").click();
+  await waitForIdle(page);
+
+  const saved = await saveDoc(page);
+  expect((saved.doc.content as unknown as DumpNode[]).map((n) => n.type)).toEqual(["table", "table"]);
+  expect(saved.selection.type, "cursor lands in the new table's first cell").toBe("text");
+});
+
+test("T25: two directly adjacent tables (no paragraph between) are reachable and typable via keyboard and click (regression)", async ({
+  page,
+}) => {
+  // Regression test for the reported bug ("cannot type text if two tables
+  // are adjacent"): `TextSelection.near` never bounces crossing straight
+  // from one table into a directly-adjacent one — real, reachable content
+  // (the next table's own first cell) sits right there — so the existing
+  // reactive gap-cursor fallback never fired, and the boundary between the
+  // two tables was structurally unreachable by any means.
+  await loadDebugState(page, [simpleTable(2, 2, "A"), simpleTable(2, 2, "B")]);
+
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // table B: row 1 -> row 0
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowUp"); // exit table B upward -> should stop at the gap
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  await page.keyboard.type("BETWEEN");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  const docContent = saved.doc.content as unknown as DumpNode[];
+  expect(docContent.map((n) => n.type)).toEqual(["table", "paragraph", "table"]);
+  expect(docContent[1]?.content?.[0]?.text).toBe("BETWEEN");
 });

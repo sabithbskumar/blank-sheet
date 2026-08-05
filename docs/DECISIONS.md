@@ -1053,3 +1053,89 @@ before/after — is closer) but not yet generalized to the empty page-space
 around a trailing table/hr/page_break, which has no single bounding-box
 `DisplayItem` to hit-test against the way an image does — a stated, narrower
 scope limit, not an oversight.
+
+### 15.1 Follow-up bugs: table navigation, adjacent dead-ends, and undeletable blank lines
+
+A follow-up pass (same session, after real-world use surfaced "cursor
+behaves weirdly" and "cannot type text if two tables/images are adjacent")
+found six more real bugs, none in the `GapCursor`/`climbToGap` machinery
+itself — all in how table navigation and the dead-end-adjacency check
+around it were (or weren't) wired up:
+
+- **(A) Cross-table column collision.** `moveVertical`'s "same column,
+  adjacent row" search (`hitTest.ts`) matched on grid column index alone —
+  `cellBounds` carries no table identity — so it could walk straight from
+  one table's last row into a same-column cell of a completely unrelated
+  *later* table, skipping over real content (a paragraph) genuinely
+  between them. Fixed by resolving each candidate's enclosing table via
+  `findTableLocationAt` (the same disambiguation `caretGeometry.ts`'s
+  `cellSelectionRectsFor` already used) and requiring it to match.
+- **(B) Sticky-x re-hit landing in the wrong column.** `moveVertical`'s
+  final re-hit-test called `hitTestPoint` with only `(pageIndex, x, y)`,
+  discarding which cell the column search had already committed to —
+  `hitTestPoint`'s own independent geometric x/y re-derivation could pick
+  a *different* cell (e.g. sticky-x from a wide colspan header overshooting
+  a narrower cell below). Fixed with an optional `preferredCellBounds`
+  parameter that skips geometric re-derivation entirely when the caller
+  already knows the exact cell.
+- **(C) Direction inversion on uneven wrapped rows.** `layoutTable` emits
+  row-major, but within one row each cell's own wrapped lines are pushed
+  contiguously before the next cell's — so at a table's top/bottom row, an
+  earlier column wrapping to more lines than the current column could sit
+  earlier in array order despite being visually *below* the current line,
+  making Up move the caret down (or vice versa). Fixed by making the
+  fully-unrestricted line search direction-aware (page order first, then
+  actual Y direction on the same page) instead of trusting raw emission
+  order.
+- **(D) `insertTable` silently dropping a second table.** Calling Insert
+  Table while already inside another table's cell called
+  `replaceSelectionWith` unconditionally — `table_cell`'s content is
+  `"paragraph+"` and it's `defining: true`, so ProseMirror's fitting logic
+  finds no valid slot for a nested `table` and drops the insert step
+  entirely: no error, no visual change, nothing happens. Fixed by
+  detecting the enclosing table (`findTableLocation`) and inserting the
+  new table as a sibling right after it instead.
+- **(E) The actual root cause of "cannot type between two adjacent dead-end
+  blocks."** Every fix above still didn't explain the reported symptom for
+  two tables with *nothing* between them — because `TextSelection.near`
+  never bounces crossing straight from one table into a directly-adjacent
+  one: real, reachable content (the next table's own first cell) sits
+  right there, so the *existing* gap-cursor fallback (built entirely
+  around "nothing reachable this way at all") never had a reason to fire.
+  The boundary between the two tables was structurally unreachable by any
+  means — not a corner case of the existing machinery, a genuine gap in
+  it. Fixed with a new `climbToDeadEndAdjacency` (`gapCursor.ts`): like
+  `climbToGap`, but only returns a stop when continuing further would lead
+  straight into *another* dead-end block (or off the document edge) —
+  critically NOT when a normal, directly-typable paragraph sits on the far
+  side, which is what makes it safe to check *proactively*, before ever
+  asking `TextSelection.near`, unlike every other gap-cursor check in this
+  file which is reactive (only consulted after the normal search already
+  came back empty). Wired into `moveHorizontal` (`state.ts`) directly, and
+  into `moveVertical`'s "exiting this table" branch — seeded from the
+  table's own known structural boundary there, not the raw sticky-x caret
+  position, since `climbToGap`'s "is there more content this way" check
+  only makes sense character-by-character, the way horizontal movement
+  reaches it. Also closed the matching **click** gap: `hitTestPoint` gained
+  `findTableGapAt`, which reconstructs each table's bounding rect by
+  grouping this page's cell runs by enclosing table and checks proximity
+  to top/bottom edges — retiring the "not yet generalized to tables" scope
+  limit noted above.
+- **(F) An empty paragraph next to a dead-end block had no way to be
+  deleted.** `deleteForward`/`deleteBackward`'s "caret right before/after a
+  leaf sibling" branch fires whenever the cursor sits at the start/end of
+  its own paragraph — true for a genuinely *empty* paragraph too, since its
+  content size is 0. So Delete on a blank line right before an image
+  deleted the *image*, not the blank line — and Backspace couldn't help
+  either when the blank line was the document's first block (nothing
+  before it to merge into). There was no way to remove it at all. Fixed by
+  checking for a genuinely empty textblock *first*: when it sits next to a
+  `CURSOR_DEAD_END_TYPES` neighbor, Backspace/Delete now removes the empty
+  block itself and leaves a `GapCursor` beside the dead-end block, the same
+  place the same keystroke would land once the blank line is already gone.
+  Scoped to top-level blocks only (`parentDepth === 0`) — a nested
+  container like a `list_item` can require a leading paragraph
+  specifically, which this doesn't try to second-guess.
+
+Permanent regression coverage: `tables.spec.ts` T21-T25 (A-D), `gap-cursor
+.spec.ts` G8-G12 (E, F).
