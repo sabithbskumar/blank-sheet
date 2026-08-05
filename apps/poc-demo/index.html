@@ -211,6 +211,22 @@
         background: rgba(255, 214, 0, 0.5);
         pointer-events: none;
       }
+      /* A misspelled word's squiggly underline (editor/spellcheck.ts,
+         editor/overlay.ts's renderSpellcheck) — a repeating SVG wave tile
+         rather than a straight line, so it reads unmistakably as "spelling
+         issue" against the straight lines underline/strike marks already
+         use. Unlike every other overlay element, this one takes pointer
+         events (see overlay.ts's own comment on renderSpellcheck) so it can
+         be clicked for suggestions. */
+      .spellcheck-squiggle {
+        position: absolute;
+        height: 4px;
+        background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='6' height='4'%3E%3Cpath d='M0 3 Q1.5 0.5 3 3 T6 3' fill='none' stroke='%23e03131' stroke-width='1.2'/%3E%3C/svg%3E");
+        background-repeat: repeat-x;
+        background-size: 6px 4px;
+        pointer-events: auto;
+        cursor: pointer;
+      }
       @keyframes caret-blink {
         0%,
         50% {
@@ -221,7 +237,8 @@
           opacity: 0;
         }
       }
-      #contextMenu {
+      #contextMenu,
+      #spellMenu {
         display: none;
         position: fixed;
         background: white;
@@ -233,7 +250,8 @@
         z-index: 1000;
         font-size: 13px;
       }
-      #contextMenu button {
+      #contextMenu button,
+      #spellMenu button {
         display: block;
         width: 100%;
         text-align: left;
@@ -243,18 +261,26 @@
         cursor: pointer;
         white-space: nowrap;
       }
-      #contextMenu button:hover:not(:disabled) {
+      #contextMenu button:hover:not(:disabled),
+      #spellMenu button:hover:not(:disabled) {
         background: #f0f4ff;
       }
-      #contextMenu button:disabled {
+      #contextMenu button:disabled,
+      #spellMenu button:disabled {
         opacity: 0.5;
+        cursor: default;
+      }
+      #spellMenu button.no-suggestions {
+        color: #888;
+        font-style: italic;
         cursor: default;
       }
       #contextMenu button.active {
         color: #1a56db;
         font-weight: 600;
       }
-      #contextMenu hr {
+      #contextMenu hr,
+      #spellMenu hr {
         border: none;
         border-top: 1px solid #e5e5e5;
         margin: 4px 0;
@@ -535,6 +561,8 @@
       <button id="ctxSplitCellBtn">Split cell</button>
       <button id="ctxDeleteTableBtn">Delete table</button>
     </div>
+    <!-- Content built entirely in JS (main.ts) — suggestions vary per clicked word, unlike contextMenu's fixed button set. -->
+    <div id="spellMenu" data-recorder-skip></div>
     <div id="pageSettingsPanel">
       <h2>Page Settings</h2>
       <label for="pageSizeSelect">Page size</label>

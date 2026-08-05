@@ -333,6 +333,38 @@ export function selectionRectsFor(displayList: DisplayList, from: number, to: nu
   return rects;
 }
 
+/** One rect per glyph run a misspelled word's `[from, to)` span overlaps (almost always exactly one — a mark boundary splitting a single word mid-spelling is rare, but not impossible), each carrying the SAME `from`/`to`/`word` back so a click on any of them resolves to the same misspelling. */
+export interface SpellcheckRect {
+  pageIndex: number;
+  x: number;
+  top: number;
+  width: number;
+  from: number;
+  to: number;
+  word: string;
+}
+
+// Below where a real underline mark would draw (canvasRenderer.ts's own
+// UNDERLINE_OFFSET_RATIO, 0.12) so a squiggle under underlined-and-
+// misspelled text doesn't visually merge with the underline itself.
+const SPELLCHECK_OFFSET_RATIO = 0.22;
+
+export function spellcheckRectsFor(displayList: DisplayList, misspellings: { from: number; to: number; word: string }[]): SpellcheckRect[] {
+  const rects: SpellcheckRect[] = [];
+  for (const { from, to, word } of misspellings) {
+    for (const { pageIndex, run } of allRunsInOrder(displayList)) {
+      if (run.docPosEnd <= from || run.docPosStart >= to) continue;
+      const startPos = Math.max(from, run.docPosStart);
+      const endPos = Math.min(to, run.docPosEnd);
+      const x1 = xForPosInRun(run, startPos);
+      const x2 = xForPosInRun(run, endPos);
+      if (x2 <= x1) continue;
+      rects.push({ pageIndex, x: x1, top: run.originY + run.fontSizePt * SPELLCHECK_OFFSET_RATIO, width: x2 - x1, from, to, word });
+    }
+  }
+  return rects;
+}
+
 /**
  * One rect per selected cell, using each cell's full outer `cellBounds`
  * (not clipped to a text run's x-extent, unlike `selectionRectsFor`) — this

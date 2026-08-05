@@ -76,9 +76,11 @@ import { findMatches, type TextMatch } from "./editor/find.js";
 import { buildToc } from "./editor/toc.js";
 import { EditorOverlay } from "./editor/overlay.js";
 import { Ruler } from "./editor/ruler.js";
-import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, gapCursorRectFor, selectionRectsFor } from "./editor/caretGeometry.js";
+import { allRunsInOrder, caretRectFor, cellSelectionRectsFor, gapCursorRectFor, selectionRectsFor, spellcheckRectsFor } from "./editor/caretGeometry.js";
 import { CellSelection } from "./editor/cellSelection.js";
 import { GapCursor } from "./editor/gapCursor.js";
+import { findMisspellings, loadSpellChecker, resetMisspellingCache } from "./editor/spellcheck.js";
+import type NSpell from "nspell";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { convertOdtToHtml } from "./editor/odtImport.js";
@@ -156,6 +158,7 @@ const ctxDeleteTableBtn = document.getElementById("ctxDeleteTableBtn") as HTMLBu
 const ctxMergeCellsBtn = document.getElementById("ctxMergeCellsBtn") as HTMLButtonElement;
 const ctxSplitCellBtn = document.getElementById("ctxSplitCellBtn") as HTMLButtonElement;
 const ctxTableBtns = [ctxAddRowBtn, ctxAddColumnBtn, ctxDeleteRowBtn, ctxDeleteColumnBtn, ctxDeleteTableBtn, ctxMergeCellsBtn, ctxSplitCellBtn];
+const spellMenuEl = document.getElementById("spellMenu") as HTMLDivElement;
 const pageSettingsBtn = document.getElementById("pageSettingsBtn") as HTMLButtonElement;
 const pageSettingsPanelEl = document.getElementById("pageSettingsPanel") as HTMLDivElement;
 const pageSettingsCloseBtn = document.getElementById("pageSettingsCloseBtn") as HTMLButtonElement;
@@ -343,6 +346,22 @@ let searchMatches: TextMatch[] = [];
 let currentMatchIndex = -1;
 /** The caret position when the find bar was last opened (or the query last typed from scratch) — lets "jump to nearest match" search forward from where the user actually was, instead of always restarting at the top of the document. */
 let searchAnchorPos = 0;
+
+// --- Spellcheck ---------------------------------------------------------
+// null until loadSpellChecker() resolves (kicked off in main(), in
+// parallel with font loading, never awaited before the first render) —
+// render() simply skips drawing squiggles until then, same as any other
+// "not ready yet" gate elsewhere in this file.
+let spellChecker: NSpell | null = null;
+// Lowercased words the user chose "Ignore" for this session — checked
+// AFTER spellcheck.ts's own per-paragraph cache lookup, so adding to this
+// set never needs to invalidate that cache (see findMisspellings's own
+// comment). Session-only, like zoom — this app has no other persisted
+// preferences to be inconsistent with.
+const ignoredSpellWords = new Set<string>();
+// The misspelling #spellMenu's currently-open suggestions refer to — set
+// by showSpellMenu, read by its own suggestion buttons' onclick handlers.
+let activeSpellRange: { from: number; to: number; word: string } | null = null;
 const overlay = new EditorOverlay();
 const pageScheduler = new PageScheduler(pagesEl, getCssPxPerPt(), getOnScreenPxPerPt());
 // Callbacks close over editorController/dispatch (module-scope bindings
@@ -556,6 +575,10 @@ function render(): void {
   overlay.renderSearchHighlights(searchMatches.flatMap((m) => selectionRectsFor(displayList, m.from, m.to)));
   updateFindUI();
   overlay.render(caret, selections, gapCursor);
+  if (spellChecker) {
+    const misspellings = findMisspellings(editorState.doc, spellChecker, ignoredSpellWords);
+    overlay.renderSpellcheck(spellcheckRectsFor(displayList, misspellings), onSpellWordClick);
+  }
 
   // Same "only while visible" gating as the find bar above — the outline
   // must stay in sync with live edits (a heading's text changing, a new
@@ -610,6 +633,85 @@ function updateFindUI(): void {
   findNextBtn.disabled = !has;
   replaceBtn.disabled = !has;
   replaceAllBtn.disabled = !has;
+}
+
+function hideSpellMenu(): void {
+  spellMenuEl.style.display = "none";
+  activeSpellRange = null;
+}
+
+/**
+ * Builds and shows the suggestions popup for a squiggle click — up to 5
+ * `spell.suggest(word)` results (a disabled placeholder if there are none,
+ * matching `#contextMenu`'s own disabled-button convention rather than
+ * hiding the row entirely), then "Ignore" and "Add to Dictionary". Content
+ * is rebuilt from scratch every call (unlike `#contextMenu`'s fixed HTML
+ * button set) since which word — and thus which suggestions — it's showing
+ * changes every time. Position-clamping mirrors `showContextMenu`'s own
+ * viewport-clamp exactly.
+ */
+function showSpellMenu(from: number, to: number, word: string, clientX: number, clientY: number): void {
+  if (!spellChecker) return;
+  activeSpellRange = { from, to, word };
+  spellMenuEl.replaceChildren();
+
+  const suggestions = spellChecker.suggest(word).slice(0, 5);
+  if (suggestions.length === 0) {
+    const none = document.createElement("button");
+    none.textContent = "No suggestions";
+    none.disabled = true;
+    none.className = "no-suggestions";
+    spellMenuEl.appendChild(none);
+  } else {
+    for (const suggestion of suggestions) {
+      const btn = document.createElement("button");
+      btn.textContent = suggestion;
+      btn.onclick = () => {
+        if (!activeSpellRange) return;
+        const { from, to } = activeSpellRange;
+        hideSpellMenu();
+        editorController?.focus();
+        dispatch(editorState.tr.insertText(suggestion, from, to));
+      };
+      spellMenuEl.appendChild(btn);
+    }
+  }
+
+  spellMenuEl.appendChild(document.createElement("hr"));
+
+  const ignoreBtn = document.createElement("button");
+  ignoreBtn.textContent = "Ignore";
+  ignoreBtn.onclick = () => {
+    ignoredSpellWords.add(word.toLowerCase());
+    hideSpellMenu();
+    editorController?.focus();
+    render();
+  };
+  spellMenuEl.appendChild(ignoreBtn);
+
+  const addBtn = document.createElement("button");
+  addBtn.textContent = "Add to Dictionary";
+  addBtn.onclick = () => {
+    spellChecker?.add(word);
+    // The word's new correctness invalidates whatever paragraph(s) cached
+    // it as misspelled — there's no cheap way to know which ones without
+    // rescanning anyway, so drop the whole cache (see resetMisspellingCache's
+    // own comment).
+    resetMisspellingCache();
+    hideSpellMenu();
+    editorController?.focus();
+    render();
+  };
+  spellMenuEl.appendChild(addBtn);
+
+  spellMenuEl.style.display = "block";
+  const rect = spellMenuEl.getBoundingClientRect();
+  spellMenuEl.style.left = `${Math.max(0, Math.min(clientX, window.innerWidth - rect.width - 4))}px`;
+  spellMenuEl.style.top = `${Math.max(0, Math.min(clientY, window.innerHeight - rect.height - 4))}px`;
+}
+
+function onSpellWordClick(from: number, to: number, word: string, clientX: number, clientY: number): void {
+  showSpellMenu(from, to, word, clientX, clientY);
 }
 
 /**
@@ -737,6 +839,18 @@ function clampColumnResize(startColWidths: number[], colIndex: number, deltaXPt:
 }
 
 async function main(): Promise<void> {
+  // Fire-and-forget, not part of the Promise.all below — spellcheck
+  // shouldn't delay the first paint/first keystroke the way a missing font
+  // would. render() itself gates on spellChecker being non-null, so
+  // whichever finishes first (fonts or dictionary) just quietly waits for
+  // the other via its own already-scheduled render() call.
+  loadSpellChecker()
+    .then((checker) => {
+      spellChecker = checker;
+      render();
+    })
+    .catch((err: unknown) => console.error("Spellcheck dictionary failed to load:", err));
+
   for (const option of FONT_OPTIONS) {
     const el = document.createElement("option");
     el.value = option.id;
@@ -1277,10 +1391,12 @@ async function main(): Promise<void> {
 
   document.addEventListener("mousedown", (e) => {
     if (contextMenuEl.style.display !== "none" && !contextMenuEl.contains(e.target as Node)) hideContextMenu();
+    if (spellMenuEl.style.display !== "none" && !spellMenuEl.contains(e.target as Node)) hideSpellMenu();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       hideContextMenu();
+      hideSpellMenu();
       if (findBarEl.style.display !== "none") closeFindBar();
     }
   });

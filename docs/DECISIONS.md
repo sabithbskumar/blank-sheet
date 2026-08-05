@@ -1436,3 +1436,120 @@ it sits measurably below the image's own bottom edge AND measurably
 above the table's first row, rather than flush against either; confirmed
 failing against the pre-refactor code (indicator flush on the image's
 edge) before verifying it passes with the fix.
+
+## 16. Spellcheck
+
+Requested outright ("implement spellcheck"), not a bug report. Scope was
+confirmed up front rather than assumed: squiggly-underline detection
+PLUS click-for-suggestions (a popup with up to 5 corrections, "Ignore",
+"Add to Dictionary"), not detection-only.
+
+**Real hunspell-style checking, not a flat word list.** `nspell` (pure
+JS, one tiny dependency) plus the `en_US` hunspell dictionary from the
+`dictionary-en` package — affix-rule based, so "running"/"cats"/
+"editor's"/"don't" all check correctly via inflection rules rather than
+needing every inflected form spelled out in a flat list. Chosen over a
+plain `Set<string>` word list (e.g. `word-list`/`an-array-of-english-
+words`) specifically because those over- and under-flag real inflected
+forms; this project's own established tolerance for real dependencies
+when they buy real correctness (HarfBuzz WASM for shaping, not a
+hand-rolled approximation) made the more "real" choice the natural one
+here too.
+
+**The dictionary files are vendored as static assets, not imported as
+the `dictionary-en` npm package at runtime.** `dictionary-en@4`'s own
+JS entry point does `await fs.readFile(new URL(...))` at MODULE LOAD
+TIME — `node:fs/promises`, Node-only, no browser equivalent, and Vite
+can't bundle it for a browser target. Rather than fight that (a relative
+path into `node_modules` bypassing the package's "exports" restriction
+would work but is fragile — pnpm's node_modules layout, Vite's `fs.allow`
+sandboxing), `index.aff`/`index.dic` are copied once into
+`apps/poc-demo/public/dictionaries/en.{aff,dic}` (plus their license)
+and fetched at runtime the exact same way `loadFont` already fetches
+`/fonts/*.ttf` — same pattern, same directory-of-static-binary-assets-
+checked-into-git convention already established for fonts. `nspell`
+itself IS a normal npm dependency (`@types/nspell` too) — only the
+dictionary DATA needed vendoring, not the spell-checking logic.
+
+**Editor-only, never in the DisplayList or PDF export** — the squiggle
+is a DOM overlay div, exactly like caret/selection/search-highlight
+(`overlay.ts`'s own doc comment: "not drawn into the canvas or the
+exported PDF... a deliberate boundary, not an oversight"). `renderSpell
+check` is structurally `renderSearchHighlights` with one difference:
+`pointer-events: auto` (every other overlay element is
+`pointer-events: none`) so a squiggle can be clicked — its own
+`mousedown` handler `stopPropagation`s/`preventDefault`s so that click
+doesn't ALSO reach the canvas underneath and move the text caret.
+Confirmed with a PDF/canvas diff-check test (SC7) that misspelled text
+present in the doc doesn't change the diff's usual antialiasing-fuzz
+baseline at all.
+
+**Geometry**: `caretGeometry.ts`'s `spellcheckRectsFor` is structurally
+`selectionRectsFor` (same per-run `xForPosInRun` clipping for a
+`[from, to)` span) but positions the rect near the baseline
+(`SPELLCHECK_OFFSET_RATIO = 0.22`, deliberately below
+`canvasRenderer.ts`'s own `UNDERLINE_OFFSET_RATIO = 0.12`) so a squiggle
+under underlined-and-misspelled text doesn't visually merge with the
+underline itself. The squiggle shape itself is a small repeating SVG
+wave tile as a CSS `background-image` (`.spellcheck-squiggle`), not a
+straight line — reads unambiguously as "spelling issue" rather than
+another underline/strike variant.
+
+**Word tokenization is deliberately NOT `state.ts`'s existing
+`classify`/`wordBoundaryForward` word-navigation tokenizer.** That one
+has no reason to treat an apostrophe as part of a word (Ctrl+Right
+stopping mid-contraction is fine); a spellchecker needs "don't" and
+"editor's" tokenized as ONE unit or every contraction in normal prose
+would falsely flag. `spellcheck.ts` has its own small
+`[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*` pattern instead of reusing/
+generalizing the navigation one.
+
+**Performance: per-paragraph caching by node identity**, the exact same
+free reference-equality trick `layout.ts`'s own `LayoutCache.paragraphs`
+(`WeakMap<PMNode, CachedParagraph>`) already relies on — ProseMirror
+reuses node references for any subtree a transaction didn't touch, so
+re-running spellcheck after every keystroke only re-tokenizes and
+re-checks the paragraph(s) that actually changed, not the whole
+document. Cached values store positions RELATIVE to the paragraph's own
+text (not absolute doc positions), so a cache hit stays valid regardless
+of where the node currently sits after edits elsewhere shift positions
+around it. The session's "Ignore" list is filtered in AFTER the cache
+lookup rather than baked into the cached value, so ignoring a word never
+needs to invalidate anything; "Add to Dictionary" (`spell.add`, which
+really does change what the SAME word checks as everywhere) has no
+cheap way to know which cached paragraphs reference it, so it drops the
+whole cache at once (`resetMisspellingCache`) — the same wholesale-
+invalidation trade-off `layout.ts`'s own cache makes on a font/width
+change, justified the same way: rare action, cheap enough to just redo.
+
+**Session-only state (ignored words, dictionary additions), matching
+`zoom.ts`'s own explicit "session-only... not persisted to localStorage"
+precedent** — this app has no other persisted-preference mechanism to be
+inconsistent with, so introducing one just for spellcheck felt like
+scope creep beyond what was asked. A natural follow-up if wanted.
+
+**A real risk surfaced and specifically checked for, not just assumed
+away**: the demo fixture's own prose text contains genuine dictionary
+misses (HarfBuzz, WebAssembly, TrueType, OpenType, CFF, DOM, Bezier,
+kerning, antialiasing, and a few more) — meaning many EXISTING e2e
+tests, which load the default demo doc, now render squiggles over real
+words in it. Since squiggles are the one overlay element with
+`pointer-events: auto`, there was a real risk of a squiggle intercepting
+a click some OTHER, unrelated test aims at a specific word. Checked by
+running the entire existing suite unchanged after landing the feature —
+215 passed (207 previously existing + 8 new), 0 failures — the
+squiggle's own vertical positioning (low, near-baseline) versus where
+existing tests click (line/cell CENTER, via `pointForText`/
+`pointForCell`) turned out not to collide in practice, but this was
+verified empirically, not assumed.
+
+Permanent regression coverage: `spellcheck.spec.ts` SC1-SC8 — squiggle
+appears for a misspelled word and not a correct one (SC1), clicking one
+opens suggestions (SC2), clicking a suggestion replaces the word and
+clears its squiggle (SC3), Ignore clears every occurrence without
+touching doc text (SC4), Add to Dictionary clears it and stays clean for
+a FRESH occurrence typed afterward — confirming a real dictionary
+addition, not a one-off filter (SC5), a newly-typed misspelling is
+flagged dynamically, not just at initial load (SC6), PDF/canvas diff
+stays at its normal fuzz baseline with misspelled text present (SC7),
+and Escape/outside-click closes the popup with no side effects (SC8).

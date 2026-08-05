@@ -1,4 +1,4 @@
-import type { CaretRect, GapCursorRect, SelectionRect } from "./caretGeometry.js";
+import type { CaretRect, GapCursorRect, SelectionRect, SpellcheckRect } from "./caretGeometry.js";
 import { getCssPxPerPt } from "./zoom.js";
 
 /**
@@ -14,6 +14,7 @@ export class EditorOverlay {
   private readonly gapCursorEl: HTMLDivElement;
   private selectionEls: HTMLDivElement[] = [];
   private searchHighlightEls: HTMLDivElement[] = [];
+  private spellcheckEls: HTMLDivElement[] = [];
   private lastCaret: CaretRect | null = null;
   private lastGapCursor: GapCursorRect | null = null;
   // Starts false: the hidden textarea isn't focused until the user clicks
@@ -90,6 +91,39 @@ export class EditorOverlay {
       el.style.height = `${rect.height * ptToCssPx}px`;
       wrapper.appendChild(el);
       this.searchHighlightEls.push(el);
+    }
+  }
+
+  /**
+   * A wavy red underline per misspelled word, using `spellcheckRectsFor`'s
+   * rects the same way `renderSearchHighlights` uses `selectionRectsFor`'s —
+   * transient, derived, DOM-only editor chrome, never part of the
+   * DisplayList/PDF (see this class's own doc comment). Unlike every other
+   * overlay element, these need `pointer-events: auto` (see the CSS) to be
+   * clickable at all — `onWordClick` is called with the misspelling and the
+   * raw mouse coordinates so the caller can position a suggestions popup
+   * there; `stopPropagation`/`preventDefault` on `mousedown` keep the click
+   * from ALSO landing on the canvas underneath and moving the text caret.
+   */
+  renderSpellcheck(rects: SpellcheckRect[], onWordClick: (from: number, to: number, word: string, clientX: number, clientY: number) => void): void {
+    for (const el of this.spellcheckEls) el.remove();
+    this.spellcheckEls = [];
+    const ptToCssPx = getCssPxPerPt();
+    for (const rect of rects) {
+      const wrapper = this.pageWrappers[rect.pageIndex];
+      if (!wrapper) continue;
+      const el = document.createElement("div");
+      el.className = "spellcheck-squiggle";
+      el.style.left = `${rect.x * ptToCssPx}px`;
+      el.style.top = `${rect.top * ptToCssPx}px`;
+      el.style.width = `${rect.width * ptToCssPx}px`;
+      el.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        onWordClick(rect.from, rect.to, rect.word, e.clientX, e.clientY);
+      });
+      wrapper.appendChild(el);
+      this.spellcheckEls.push(el);
     }
   }
 
