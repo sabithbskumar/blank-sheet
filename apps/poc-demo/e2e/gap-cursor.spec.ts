@@ -435,3 +435,41 @@ test("G15: an image immediately followed by a table has real blank space between
     "distance from the image's bottom edge to the table's first row should include real paragraphSpacingPt, not just half the row's own height",
   ).toBeGreaterThan(28);
 });
+
+test("G16: the RENDERED gap-cursor indicator between an image and a table sits centered in the blank space, not flush on either edge (regression)", async ({
+  page,
+}) => {
+  // Follow-up to G15: once the image/table blank space itself was real
+  // (not zero), the gap-cursor INDICATOR still rendered flush against
+  // whichever edge gapCursorRectFor happened to resolve to first (the
+  // image's own bottom edge for this doc) instead of centered within that
+  // now-real space — reported as "the gap cursor ... is now touching
+  // either top or bottom." Fixed by having gapCursorRectFor read edges on
+  // BOTH sides of the gap (via the new `edgeAt` helper) and averaging them
+  // whenever both resolve, generalizing the averaging HR13's two-rules
+  // case already did into every dead-end-to-dead-end combination.
+  await loadDebugState(page, [imageNode(), tableNode()]);
+  await waitForIdle(page);
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("ArrowRight"); // gap right after the image
+  await waitForIdle(page);
+  const saved = await saveDoc(page);
+  expect(saved.selection).toEqual({ type: "gap", pos: 1 });
+
+  const imageBottom = await pointForImage(page, 0);
+  const firstCellCenter = await pointForCell(page, 0, 0);
+  const imageBottomPx = await pointEntryToViewport(page, imageBottom.pageIndex, imageBottom.xPt, imageBottom.yPt);
+  // The first cell's own vertical CENTER — necessarily below the table's
+  // actual top border, so "above this" is a strictly stronger (and
+  // simpler, since these cells carry no text `pointForText` could find)
+  // check than "above the table's top edge" would be.
+  const firstCellCenterPx = await pointEntryToViewport(page, firstCellCenter.pageIndex, firstCellCenter.xPt, firstCellCenter.yPt);
+
+  const gapBox = await page.locator(".gap-cursor").boundingBox();
+  if (!gapBox) throw new Error(".gap-cursor has no bounding box");
+
+  expect(gapBox.y, "gap indicator should sit below the image's own bottom edge, not flush on it").toBeGreaterThan(imageBottomPx.y + 3);
+  expect(gapBox.y, "gap indicator should sit well above the table's first row, not flush on its top edge").toBeLessThan(firstCellCenterPx.y - 3);
+});

@@ -1395,3 +1395,44 @@ Permanent regression coverage: `gap-cursor.spec.ts` G15, plus the new
 `__blankSheetPointForImage` debug hook (`main.ts`) and its `pointForImage`
 e2e wrapper (`helpers.ts`), both written to mirror the existing
 per-cell/per-text equivalents rather than introduce a new pattern.
+
+### 15.7 Gap-cursor indicator now centers in the space between two dead-end blocks, not flush on one edge
+
+Immediate follow-up once 15.6's image spacing fix landed: "can you make
+the gap cursor vertically centered since its now touching either top or
+bottom." Before, `gapCursorRectFor` resolved an image/rule/table gap by
+finding ONE side's edge and rendering flush against it — correct for a
+leading/trailing gap at the document's own edge (nothing to center
+against there), but for a gap flanked by two dead-end blocks on both
+sides (the image-then-table case 15.6 just gave real blank space to,
+plus the pre-existing two-rules case) it meant sitting right on top of
+whichever block's edge the code happened to check first, rather than in
+the middle of the space.
+
+The two-rules case already averaged both sides (a special-cased branch
+added in 15.4) — this generalizes that same idea into a single
+`edgeAt(displayList, doc, pos, bias)` helper that resolves the near edge
+of WHATEVER dead-end block sits on one side of `pos` (image/rule/table,
+reusing 15.4-15.6's own per-type logic), called once for `before` and
+once for `after`. `gapCursorRectFor` itself collapsed from three
+sequential per-type loops into: read both sides, average when both
+resolve, fall back to whichever one edge resolves when only one side has
+a neighbor (the doc-edge case, unchanged — nothing to center against),
+fall back to `caretRectFor`'s approximation when neither resolves
+(page_break, still unhandled). This wasn't just additive — it's a real
+simplification, since the old code's image/rule/table branches each
+independently reimplemented roughly the same "does docPos match, which
+side" logic the new helper now does once.
+
+Verified the refactor didn't change behavior anywhere it shouldn't have
+by re-running the FULL existing gap-cursor-position test suite (HR13,
+T26, G1-G15) unchanged — all passed, since two-rules averaging and every
+doc-edge flush case are exactly reproduced by the new general code path,
+not just similar to it.
+
+Permanent regression coverage: `gap-cursor.spec.ts` G16 — reads the real
+`.gap-cursor` element's position for an image-then-table gap and asserts
+it sits measurably below the image's own bottom edge AND measurably
+above the table's first row, rather than flush against either; confirmed
+failing against the pre-refactor code (indicator flush on the image's
+edge) before verifying it passes with the fix.

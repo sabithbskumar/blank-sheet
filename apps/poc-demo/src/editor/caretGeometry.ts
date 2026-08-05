@@ -1,4 +1,4 @@
-import type { DisplayList, GlyphRunItem, ImageItem, RectItem } from "@blank-sheet/doc-core";
+import type { DisplayList, GlyphRunItem, ImageItem } from "@blank-sheet/doc-core";
 import type { Node as PMNode } from "prosemirror-model";
 import type { CellSelection } from "./cellSelection.js";
 import { schema } from "./schema.js";
@@ -181,66 +181,91 @@ function tableRowBounds(
   return result;
 }
 
+interface BlockEdge {
+  pageIndex: number;
+  x: number;
+  y: number;
+  w: number;
+}
+
 /**
- * Geometry for a `GapCursor` (editor/gapCursor.ts) at `pos` — a thin
- * horizontal indicator at the top or bottom edge of the adjacent
- * dead-end block, not the normal vertical caret bar `caretRectFor`
- * produces. `ImageItem`s and `RectItem`s (horizontal_rule's own paint
- * item) carry the `docPosStart`/`docPosEnd` this needs directly; a table
- * gap uses its top/bottom row's own cell geometry (`tableRowBounds`,
- * above) instead, since a `table`'s `DisplayItem`s carry no doc-position
- * info of their own to match against `pos` directly. A gap beside a
- * page_break (whose own `DisplayItem` carries no doc-position info
- * either) still falls back to `caretRectFor`'s nearest-run approximation
- * — a real caret-shaped indicator lands close enough there.
+ * The edge of whatever dead-end block sits at `pos` in `bias`'s direction,
+ * facing back toward `pos` — e.g. `bias: 1` with an image right after
+ * `pos` returns that image's own TOP edge (`pos` is its `docPosStart`);
+ * `bias: -1` with a rule right before `pos` returns that rule's BOTTOM
+ * edge (`pos` is its `docPosEnd`). Returns `null` when there's no
+ * neighbor at all (a true document edge) or the neighbor is a type this
+ * function doesn't resolve directly (`page_break`, which paints no
+ * `DisplayItem` of its own) — both cases `gapCursorRectFor` handles by
+ * falling back to `caretRectFor`'s nearest-run approximation instead.
+ *
+ * A `GapCursor` is only ever actually produced with a non-dead-end
+ * neighbor on ONE side at most (see gapCursor.ts's `selectionNear`: real
+ * reachable content on a side resolves there directly, no gap shown) — so
+ * in practice this never needs to handle "the neighbor is an ordinary
+ * paragraph."
  */
-export function gapCursorRectFor(displayList: DisplayList, doc: PMNode, pos: number): GapCursorRect | null {
-  for (const page of displayList.pages) {
-    for (const item of page.items) {
-      if (item.type !== "image") continue;
-      const img = item as ImageItem;
-      if (img.docPosStart !== pos && img.docPosEnd !== pos) continue;
-      const atStart = img.docPosStart === pos;
-      return { pageIndex: page.pageIndex, x: img.x, top: atStart ? img.y : img.y + img.h, width: Math.min(img.w, GAP_CURSOR_WIDTH_PT) };
-    }
-  }
-  for (const page of displayList.pages) {
-    // A gap between two adjacent rules matches BOTH the earlier rule's
-    // docPosEnd and the later rule's docPosStart at once — average their
-    // edges so the indicator sits centered in the visual gap rather than
-    // snapping to whichever rule happens to be found first.
-    let before: (RectItem & { y: number; h: number }) | undefined;
-    let after: (RectItem & { y: number }) | undefined;
-    for (const item of page.items) {
-      if (item.type !== "rect" || item.docPosStart === undefined || item.docPosEnd === undefined) continue;
-      if (item.docPosEnd === pos) before = item;
-      if (item.docPosStart === pos) after = item;
-    }
-    const rule = before ?? after;
-    if (!rule) continue;
-    const top = before && after ? (before.y + before.h + after.y) / 2 : before ? before.y + before.h : after!.y;
-    return { pageIndex: page.pageIndex, x: rule.x, top, width: Math.min(rule.w, GAP_CURSOR_WIDTH_PT) };
-  }
-  {
-    const $pos = doc.resolve(pos);
-    const nodeBefore = $pos.nodeBefore;
-    const nodeAfter = $pos.nodeAfter;
-    const tableNode = nodeBefore?.type === schema.nodes["table"] ? nodeBefore : nodeAfter?.type === schema.nodes["table"] ? nodeAfter : null;
-    if (tableNode) {
-      const afterTable = nodeBefore === tableNode;
-      const tablePos = afterTable ? pos - tableNode.nodeSize : pos;
-      const grid = computeTableGrid(tableNode);
-      const targetRow = afterTable ? grid.rowCount - 1 : 0;
-      const bounds = tableRowBounds(displayList, doc, tablePos, targetRow);
-      if (bounds) {
-        return {
-          pageIndex: bounds.pageIndex,
-          x: bounds.minX,
-          top: afterTable ? bounds.maxY : bounds.minY,
-          width: Math.min(bounds.maxX - bounds.minX, GAP_CURSOR_WIDTH_PT),
-        };
+function edgeAt(displayList: DisplayList, doc: PMNode, pos: number, bias: 1 | -1): BlockEdge | null {
+  const $pos = doc.resolve(pos);
+  const neighbor = bias > 0 ? $pos.nodeAfter : $pos.nodeBefore;
+  if (!neighbor) return null;
+
+  if (neighbor.type === schema.nodes["image"]) {
+    for (const page of displayList.pages) {
+      for (const item of page.items) {
+        if (item.type !== "image") continue;
+        const img = item as ImageItem;
+        if (bias > 0 && img.docPosStart === pos) return { pageIndex: page.pageIndex, x: img.x, y: img.y, w: img.w };
+        if (bias < 0 && img.docPosEnd === pos) return { pageIndex: page.pageIndex, x: img.x, y: img.y + img.h, w: img.w };
       }
     }
+    return null;
+  }
+
+  if (neighbor.type === schema.nodes["horizontal_rule"]) {
+    for (const page of displayList.pages) {
+      for (const item of page.items) {
+        if (item.type !== "rect" || item.docPosStart === undefined || item.docPosEnd === undefined) continue;
+        if (bias > 0 && item.docPosStart === pos) return { pageIndex: page.pageIndex, x: item.x, y: item.y, w: item.w };
+        if (bias < 0 && item.docPosEnd === pos) return { pageIndex: page.pageIndex, x: item.x, y: item.y + item.h, w: item.w };
+      }
+    }
+    return null;
+  }
+
+  if (neighbor.type === schema.nodes["table"]) {
+    const tablePos = bias > 0 ? pos : pos - neighbor.nodeSize;
+    const grid = computeTableGrid(neighbor);
+    const targetRow = bias > 0 ? 0 : grid.rowCount - 1;
+    const bounds = tableRowBounds(displayList, doc, tablePos, targetRow);
+    if (!bounds) return null;
+    return { pageIndex: bounds.pageIndex, x: bounds.minX, y: bias > 0 ? bounds.minY : bounds.maxY, w: bounds.maxX - bounds.minX };
+  }
+
+  return null;
+}
+
+/**
+ * Geometry for a `GapCursor` (editor/gapCursor.ts) at `pos` — a thin
+ * horizontal indicator centered in the real blank space between whatever
+ * bounds it on each side, not the normal vertical caret bar
+ * `caretRectFor` produces. Reads both sides via `edgeAt` and averages
+ * them when both resolve (a gap flanked by two dead-end blocks, e.g.
+ * between two adjacent rules or an image directly before a table); when
+ * only one side resolves (a leading/trailing gap at the document's own
+ * edge, with nothing bounding the other side to center against) it sits
+ * flush against that one edge instead — there's no bounded gap there to
+ * center within. Falls back to `caretRectFor`'s nearest-run
+ * approximation when neither side resolves (a page_break neighbor, whose
+ * own `DisplayItem` carries no doc-position info to match against `pos`).
+ */
+export function gapCursorRectFor(displayList: DisplayList, doc: PMNode, pos: number): GapCursorRect | null {
+  const before = edgeAt(displayList, doc, pos, -1);
+  const after = edgeAt(displayList, doc, pos, 1);
+  if (before || after) {
+    const edge = before ?? after!;
+    const top = before && after ? (before.y + after.y) / 2 : edge.y;
+    return { pageIndex: edge.pageIndex, x: edge.x, top, width: Math.min(edge.w, GAP_CURSOR_WIDTH_PT) };
   }
   const caret = caretRectFor(displayList, pos);
   if (!caret) return null;
