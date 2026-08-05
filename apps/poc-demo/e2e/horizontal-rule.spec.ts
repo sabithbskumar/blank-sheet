@@ -270,3 +270,169 @@ test("HR8: ArrowDown through two adjacent horizontal_rules reaches the paragraph
   saved = await saveDoc(page);
   expect(saved.doc.content.at(-1)?.content?.[0]?.text).toContain("X");
 });
+
+test("HR10: ArrowRight/Left reach every INTERNAL gap in a chain of THREE adjacent horizontal_rules, not just the first (regression)", async ({
+  page,
+}) => {
+  // Regression test: the proactive dead-end-adjacency check in
+  // moveHorizontal only fired from real text (`!(selection instanceof
+  // GapCursor)`), so it caught the FIRST gap in a chain but nothing
+  // further — continuing Right from an ALREADY-reached gap fell through to
+  // plain `selectionNear`, whose underlying `TextSelection.near` walks
+  // straight through any further same-type dead-end blocks to whatever
+  // real text eventually follows, silently skipping every gap after the
+  // first.
+  //
+  // Three rules have FOUR possible boundary positions (before rule 1,
+  // between each pair, after rule 3), but only THREE are reachable in any
+  // one straight run of same-direction presses: this codebase's own
+  // established, pre-existing convention (see G2's own comment) is that
+  // crossing OUT of a dead-end chain into real text on the far side is a
+  // direct one-step move with no separate "exit" gap — only entering the
+  // chain, and stepping between two dead-end blocks WITHIN it, stops.
+  // Going forward that skips the LAST boundary (12, right before "After.");
+  // going backward (a fresh run from real text on the other side) skips
+  // the FIRST one (9, right after "Before.") instead — so between the two
+  // directions, all four positions are individually reachable (also
+  // confirmed by HR6/HR9/HR12's click coverage), just never all four in a
+  // single same-direction run.
+  const doc = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "Before." }] },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "paragraph", content: [{ type: "text", text: "After." }] },
+    ],
+  };
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+  await page.keyboard.press("End"); // end of "Before."
+  await waitForIdle(page);
+
+  const forwardGaps: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press("ArrowRight");
+    await waitForIdle(page);
+    const saved = await saveDoc(page);
+    expect(saved.selection.type, `Right press #${i + 1} should land on a gap`).toBe("gap");
+    forwardGaps.push(saved.selection.pos!);
+  }
+  expect(new Set(forwardGaps).size, "all three forward gaps are distinct positions").toBe(3);
+
+  // A 4th Right now reaches real text in the trailing paragraph directly.
+  await page.keyboard.press("ArrowRight");
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("text");
+
+  // Mirror check going the other way with ArrowLeft, starting fresh from
+  // real text on the far side (Control+End, then Home to reach the START
+  // of "After." — otherwise the first Left presses just move within that
+  // word's own text) — reaches the OTHER three gaps, including the one the
+  // forward run above skipped.
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+  await page.keyboard.press("Home");
+  await waitForIdle(page);
+  const backwardGaps: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    await page.keyboard.press("ArrowLeft");
+    await waitForIdle(page);
+    saved = await saveDoc(page);
+    expect(saved.selection.type, `Left press #${i + 1} should land on a gap`).toBe("gap");
+    backwardGaps.push(saved.selection.pos!);
+  }
+  expect(new Set(backwardGaps).size, "all three backward gaps are distinct positions").toBe(3);
+
+  await page.keyboard.press("ArrowLeft");
+  await waitForIdle(page);
+  saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("text");
+
+  expect(new Set([...forwardGaps, ...backwardGaps]).size, "combined, all four boundary positions were reached").toBe(4);
+});
+
+test("HR11: ArrowDown/Up reach every gap in a chain of THREE adjacent horizontal_rules, not just the first (regression)", async ({
+  page,
+}) => {
+  // Vertical companion to HR10: `moveVertical`'s line-search skips any
+  // dead-end block with no glyph run of its own (image/hr/page_break)
+  // entirely when exiting a plain textblock, since the "next distinct Y"
+  // search just finds whatever real content comes next — a single rule
+  // between two paragraphs was ALREADY silently skippable via Up/Down
+  // before this fix, let alone a chain of three.
+  const doc = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "Before." }] },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "paragraph", content: [{ type: "text", text: "After." }] },
+    ],
+  };
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+
+  await page.keyboard.press("Control+Home");
+  await waitForIdle(page);
+
+  const gapPositions: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press("ArrowDown");
+    await waitForIdle(page);
+    const saved = await saveDoc(page);
+    expect(saved.selection.type, `press #${i + 1} should land on a gap`).toBe("gap");
+    gapPositions.push(saved.selection.pos!);
+  }
+  expect(new Set(gapPositions).size, "all four gaps are distinct positions").toBe(4);
+
+  await page.keyboard.press("ArrowDown");
+  await waitForIdle(page);
+  let saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("text");
+
+  for (let i = 0; i < 4; i++) {
+    await page.keyboard.press("ArrowUp");
+    await waitForIdle(page);
+    saved = await saveDoc(page);
+    expect(saved.selection.type, `Up press #${i + 1} should land on a gap`).toBe("gap");
+  }
+});
+
+test("HR12: clicking between the SECOND and THIRD of three adjacent horizontal_rules lands a gap cursor there specifically (regression)", async ({
+  page,
+}) => {
+  // Companion to HR9, but for the INTERNAL gap of a three-rule chain
+  // (between rule 2 and rule 3) rather than the only gap two rules have —
+  // confirms the click fix isn't limited to a chain of exactly two.
+  const doc = {
+    type: "doc",
+    content: [
+      { type: "paragraph", content: [{ type: "text", text: "Before." }] },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "horizontal_rule" },
+      { type: "paragraph", content: [{ type: "text", text: "After." }] },
+    ],
+  };
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+
+  const wrapper = page.locator(".page-wrapper").first();
+  const box = await wrapper.boundingBox();
+  if (!box) throw new Error("page-wrapper has no bounding box");
+
+  // rule1=[9,10), rule2=[10,11), rule3=[11,12) — the gap between rule 2 and
+  // rule 3 specifically is at position 11.
+  let landedOnTargetGap = false;
+  for (let dy = 20; dy <= 260 && !landedOnTargetGap; dy += 4) {
+    await page.mouse.click(box.x + 100, box.y + dy);
+    await waitForIdle(page);
+    const saved = await saveDoc(page);
+    if (saved.selection.type === "gap" && saved.selection.pos === 11) landedOnTargetGap = true;
+  }
+  expect(landedOnTargetGap, "some click in the vertical sweep reached the gap between rule 2 and rule 3 specifically").toBe(true);
+});

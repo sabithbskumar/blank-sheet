@@ -1368,6 +1368,32 @@ export function moveHorizontal(state: EditorState, dir: 1 | -1, extend: boolean)
     const climbed = climbToDeadEndAdjacency(state.doc, selection.head, dir);
     if (climbed !== null) return state.tr.setSelection(new GapCursor(state.doc.resolve(climbed)));
   }
+  // Continuing PAST an already-reached gap, for a chain of THREE OR MORE
+  // dead-end blocks with nothing between them (e.g. three adjacent
+  // horizontal rules) — the check above only fires from real text, so it
+  // catches the FIRST gap in a chain but not any further one: seeding
+  // `climbToDeadEndAdjacency` with the CURRENT gap position itself would
+  // just return that same position unchanged (`climbToGap` returns
+  // immediately since a gap position is already `gapAllowed` by
+  // definition), so it can never detect a SECOND boundary further along.
+  // Instead, look at the immediate neighbor in `dir` and — only if IT is
+  // also a dead-end block — seed the climb from that neighbor's own FAR
+  // boundary (its own position ± its nodeSize, the same "known structural
+  // boundary" seeding `moveVertical`'s exiting-a-table branch already
+  // uses, not just `± 1`: a table neighbor's far side is many tokens away,
+  // not one). Falls through to the ordinary `selectionNear` path below
+  // when the neighbor's far side ISN'T another dead-end (crossing a single
+  // rule into real reachable text right after it stays a plain one-step
+  // move, unchanged).
+  if (!extend && selection.empty && selection instanceof GapCursor) {
+    const $gapPos = state.doc.resolve(selection.head);
+    const neighbor = dir > 0 ? $gapPos.nodeAfter : $gapPos.nodeBefore;
+    if (neighbor && CURSOR_DEAD_END_TYPES.has(neighbor.type)) {
+      const farBoundary = dir > 0 ? selection.head + neighbor.nodeSize : selection.head - neighbor.nodeSize;
+      const climbed = climbToDeadEndAdjacency(state.doc, farBoundary, dir);
+      if (climbed !== null) return state.tr.setSelection(new GapCursor(state.doc.resolve(climbed)));
+    }
+  }
 
   let raw: number;
   if (!extend && !selection.empty) {

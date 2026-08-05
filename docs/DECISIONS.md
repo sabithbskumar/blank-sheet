@@ -1196,3 +1196,58 @@ six:
 
 Permanent regression coverage: `gap-cursor.spec.ts` G13-G14 (G),
 `horizontal-rule.spec.ts` HR6-HR9 (H).
+
+### 15.3 Chains of three or more adjacent dead-end blocks
+
+Both 15.2 fixes only handled a chain of exactly TWO adjacent dead-end
+blocks — reported as "still can't place cursor between multiple horizontal
+rulers, not by clicking nor by up/down or left/right" once real three-rule
+documents were tried. Two more distinct bugs, one per remaining axis
+(click was already fine — see below):
+
+- **(I) `moveHorizontal` couldn't cross a SECOND internal boundary.** The
+  proactive check only ran `!(selection instanceof GapCursor)` — so it
+  caught the first gap in a chain (from real text) but, once already
+  sitting in that gap, further presses fell straight to plain
+  `selectionNear`, whose `TextSelection.near` walks through any number of
+  further same-type dead-end blocks to whatever real text eventually
+  follows — silently skipping every internal boundary after the first.
+  Fixed with a second, `GapCursor`-specific branch: seed
+  `climbToDeadEndAdjacency` from the immediate neighbor's own FAR boundary
+  (`± neighbor.nodeSize`, not `± 1` — correct for a table neighbor too,
+  not just an atomic one), so it can tell whether that neighbor is ALSO
+  directly followed by another dead-end (stop) or by real content (fall
+  through to the ordinary path, which then crosses straight into that real
+  content in one step — an intentional, pre-existing asymmetry: crossing
+  OUT of a chain into real text has never shown a separate "exit" gap, only
+  entering one does; see G2's own comment on this).
+- **(J) `moveVertical` had never actually handled a non-table dead-end
+  block with real content beyond it AT ALL, chain or no chain.** This
+  turned out to be more fundamental than 15.2(G): the line-search there
+  finds the "next distinct Y" glyph run in `direction`, and a dead-end
+  block other than a table contributes NO glyph run — so exiting a
+  textblock straight toward even a SINGLE image/hr/page_break (not just a
+  chain) silently skipped over it entirely, landing directly in whatever
+  real text came after, no gap ever shown. (The already-fixed table case
+  never had this problem: a table's own cells DO have glyph runs, so the
+  search already "just finds" them.) Fixed by adding a same-textblock line
+  search (mirroring the table-cell case) followed by, once that textblock's
+  own lines are exhausted, a `climbToGap` check seeded from the
+  textblock's own boundary — deliberately the PLAIN check, not
+  `climbToDeadEndAdjacency`: a single adjacent dead-end needs to stop here
+  (unlike 15.2(G)'s horizontal case), specifically excluding a table
+  neighbor (which should keep entering directly via its own glyph runs,
+  not stop at a gap first). Left as a stated, accepted simplification:
+  unlike horizontal, this makes vertical stop once more when finally
+  EXITING a chain into real text (no attempt was made to replicate
+  horizontal's "skip the exit gap" behavior for vertical, which would
+  require the custom display-list line-search to understand "keep
+  searching past this atom for the next real line" — a materially bigger
+  change for a difference few users would ever notice).
+- Click was already fine for chains of three: 15.2(H)'s `hitRule` checks
+  each rule's own `RectItem` independently, so it was never chain-length-
+  dependent to begin with — confirmed, not fixed, via a new regression
+  test (HR12).
+
+Permanent regression coverage: `horizontal-rule.spec.ts` HR10 (I), HR11
+(J), HR12 (click, confirms already-working).

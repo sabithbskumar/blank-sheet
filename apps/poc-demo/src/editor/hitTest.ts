@@ -390,6 +390,46 @@ export function moveVertical(displayList: DisplayList, doc: PMNode, pos: number,
       const climbed = climbToDeadEndAdjacency(doc, tableBoundary, direction);
       if (climbed !== null) return climbed;
     }
+  } else {
+    // Not in a table: first exhaust any other wrapped line within THIS
+    // SAME textblock (mirrors the table-cell case above) — a multi-line
+    // paragraph must finish its own lines before considering what comes
+    // after it.
+    const $pos = doc.resolve(pos);
+    if ($pos.parent.isTextblock) {
+      const blockStart = $pos.start($pos.depth);
+      const blockEnd = $pos.end($pos.depth);
+      target = findNextLine(runs, currentIndex, direction, currentKey, (c) => c.run.docPosStart >= blockStart && c.run.docPosStart < blockEnd);
+      if (!target) {
+        // Ran out of lines within this textblock — before the fully
+        // unrestricted search below, check whether a dead-end block
+        // (image/hr/page_break — NOT table, see below) sits immediately
+        // next in `direction`. Unlike the table-exit case above, this uses
+        // plain `climbToGap` (fires for a SINGLE adjacent dead-end, not
+        // just a double one): a dead-end block other than a table
+        // contributes NO glyph run of its own, so the unrestricted search
+        // below can't "just find it normally" the way it finds a table's
+        // own cells — without this, Up/Down would silently skip over any
+        // run of image/hr/page_break blocks (however many in a row)
+        // straight to whatever real text comes next, never stopping at a
+        // gap beside any of them. Seeded from the textblock's own known
+        // boundary, not the raw sticky-x `pos` — same reasoning as the
+        // table case.
+        const blockBoundary = direction > 0 ? $pos.after($pos.depth) : $pos.before($pos.depth);
+        const climbed = climbToGap(doc, blockBoundary, direction);
+        if (climbed !== null) {
+          // A table DOES have its own glyph runs (cells), so the
+          // unrestricted search below already lands directly inside its
+          // first/last row without needing a gap-stop first (existing,
+          // already-tested convention — Ctrl+Home lands INSIDE a leading
+          // table's first cell). Only take this gap when what's actually
+          // onward is NOT a table (or nothing's onward at all — doc edge).
+          const $c = doc.resolve(climbed);
+          const onward = direction > 0 ? $c.nodeAfter : $c.nodeBefore;
+          if (!onward || onward.type !== schema.nodes["table"]) return climbed;
+        }
+      }
+    }
   }
   if (!target) {
     // Unrestricted search — today's original behavior for non-table
