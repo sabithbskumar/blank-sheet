@@ -1,6 +1,8 @@
 import type { DisplayList, GlyphRunItem, ImageItem, RectItem } from "@blank-sheet/doc-core";
+import type { Node as PMNode } from "prosemirror-model";
 import type { CellSelection } from "./cellSelection.js";
-import { findTableLocationAt } from "./tableUtil.js";
+import { schema } from "./schema.js";
+import { computeTableGrid, findTableLocationAt } from "./tableUtil.js";
 
 export interface RunLocation {
   pageIndex: number;
@@ -145,18 +147,54 @@ export function caretRectFor(displayList: DisplayList, pos: number): CaretRect |
 }
 
 /**
+ * Union bounding box, on whichever page it renders, of every cell in
+ * `table`'s grid `targetRow` — used to find the table's own top or bottom
+ * edge for `gapCursorRectFor` below. Reads cell geometry off the already-
+ * computed glyph runs' own `cellBounds` (each cell's paragraph(s) carry it)
+ * rather than any table-level `DisplayItem`, since none exists. Runs are
+ * matched to THIS table (not some other one, whose cells may share the same
+ * row/col numbering) via `findTableLocationAt` on each run's own doc
+ * position. Returns `null` if `targetRow` has no cell of its own — possible
+ * only when every column in that row is covered by a rowspan cell whose OWN
+ * top row is earlier (rare; falls back to `caretRectFor`'s approximation).
+ */
+function tableRowBounds(
+  displayList: DisplayList,
+  doc: PMNode,
+  tablePos: number,
+  targetRow: number,
+): { pageIndex: number; minX: number; maxX: number; minY: number; maxY: number } | null {
+  let result: { pageIndex: number; minX: number; maxX: number; minY: number; maxY: number } | null = null;
+  for (const { pageIndex, run } of allRunsInOrder(displayList)) {
+    const cb = run.cellBounds;
+    if (!cb || cb.row !== targetRow) continue;
+    const loc = findTableLocationAt(doc.resolve(run.docPosStart));
+    if (!loc || loc.tablePos !== tablePos) continue;
+    if (!result) result = { pageIndex, minX: cb.x, maxX: cb.x + cb.w, minY: cb.y, maxY: cb.y + cb.h };
+    else {
+      result.minX = Math.min(result.minX, cb.x);
+      result.maxX = Math.max(result.maxX, cb.x + cb.w);
+      result.minY = Math.min(result.minY, cb.y);
+      result.maxY = Math.max(result.maxY, cb.y + cb.h);
+    }
+  }
+  return result;
+}
+
+/**
  * Geometry for a `GapCursor` (editor/gapCursor.ts) at `pos` — a thin
  * horizontal indicator at the top or bottom edge of the adjacent
  * dead-end block, not the normal vertical caret bar `caretRectFor`
  * produces. `ImageItem`s and `RectItem`s (horizontal_rule's own paint
- * item) carry the `docPosStart`/`docPosEnd` this needs directly; a gap
- * beside a table/page_break (whose own `DisplayItem`s carry no
- * doc-position info at all) falls back to `caretRectFor`'s own
- * nearest-run approximation instead — a real caret-shaped indicator
- * lands close enough there, so no precision is lost for those, it's
- * only somewhat less exact for those two lower-priority cases.
+ * item) carry the `docPosStart`/`docPosEnd` this needs directly; a table
+ * gap uses its top/bottom row's own cell geometry (`tableRowBounds`,
+ * above) instead, since a `table`'s `DisplayItem`s carry no doc-position
+ * info of their own to match against `pos` directly. A gap beside a
+ * page_break (whose own `DisplayItem` carries no doc-position info
+ * either) still falls back to `caretRectFor`'s nearest-run approximation
+ * — a real caret-shaped indicator lands close enough there.
  */
-export function gapCursorRectFor(displayList: DisplayList, pos: number): GapCursorRect | null {
+export function gapCursorRectFor(displayList: DisplayList, doc: PMNode, pos: number): GapCursorRect | null {
   for (const page of displayList.pages) {
     for (const item of page.items) {
       if (item.type !== "image") continue;
@@ -182,6 +220,27 @@ export function gapCursorRectFor(displayList: DisplayList, pos: number): GapCurs
     if (!rule) continue;
     const top = before && after ? (before.y + before.h + after.y) / 2 : before ? before.y + before.h : after!.y;
     return { pageIndex: page.pageIndex, x: rule.x, top, width: Math.min(rule.w, GAP_CURSOR_WIDTH_PT) };
+  }
+  {
+    const $pos = doc.resolve(pos);
+    const nodeBefore = $pos.nodeBefore;
+    const nodeAfter = $pos.nodeAfter;
+    const tableNode = nodeBefore?.type === schema.nodes["table"] ? nodeBefore : nodeAfter?.type === schema.nodes["table"] ? nodeAfter : null;
+    if (tableNode) {
+      const afterTable = nodeBefore === tableNode;
+      const tablePos = afterTable ? pos - tableNode.nodeSize : pos;
+      const grid = computeTableGrid(tableNode);
+      const targetRow = afterTable ? grid.rowCount - 1 : 0;
+      const bounds = tableRowBounds(displayList, doc, tablePos, targetRow);
+      if (bounds) {
+        return {
+          pageIndex: bounds.pageIndex,
+          x: bounds.minX,
+          top: afterTable ? bounds.maxY : bounds.minY,
+          width: Math.min(bounds.maxX - bounds.minX, GAP_CURSOR_WIDTH_PT),
+        };
+      }
+    }
   }
   const caret = caretRectFor(displayList, pos);
   if (!caret) return null;

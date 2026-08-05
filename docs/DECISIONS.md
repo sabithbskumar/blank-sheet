@@ -1292,3 +1292,55 @@ real `.gap-cursor` DOM element's on-screen position after a keyboard
 arrival and asserts it's within a few pixels of where an independent click
 sweep proves the same gap is actually clickable, rather than trusting
 `gapCursorRectFor`'s own output as ground truth.
+
+### 15.5 The same mispositioning, for the gap cursor after a table
+
+Immediate follow-up to 15.4, same report style: "inside a table the gap
+cursor at the bottom is not rendering where it should be, it's currently
+rendering inside at the top of the last cell." Identical root cause —
+`gapCursorRectFor` had no doc-position-aware branch for `table` either (its
+`DisplayItem`s carry no doc-position info of their own, same as before
+15.4 fixed the `horizontal_rule` case) — but a different fix shape, since
+unlike a rule's `RectItem`, a table has no single paint item covering its
+whole extent to read `docPosStart`/`docPosEnd` off of.
+
+Fixed with a new `tableRowBounds` helper that unions the `cellBounds`
+already carried by every cell's own glyph runs (`GlyphRunItem.cellBounds`,
+`{x,y,w,h,row,col}` — no schema/layout change needed, this data already
+existed for cell-selection rendering) across the table's TOP row (for a gap
+found before the table) or BOTTOM row (after it), matched to the correct
+table via `findTableLocationAt` on each run's own doc position — necessary
+because two different tables' cells share the same row/col numbering, so a
+bare geometric union across the whole displayList would blend unrelated
+tables together. `gapCursorRectFor`'s signature gained a `doc: PMNode`
+parameter to support this (needed to resolve `pos`'s neighboring node type
+and, for the "after" case, to walk back `tableNode.nodeSize` to the
+table's own start) — its one caller (`main.ts`) updated to pass
+`editorState.doc` through.
+
+The "before a table" half of this fix is believed correct but currently
+unreachable through any actual interaction: unlike horizontal_rule/image,
+a table has real content of its own, so both `ArrowDown` and `Ctrl+Home`
+already enter it directly (its first cell) rather than stopping at a gap
+first — confirmed empirically (tried both, from a table-first document,
+against current code) before deciding not to force a test around a state
+nothing in the app can currently produce. If a future path ever creates
+one (e.g. some new click-to-gap-above-a-table affordance), the code is
+already there to render it correctly.
+
+Confirmed as a real regression the same way as 15.4: reverted the fix
+locally, re-ran the new test below against unmodified code, watched it
+fail (indicator's y sat above the last row's own cell-center ground
+truth, i.e. inside the cell, not below it), then confirmed it passes with
+the fix restored.
+
+Permanent regression coverage: `tables.spec.ts` T26 — same
+`.gap-cursor`-vs-independent-ground-truth technique as HR13, using
+`pointForCell` for the ground truth this time. One trap hit and fixed
+while writing it: `pointForCell`'s `yPt` is in raw document points, and
+`pointEntryToViewport` (which converts a point to real screen pixels)
+scrolls the page wrapper into view as a side effect — reading
+`.gap-cursor`'s own pixel position *before* calling it compared numbers
+from two different scroll positions and silently passed even against the
+buggy code. Reordered so the scroll-triggering call happens first and both
+measurements are read once the page has settled.

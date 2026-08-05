@@ -980,3 +980,44 @@ test("T25: two directly adjacent tables (no paragraph between) are reachable and
   expect(docContent.map((n) => n.type)).toEqual(["table", "paragraph", "table"]);
   expect(docContent[1]?.content?.[0]?.text).toBe("BETWEEN");
 });
+
+test("T26: the RENDERED gap-cursor indicator after a table sits at the table's own bottom edge, not inside a cell (regression)", async ({
+  page,
+}) => {
+  // Regression test for a visual-only bug: the gap cursor AFTER a table
+  // (reached via Ctrl+End, or ArrowDown out of the last row) already had
+  // the right doc position — reported as "internally correct, but visually
+  // it's rendering inside, at the top of the last cell" instead of below
+  // the table. caretGeometry.ts's gapCursorRectFor had no table-aware
+  // placement (only ImageItem and horizontal_rule's RectItem carried the
+  // doc-position info it needs); a table gap fell back to caretRectFor's
+  // "nearest glyph run" approximation, which resolved to the last cell's
+  // own text line — inside the table, not below it. Fixed via
+  // `tableRowBounds`, which unions the bottom row's own cell geometry
+  // (already present as `cellBounds` on each cell's glyph runs) to place
+  // the indicator at the table's real bottom edge.
+  await loadDebugState(page, [simpleTable(3, 2, "A")]);
+
+  await page.keyboard.press("Control+End");
+  await waitForIdle(page);
+  const saved = await saveDoc(page);
+  expect(saved.selection.type).toBe("gap");
+
+  // Ground truth for the last row's own cell geometry, read independently
+  // via the debug hook (not via gapCursorRectFor itself) and converted to
+  // real on-screen pixels FIRST — pointEntryToViewport scrolls the page
+  // wrapper into view as a side effect, which would shift page-relative
+  // pixel coordinates read before vs. after it runs, so `.gap-cursor`'s
+  // own bounding box is read only once the scroll position has settled.
+  const lastCellCenterPt = await pointForCell(page, 2, 0);
+  const lastCellCenterPx = await pointEntryToViewport(page, lastCellCenterPt.pageIndex, lastCellCenterPt.xPt, lastCellCenterPt.yPt);
+
+  const gapBox = await page.locator(".gap-cursor").boundingBox();
+  if (!gapBox) throw new Error(".gap-cursor has no bounding box");
+
+  // The indicator must be BELOW the last cell's own vertical center (not
+  // near its top, which is what the pre-fix "nearest run" approximation
+  // produced) — this is what distinguishes "below the table" from "inside
+  // the last cell".
+  expect(gapBox.y, "gap indicator should be below the last row's own cell center, not near its top").toBeGreaterThan(lastCellCenterPx.y);
+});

@@ -515,7 +515,7 @@ function render(): void {
   // (mutually exclusive with `caret`, same as CellSelection already is).
   const isGapCursor = editorState.selection instanceof GapCursor;
   const caret = editorState.selection instanceof CellSelection || isGapCursor ? null : caretRectFor(displayList, head);
-  const gapCursor = isGapCursor ? gapCursorRectFor(displayList, head) : null;
+  const gapCursor = isGapCursor ? gapCursorRectFor(displayList, editorState.doc, head) : null;
   const selections =
     editorState.selection instanceof CellSelection ? cellSelectionRectsFor(displayList, editorState.selection) : selectionRectsFor(displayList, from, to);
 
