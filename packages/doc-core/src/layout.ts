@@ -1403,6 +1403,7 @@ export function layoutDocument(
         emitHorizontalRule(childContentStart, depth);
       } else if (child.type.name === "image") {
         emitImage(child, childContentStart, depth);
+        cursorY += style.paragraphSpacingPt;
       } else if (child.type.name === "page_break") {
         // A manual page break has zero visual footprint of its own (stated
         // scope limit: no on-screen-only "this is where it breaks" marker,

@@ -1344,3 +1344,54 @@ scrolls the page wrapper into view as a side effect — reading
 from two different scroll positions and silently passed even against the
 buggy code. Reordered so the scroll-triggering call happens first and both
 measurements are read once the page has settled.
+
+### 15.6 Gap cursor visibility, and a real layout bug hiding underneath it
+
+Two follow-up reports in quick succession. First: "the gap cursor has
+lower visibility because it is appearing on the edge of something like an
+image or table." Fixed with a pure CSS change (`index.html`'s
+`.gap-cursor` rule) — thicker bar, a white halo (`box-shadow`) so it
+reads against any underlying color including a dark photo, and small
+end-cap ticks for a more standard gap-cursor silhouette. No position/
+geometry changes; 15.4/15.5's placement fixes are untouched, and no test
+needed updating since none inspect the element's rendered height.
+
+Second, arriving right after: "i inserted an image and table, they are
+placed very close, no gap between them." A genuinely different, deeper
+bug than the visibility one — not about the *indicator*, but the
+*document's own layout*. `layoutBlockChildren` (`layout.ts`) adds
+`style.paragraphSpacingPt` after every block type except `image`:
+paragraph/heading get it added directly at the call site, `table` and
+`horizontal_rule` add their own internally — but `emitImage` never got
+it, an oversight (not a deliberate design choice, unlike the
+zero-gap-between-two-rules-INSIDE-their-own-fixed-band case, which is
+intentional). The result: any block placed right after an image rendered
+genuinely pixel-flush against it, not just "hard to see a cursor there"
+— there was no blank space to render a cursor IN. Fixed with a one-line
+addition at `layoutBlockChildren`'s single `emitImage` call site,
+mirroring the pattern paragraph/heading already use.
+
+Confirmed as a real, measurable layout bug (not just a cursor-rendering
+one) by reading actual on-screen geometry before writing the fix: added
+`window.__blankSheetPointForImage` (mirroring the existing
+`__blankSheetPointForCell` debug hook) to read an image's own real
+bottom edge off its `ImageItem`, then compared it against a following
+table's first-row position. Measured 22px of separation unfixed vs.
+35px fixed, for a 30pt-tall image with the default 10pt
+`paragraphSpacingPt` — exactly the expected 10pt × (96/72) delta.
+
+A click-reachability test (the G9/HR9 pattern used for 15.1-15.3) was
+tried FIRST here and rejected after empirical testing showed it doesn't
+actually discriminate: a click near an image's own edge already resolves
+to a gap cursor via `hitTest.ts`'s tolerance-based image edge detection,
+independent of whether real visual space exists there — so the
+click-sweep version of this test passed identically on both the buggy
+and fixed code. The real geometry comparison above is what actually
+catches the bug; confirmed by reverting the fix locally and watching the
+new test fail (22 vs. the same 28px threshold) before re-confirming it
+passes restored.
+
+Permanent regression coverage: `gap-cursor.spec.ts` G15, plus the new
+`__blankSheetPointForImage` debug hook (`main.ts`) and its `pointForImage`
+e2e wrapper (`helpers.ts`), both written to mirror the existing
+per-cell/per-text equivalents rather than introduce a new pattern.

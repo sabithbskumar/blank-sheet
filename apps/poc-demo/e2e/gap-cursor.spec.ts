@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import { expect, test, type Page } from "@playwright/test";
-import { gotoEditor, waitForIdle } from "./helpers.js";
+import { gotoEditor, pointEntryToViewport, pointForCell, pointForImage, waitForIdle } from "./helpers.js";
 
 /**
  * A gap cursor (editor/gapCursor.ts) is a collapsed, positional selection
@@ -399,4 +399,39 @@ test("G14: ArrowDown through two adjacent images reaches the paragraph after the
   await waitForIdle(page);
   saved = await saveDoc(page);
   expect(saved.doc.content.at(-1)?.content?.[0]?.text).toContain("X");
+});
+
+test("G15: an image immediately followed by a table has real blank space between them, not zero (regression)", async ({ page }) => {
+  // Reported: "inserted an image and table, they are placed very close,
+  // no gap between them." Every other block type adds style.
+  // paragraphSpacingPt after itself in layout.ts's layoutBlockChildren
+  // (paragraph/heading directly, table/horizontal_rule internally) —
+  // emitImage never did, so a table (or anything else) placed right after
+  // an image rendered pixel-flush against it. Fixed by adding the same
+  // trailing paragraphSpacingPt after emitImage's call site that
+  // paragraph/heading already get.
+  //
+  // NOT a click-reachability test — clicking near the image's own bottom
+  // edge already resolved to a gap cursor there even before this fix
+  // (image edges have their own click tolerance, independent of whether
+  // real visual space exists), so a click-sweep-for-any-gap test would
+  // pass on the buggy code too. This measures the actual on-screen
+  // geometry instead: the real pixel distance from the image's own bottom
+  // edge (`__blankSheetPointForImage`) to the table's first row
+  // (`__blankSheetPointForCell`), which is genuinely different with vs.
+  // without the fix (confirmed empirically: 22px unfixed, 35px fixed, for
+  // this fixture's 30pt image + 10pt paragraphSpacingPt) — 28px is
+  // comfortably between the two.
+  await loadDebugState(page, [imageNode(), tableNode()]);
+  await waitForIdle(page);
+
+  const imageBottom = await pointForImage(page, 0);
+  const firstCellCenter = await pointForCell(page, 0, 0);
+  const imageBottomPx = await pointEntryToViewport(page, imageBottom.pageIndex, imageBottom.xPt, imageBottom.yPt);
+  const firstCellCenterPx = await pointEntryToViewport(page, firstCellCenter.pageIndex, firstCellCenter.xPt, firstCellCenter.yPt);
+
+  expect(
+    firstCellCenterPx.y - imageBottomPx.y,
+    "distance from the image's bottom edge to the table's first row should include real paragraphSpacingPt, not just half the row's own height",
+  ).toBeGreaterThan(28);
 });

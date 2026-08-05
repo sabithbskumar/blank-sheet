@@ -442,6 +442,14 @@ declare global {
      */
     __blankSheetPointForCell: (row: number, col: number, tableOccurrence?: number) => DebugPoint | null;
     /**
+     * Page-local point at the BOTTOM edge of the `occurrence`-th (0-based,
+     * doc order) image — read straight off its own `ImageItem`, so e2e
+     * specs can measure real geometry around an image (e.g. confirming a
+     * following block actually has blank space below it) without
+     * duplicating layout's own y-position math.
+     */
+    __blankSheetPointForImage: (occurrence?: number) => DebugPoint | null;
+    /**
      * The fontId that actually rendered the START of the `occurrence`-th
      * (0-based) match of `query` — lets e2e specs assert a character was
      * shaped by a specific font (e.g. the Noto Sans fallback, not a
@@ -475,6 +483,18 @@ window.__blankSheetPointForCell = (row, col, tableOccurrence = 0) => {
     if (!seenTables.includes(loc.tablePos)) seenTables.push(loc.tablePos);
     if (seenTables.indexOf(loc.tablePos) !== tableOccurrence) continue;
     return { pageIndex, xPt: cb.x + cb.w / 2, yPt: cb.y + cb.h / 2 };
+  }
+  return null;
+};
+window.__blankSheetPointForImage = (occurrence = 0) => {
+  if (!currentDisplayList) return null;
+  let seen = 0;
+  for (const page of currentDisplayList.pages) {
+    for (const item of page.items) {
+      if (item.type !== "image") continue;
+      if (seen === occurrence) return { pageIndex: page.pageIndex, xPt: item.x, yPt: item.y + item.h };
+      seen++;
+    }
   }
   return null;
 };

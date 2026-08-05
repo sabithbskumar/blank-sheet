@@ -236,6 +236,13 @@ export async function pointForCell(page: Page, row: number, col: number, tableOc
   return point;
 }
 
+/** Page-local point at the BOTTOM edge of the `occurrence`-th image, via `window.__blankSheetPointForImage` — see gap-cursor.spec.ts's G15 for why: measuring real blank-space geometry around an image needs its actual on-screen bottom edge, not a value re-derived from its `heightPt` attr and an assumed margin. */
+export async function pointForImage(page: Page, occurrence = 0): Promise<{ pageIndex: number; xPt: number; yPt: number }> {
+  const point = await page.evaluate((occurrence) => window.__blankSheetPointForImage(occurrence), occurrence);
+  if (!point) throw new Error(`pointForImage: no image at occurrence ${occurrence}`);
+  return point;
+}
+
 /** Clicks the center of table grid cell (row, col) — see `pointForCell`. */
 export async function clickCell(
   page: Page,
