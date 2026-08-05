@@ -164,14 +164,42 @@
       /* A GapCursor (editor/gapCursor.ts) — a thin HORIZONTAL indicator at
          a dead-end block's own edge, replacing the tall vertical
          .editor-caret bar there (the two are mutually exclusive, see
-         overlay.ts's applyCaret). */
+         overlay.ts's applyCaret). Thicker than .editor-caret, with a white
+         halo and small end-cap ticks — it sits flush against an
+         image/table/rule's own edge (often a dark photo or a gray border
+         line already close to its own #1a56db-adjacent color), so a plain
+         thin bar the same weight as the text caret reads as nearly
+         invisible there. The halo guarantees contrast against ANY
+         underlying color, not just light paper. */
       .gap-cursor {
         position: absolute;
-        height: 1.5px;
+        height: 3px;
         background: #1a56db;
+        border-radius: 1.5px;
+        box-shadow:
+          0 0 0 1.5px rgba(255, 255, 255, 0.95),
+          0 1px 3px rgba(0, 0, 0, 0.35);
         animation: caret-blink 1s step-end infinite;
         pointer-events: none;
         scroll-margin: 80px;
+      }
+      .gap-cursor::before,
+      .gap-cursor::after {
+        content: "";
+        position: absolute;
+        top: 50%;
+        width: 3px;
+        height: 10px;
+        background: #1a56db;
+        border-radius: 1.5px;
+        box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.95);
+        transform: translateY(-50%);
+      }
+      .gap-cursor::before {
+        left: -1.5px;
+      }
+      .gap-cursor::after {
+        right: -1.5px;
       }
       .editor-selection {
         position: absolute;
