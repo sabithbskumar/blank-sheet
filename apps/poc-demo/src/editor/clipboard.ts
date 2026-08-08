@@ -13,14 +13,15 @@ function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-function renderTextNode(node: PMNode): string {
-  let text = escapeHtml(node.text ?? "");
-  if (schema.marks["strong"]!.isInSet(node.marks)) text = `<strong>${text}</strong>`;
-  if (schema.marks["em"]!.isInSet(node.marks)) text = `<em>${text}</em>`;
-  if (schema.marks["underline"]!.isInSet(node.marks)) text = `<u>${text}</u>`;
-  if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
-  if (schema.marks["superscript"]!.isInSet(node.marks)) text = `<sup>${text}</sup>`;
-  if (schema.marks["subscript"]!.isInSet(node.marks)) text = `<sub>${text}</sub>`;
+/**
+ * Aggregated inline style-attribute VALUE (no wrapping span, no quotes) for a
+ * text node's fontSize/color/fontFamily/caps marks — shared by
+ * `renderTextNode`'s HTML rendering and markdown.ts's own inline run
+ * renderer, which wrap the identical result in the same `<span
+ * style="...">` just around differently-represented strong/em/strike/
+ * underline marks. Empty string when none of these marks are present.
+ */
+export function buildInlineStyleAttr(node: PMNode): string {
   const fontSizeMark = schema.marks["fontSize"]!.isInSet(node.marks);
   const colorMark = schema.marks["color"]!.isInSet(node.marks);
   const fontFamilyMark = schema.marks["fontFamily"]!.isInSet(node.marks);
@@ -43,7 +44,19 @@ function renderTextNode(node: PMNode): string {
     const option = FONT_OPTIONS.find((o) => o.id === fontFamilyMark.attrs["family"]);
     if (option) styleParts.push(`font-family:"${option.family}"`);
   }
-  if (styleParts.length > 0) text = `<span style="${styleParts.join(";")}">${text}</span>`;
+  return styleParts.join(";");
+}
+
+export function renderTextNode(node: PMNode): string {
+  let text = escapeHtml(node.text ?? "");
+  if (schema.marks["strong"]!.isInSet(node.marks)) text = `<strong>${text}</strong>`;
+  if (schema.marks["em"]!.isInSet(node.marks)) text = `<em>${text}</em>`;
+  if (schema.marks["underline"]!.isInSet(node.marks)) text = `<u>${text}</u>`;
+  if (schema.marks["strike"]!.isInSet(node.marks)) text = `<s>${text}</s>`;
+  if (schema.marks["superscript"]!.isInSet(node.marks)) text = `<sup>${text}</sup>`;
+  if (schema.marks["subscript"]!.isInSet(node.marks)) text = `<sub>${text}</sub>`;
+  const styleAttr = buildInlineStyleAttr(node);
+  if (styleAttr) text = `<span style="${styleAttr}">${text}</span>`;
   return text;
 }
 
@@ -157,7 +170,8 @@ function serializeTableCell(cell: PMNode): string {
   return `<td${attrs}>${inner}</td>`;
 }
 
-function serializeTable(table: PMNode): string {
+/** Exported for markdown.ts's own table serialization — a table always round-trips as a raw HTML `<table>` there too (see markdown.ts's own comment for why), so this exact same colspan/rowspan-aware shape is reused rather than duplicated. */
+export function serializeTable(table: PMNode): string {
   let rows = "";
   table.forEach((row) => {
     let cells = "";
@@ -383,7 +397,8 @@ type HtmlBlock =
   | { kind: "table"; el: Element }
   | { kind: "list"; el: Element }
   | { kind: "hr" }
-  | { kind: "pagebreak" };
+  | { kind: "pagebreak" }
+  | { kind: "image"; el: Element };
 
 /** Fresh empty paragraph block with schema-default layout attrs — a factory (not a shared literal) so each block gets its own `tabStops` array. */
 function emptyParagraphBlock(): Extract<HtmlBlock, { kind: "paragraph" }> {
@@ -471,8 +486,19 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
+      // A pure-whitespace text node (as opposed to one with real content
+      // that merely STARTS or ENDS with a space, which is left untouched)
+      // only ever shows up here as formatting between sibling block-level
+      // tags — mammoth/odtImport.ts's own HTML builders never emit it (they
+      // concatenate block strings with no separator), but `marked`'s HTML
+      // output (markdown.ts's own import path) is pretty-printed with real
+      // newlines between block tags, which would otherwise materialize as a
+      // spurious extra paragraph containing just "\n" for every block
+      // boundary. Same failure mode odtImport.ts's own doc comment describes
+      // for a stray trailing "\n" turning into a visible tofu paragraph.
+      if (!text.trim()) return;
       const runs = currentRuns();
-      if (text && runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script, caps });
+      if (runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script, caps });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -497,6 +523,21 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (isPageBreakElement(el)) {
       breakParagraph();
       blocks.push({ kind: "pagebreak" });
+      blocks.push(emptyParagraphBlock());
+      return;
+    }
+    // Only a data: URI produces a real image node — an external http(s) src
+    // (an ordinary web page's own "Copy", or a bare markdown `![](url)`)
+    // isn't something this app's renderer can paint (schema.ts: src is
+    // always a base64 data: URI, never a blob: or remote URL), so it falls
+    // through to the generic branch below and is silently dropped, same as
+    // every IMG was before this existed. A data: URI here is either our own
+    // markdown/HTML export round-tripping, or mammoth's docx conversion
+    // (which embeds images as base64 data: URIs by default) — both cases
+    // this app can actually render.
+    if (el.tagName === "IMG" && (el.getAttribute("src") ?? "").startsWith("data:")) {
+      breakParagraph();
+      blocks.push({ kind: "image", el });
       blocks.push(emptyParagraphBlock());
       return;
     }
@@ -621,6 +662,57 @@ function parseTableElement(tableEl: Element): PMNode | null {
 }
 
 /**
+ * `data-width-pt`/`data-height-pt` (what `imageToMarkdown`/a future
+ * HTML-image-export path would emit — see markdown.ts) are preferred when
+ * present since they're this app's own previously-computed, already-clamped
+ * display size round-tripping verbatim, same "trust our own prior output"
+ * convention `parseTabStopsAttr`/`colspan`/`rowspan` already follow. Falls
+ * back to the standard `width`/`height` HTML attributes (px, per the HTML
+ * spec) for a foreign data: URI image (e.g. one embedded by mammoth's docx
+ * conversion) that only carries those. With neither, falls back to a fixed
+ * placeholder size — there's no page geometry available here to clamp
+ * against (unlike `loadImageAttrs` in main.ts, which sizes a freshly
+ * inserted image against the live page's content box), and this is
+ * inherently a rare edge case (a data: URI image with literally no size
+ * hint anywhere). naturalWidthPx/naturalHeightPx are derived from the
+ * resolved point size rather than actually decoded — schema.ts documents
+ * they're "not read by layout itself", kept only for a future resize
+ * feature's aspect-ratio math, so an approximation here is harmless and
+ * keeps this parse fully synchronous (needed since `parseHtmlToSlice` is
+ * also used by the synchronous paste path).
+ */
+function parseImageElement(el: Element): PMNode | null {
+  const src = el.getAttribute("src");
+  if (!src) return null;
+  const mimeMatch = /^data:([^;,]+)[;,]/.exec(src);
+  const mimeType = mimeMatch && mimeMatch[1] === "image/jpeg" ? "image/jpeg" : "image/png";
+  const dataWidthPt = Number(el.getAttribute("data-width-pt"));
+  const dataHeightPt = Number(el.getAttribute("data-height-pt"));
+  const widthAttr = Number(el.getAttribute("width"));
+  const heightAttr = Number(el.getAttribute("height"));
+  const widthPt =
+    Number.isFinite(dataWidthPt) && dataWidthPt > 0
+      ? dataWidthPt
+      : Number.isFinite(widthAttr) && widthAttr > 0
+        ? widthAttr / PX_PER_PT
+        : 200;
+  const heightPt =
+    Number.isFinite(dataHeightPt) && dataHeightPt > 0
+      ? dataHeightPt
+      : Number.isFinite(heightAttr) && heightAttr > 0
+        ? heightAttr / PX_PER_PT
+        : 150;
+  return schema.node("image", {
+    src,
+    mimeType,
+    widthPt,
+    heightPt,
+    naturalWidthPx: Math.round(widthPt * PX_PER_PT),
+    naturalHeightPx: Math.round(heightPt * PX_PER_PT),
+  });
+}
+
+/**
  * A list_item's content is `"paragraph block*"`: its leading paragraph
  * (own text, e.g. `<li>text<ul>...` or `<li><p>text</p>...`) followed by
  * either further trailing paragraphs or a nested bullet_list/ordered_list.
@@ -715,6 +807,7 @@ export function parseHtmlToSlice(html: string): Slice | null {
       if (b.kind === "list") return parseListElement(b.el);
       if (b.kind === "hr") return schema.node("horizontal_rule");
       if (b.kind === "pagebreak") return schema.node("page_break");
+      if (b.kind === "image") return parseImageElement(b.el);
       return runsToBlockNode(b.runs, b.headingLevel, b);
     })
     .filter((n): n is PMNode => n !== null);

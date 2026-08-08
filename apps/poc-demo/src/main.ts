@@ -9,6 +9,7 @@ import {
   type LoadedFont,
 } from "@blank-sheet/doc-core";
 import mammoth from "mammoth";
+import { marked } from "marked";
 import type { EditorState, Transaction } from "prosemirror-state";
 import { renderToPdf } from "./pdfRenderer.js";
 import { diffAgainstPdf } from "./diff.js";
@@ -84,6 +85,7 @@ import type NSpell from "nspell";
 import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { convertOdtToHtml } from "./editor/odtImport.js";
+import { serializeDocToMarkdown } from "./editor/markdown.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -100,10 +102,13 @@ const importDocxBtn = document.getElementById("importDocxBtn") as HTMLButtonElem
 const importDocxFileInput = document.getElementById("importDocxFileInput") as HTMLInputElement;
 const importOdtBtn = document.getElementById("importOdtBtn") as HTMLButtonElement;
 const importOdtFileInput = document.getElementById("importOdtFileInput") as HTMLInputElement;
+const importMdBtn = document.getElementById("importMdBtn") as HTMLButtonElement;
+const importMdFileInput = document.getElementById("importMdFileInput") as HTMLInputElement;
 const uploadFontBtn = document.getElementById("uploadFontBtn") as HTMLButtonElement;
 const uploadFontFileInput = document.getElementById("uploadFontFileInput") as HTMLInputElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
+const exportMdBtn = document.getElementById("exportMdBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
@@ -1579,6 +1584,35 @@ async function main(): Promise<void> {
       });
   };
 
+  importMdBtn.onclick = () => {
+    importMdFileInput.click();
+  };
+
+  /**
+   * Same shape as the docx/odt imports above: converts the picked .md to
+   * HTML (via `marked`, which passes any raw HTML embedded in the markdown
+   * source straight through unchanged — exactly what `serializeDocToMarkdown`
+   * relies on for its own rich-fidelity fallback constructs), then feeds
+   * that HTML through the same `parseHtmlToNodes` pipeline every other
+   * import path already uses.
+   */
+  importMdFileInput.onchange = () => {
+    const file = importMdFileInput.files?.[0];
+    importMdFileInput.value = "";
+    if (!file) return;
+    file
+      .text()
+      .then((text) => marked.parse(text))
+      .then((html) => {
+        const nodes = parseHtmlToNodes(html);
+        loadDocument(createStateFromNodes(nodes));
+        resultEl.textContent = `Imported ${file.name}.`;
+      })
+      .catch((err: unknown) => {
+        resultEl.textContent = `Couldn't import ${file.name}: ${err instanceof Error ? err.message : String(err)}`;
+      });
+  };
+
   uploadFontBtn.onclick = () => {
     uploadFontFileInput.click();
   };
@@ -1664,6 +1698,18 @@ async function main(): Promise<void> {
     a.click();
     URL.revokeObjectURL(url);
     resultEl.textContent = `Exported HTML (${html.length} bytes).`;
+  };
+
+  exportMdBtn.onclick = () => {
+    const markdown = serializeDocToMarkdown(editorState.doc);
+    const blob = new Blob([markdown], { type: "text/markdown" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poc-export.md";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Exported Markdown (${markdown.length} bytes).`;
   };
 
   diffBtn.onclick = async () => {

@@ -1553,3 +1553,103 @@ addition, not a one-off filter (SC5), a newly-typed misspelling is
 flagged dynamically, not just at initial load (SC6), PDF/canvas diff
 stays at its normal fuzz baseline with misspelled text present (SC7),
 and Escape/outside-click closes the popup with no side effects (SC8).
+
+## 17. Markdown import/export
+
+Added `markdown.ts` (export) plus an `Import MD`/`Export MD` button pair
+wired the same way as every other import/export path — `marked` converts
+the picked `.md` to HTML, fed through the exact same `parseHtmlToNodes`
+pipeline DOCX/ODT import already use; export walks the doc directly
+(mirroring `serializeDocToHtml`'s own shape) and downloads the result.
+
+**Fidelity choice, asked rather than assumed**: this schema supports
+formatting CommonMark has no native syntax for at all — underline, super/
+subscript, color, font family/size, small-caps/all-caps, paragraph
+alignment and indentation, tab stops, page breaks, and merged table
+cells. Two directions were on the table: drop all of it for clean,
+portable plain-text markdown, or fall back to raw embedded HTML for
+whatever markdown can't express (CommonMark passes inline/block HTML
+through untouched by design, so this is a legitimate, spec-compliant
+technique, not an abuse of the format). Asked the user directly; picked
+**rich fidelity via embedded HTML**, matching the lossy-but-best-effort
+stance DOCX/ODT import already take, just in the opposite direction.
+Concretely: `**bold**`/`*italic*`/`~~strike~~` use native syntax;
+underline/superscript/subscript/the aggregated font-size-color-family-
+caps span use raw *inline* HTML tags (`<u>`, `<sup>`, `<span
+style="...">`) mixed directly into an otherwise-markdown-syntax line —
+CommonMark recognizes a raw HTML tag appearing inline and keeps
+processing the REST of that line as ordinary markdown around it, so
+`**bold with <u>underline</u> inside**` still gets bold-parsed. A
+paragraph/heading with non-default alignment/indent/tab-stops has no
+per-run way to express that at all, so the whole block is emitted as a
+raw HTML *block* instead (`<p style="...">`/`<h#
+style="...">`, exactly `odtImport.ts`'s own `paragraphToHtml` shape) —
+which matters because a `<p>`/`<h1>`-`<h6>` tag STARTING a line is one of
+CommonMark's own HTML-block tag names, and content inside an HTML block
+is taken as literal HTML through to the next blank line, NOT reprocessed
+as markdown. That distinction (inline raw HTML vs. block-starting raw
+HTML) is why `renderMarkdownRun` (markdown-syntax-aware) and
+`renderTextNode` (pure HTML, re-exported from `clipboard.ts`) are two
+separate functions rather than one — mixing markdown syntax inside a
+raw HTML block would come through as literal, unrendered asterisks.
+
+**Tables are always a raw HTML `<table>`**, reusing `serializeTable`
+from `clipboard.ts` unchanged — never GFM's pipe-table syntax. This
+schema has no header-row concept at all (no `table_row` is ever marked
+as a header), and GFM's pipe syntax mandates exactly one header row
+followed by a delimiter row; forcing the first row into that role would
+misrepresent an ordinary data table as having header semantics it
+doesn't have, and pipe tables have no way to carry `colspan`/`rowspan`
+either. Reusing `serializeTable` directly (rather than a parallel
+implementation) means table export can't drift from HTML export's own.
+
+**Images round-trip via `data-width-pt`/`data-height-pt`**, the same
+"custom data attribute for something CSS/HTML has no vocabulary for"
+convention `data-tab-stops` already established for the ruler. Standard
+`width`/`height` px attributes are ALSO emitted (derived from the same
+pt values) so a foreign renderer — GitHub, a plain-text viewer's HTML
+passthrough — still displays a sensibly-sized image, not just this
+app's own reimport path. This needed genuinely new capability, not just
+reuse: `walkHtml` (`clipboard.ts`) previously dropped every `<img>` tag
+outright ("anything else... is dropped as a tag"), meaning DOCX/ODT
+import silently lost embedded images too — now fixed as a side effect,
+since the same `parseImageElement` path serves all three importers. Only
+a `data:` URI produces a real image node (an external `http(s)` src
+isn't something this app's renderer can paint per schema.ts's own "src
+is always a base64 data: URI, never a blob: or remote URL" invariant),
+so a plain web page's own "Copy" — which paste already had to handle —
+is unaffected; `naturalWidthPx`/`naturalHeightPx` are derived from the
+resolved point size rather than actually decoded (schema.ts already
+documents those two attrs as "not read by layout itself", kept only for
+a future resize feature), keeping `parseHtmlToSlice` fully synchronous,
+which the Ctrl+V paste path it's shared with requires.
+
+**A latent whitespace bug, generalized and fixed at its root this time**:
+`walkHtml` never filtered whitespace-only text nodes, but every existing
+HTML producer (mammoth, `odtImport.ts`, this app's own `serializeSliceToHtml`)
+concatenates block-level HTML with no separator, so the gap went
+unexercised until now — §10 above documents the SAME class of bug hit
+twice already (`convertOdtToHtml`'s own template literal, fixed at the
+*producer*, twice, once for the leading gap and once for the trailing
+one found later in §14). `marked`'s own HTML output is pretty-printed
+with real newlines between block tags, and without a fix, EVERY block
+boundary in an imported markdown doc would materialize as a spurious
+extra paragraph containing just `"\n"`. Fixed once at the *consumer*
+this time (`walkHtml` itself skips a text node whose content is entirely
+whitespace) rather than patching another producer — closes the gap for
+every current and future HTML source, not just this one. Verified via
+the project's usual revert-and-confirm-fail discipline: reverting the
+one-line filter reproduces exactly 2 extra spurious paragraphs in a
+3-node round-trip doc (MD8 asserts `content` has length 3, not 5).
+
+Permanent regression coverage: `markdown.spec.ts` MD1-MD9 — native
+syntax for headings/bold/italic/strike (MD1), raw inline HTML fallback
+for underline/color (MD2), raw HTML block fallback only for non-default
+paragraph alignment, plain text otherwise (MD3), nested list indentation
+(MD4), tables always raw HTML with colspan preserved (MD5), `---` for
+`horizontal_rule` (MD6), import produces real structure — heading/bold/
+list/table nodes, not just visible text, mirroring `import-docx.spec.ts`'s
+own ID1 pattern (MD7), a full export-then-reimport round trip preserving
+alignment/underline/image dimensions AND catching the whitespace
+regression above (MD8), and canvas/PDF rendering agreement on imported
+content, mirroring ID2 (MD9).
