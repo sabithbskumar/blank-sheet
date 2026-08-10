@@ -173,6 +173,36 @@ test("ODT4: Export ODT defines every list-style level up to a real nesting depth
   expect(Number(level2Match![1])).toBeGreaterThan(0);
 });
 
+test("ODT4b: an ordered_list with a non-default `order` round-trips through export and reimport (regression: numbering used to reset to 1)", async ({
+  page,
+}) => {
+  const doc = {
+    type: "doc",
+    content: [
+      {
+        type: "ordered_list",
+        attrs: { order: 3 },
+        content: [
+          { type: "list_item", content: [{ type: "paragraph", content: [{ type: "text", text: "Three" }] }] },
+          { type: "list_item", content: [{ type: "paragraph", content: [{ type: "text", text: "Four" }] }] },
+        ],
+      },
+    ],
+  };
+  await loadDebugState(page, doc, { type: "text", anchor: 0, head: 0 });
+  const { bytes, contentXml } = await downloadOdt(page);
+  // `text:start-value` belongs on the list's own FIRST item only — a second
+  // one on "Four" would double-apply the offset to LibreOffice's own
+  // continuing counter.
+  expect(contentXml).toMatch(/<text:list-item text:start-value="3">\s*<text:p>Three<\/text:p>/);
+  expect(contentXml).toMatch(/<text:list-item>\s*<text:p>Four<\/text:p>/);
+
+  await importOdtBytes(page, bytes);
+  const saved = await saveDoc(page);
+  const list = saved.doc.content.find((n) => n.type === "ordered_list");
+  expect(list?.attrs?.["order"]).toBe(3);
+});
+
 test("ODT5: Export ODT renders table colspan via number-columns-spanned and synthesizes covered-table-cell placeholders for a rowspan", async ({
   page,
 }) => {

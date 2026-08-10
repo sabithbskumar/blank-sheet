@@ -153,12 +153,19 @@ function serializeListItem(item: PMNode): string {
 }
 
 function serializeList(list: PMNode): string {
-  const tag = list.type === schema.nodes["ordered_list"] ? "ol" : "ul";
+  const ordered = list.type === schema.nodes["ordered_list"];
+  const tag = ordered ? "ol" : "ul";
+  // Omitted for the schema default (1) — same "omit for the default"
+  // convention alignStyleAttr/every other attr-emitting helper here follows.
+  // The standard HTML `start` attribute (what a browser's own "Copy" of an
+  // `<ol start="N">` produces too) — parseListElement below reads it back.
+  const order = list.attrs["order"] as number;
+  const startAttr = ordered && order !== 1 ? ` start="${order}"` : "";
   let items = "";
   list.forEach((item) => {
     items += serializeListItem(item);
   });
-  return `<${tag}>${items}</${tag}>`;
+  return `<${tag}${startAttr}>${items}</${tag}>`;
 }
 
 function serializeTableCell(cell: PMNode): string {
@@ -748,7 +755,13 @@ function parseListElement(listEl: Element): PMNode | null {
   const itemEls = Array.from(listEl.children).filter((c) => c.tagName === "LI");
   if (itemEls.length === 0) return null;
   const items = itemEls.map(parseListItemElement);
-  return listEl.tagName === "OL" ? schema.node("ordered_list", null, items) : schema.node("bullet_list", null, items);
+  if (listEl.tagName !== "OL") return schema.node("bullet_list", null, items);
+  // The standard HTML `<ol start="N">` attribute — what serializeList above
+  // emits, what a browser's own "Copy" of a custom-numbered list produces,
+  // and what odtImport.ts's own listToHtml emits from ODF's `text:start-value`.
+  const startRaw = Number(listEl.getAttribute("start"));
+  const order = Number.isFinite(startRaw) && startRaw >= 1 ? Math.floor(startRaw) : 1;
+  return schema.node("ordered_list", { order }, items);
 }
 
 function runsToTextNodes(runs: HtmlRun[]): PMNode[] {

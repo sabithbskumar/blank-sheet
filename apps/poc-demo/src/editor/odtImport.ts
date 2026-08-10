@@ -477,9 +477,17 @@ function listToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<
   const styleName = attr(el, TEXT_NS, "style-name");
   const ordered = styleName !== null && listStyles.get(styleName) === "ordered";
   const tag = ordered ? "ol" : "ul";
+  const itemEls = children(el, TEXT_NS, "list-item");
+  // `text:start-value` (what odtExport.ts's own writer emits — see its own
+  // comment) only ever appears on a list's own FIRST item — the standard
+  // HTML `<ol start="N">` attribute clipboard.ts's parseListElement already
+  // reads on the way in, matching how a hand-typed CommonMark ordered list
+  // uses its own first item's number the same way.
+  const startValueRaw = itemEls.length > 0 ? attr(itemEls[0]!, TEXT_NS, "start-value") : null;
+  const startAttr = ordered && startValueRaw ? ` start="${startValueRaw}"` : "";
   let items = "";
-  for (const item of children(el, TEXT_NS, "list-item")) items += listItemToHtml(item, styles, listStyles, images);
-  return `<${tag}>${items}</${tag}>`;
+  for (const item of itemEls) items += listItemToHtml(item, styles, listStyles, images);
+  return `<${tag}${startAttr}>${items}</${tag}>`;
 }
 
 function tableToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {

@@ -266,13 +266,15 @@ function pageBreakToOdt(state: OdtBuildState): string {
   return `<text:p text:style-name="${styleName}"/>`;
 }
 
-function listItemToOdt(state: OdtBuildState, item: PMNode): string {
+/** `startValue` (ODF's `text:start-value`) is only ever set on a list's OWN first item — every real ODF-writing tool's convention for "this list doesn't start counting at 1", and the only item position `resumeOrderedList` on the import side needs to look at. */
+function listItemToOdt(state: OdtBuildState, item: PMNode, startValue?: number): string {
   let inner = "";
   item.forEach((child) => {
     if (child.type === schema.nodes["paragraph"]) inner += paragraphToOdt(state, child);
     else if (child.type === schema.nodes["bullet_list"] || child.type === schema.nodes["ordered_list"]) inner += listToOdt(state, child);
   });
-  return `<text:list-item>${inner}</text:list-item>`;
+  const startAttr = startValue !== undefined ? ` text:start-value="${startValue}"` : "";
+  return `<text:list-item${startAttr}>${inner}</text:list-item>`;
 }
 
 function listToOdt(state: OdtBuildState, list: PMNode): string {
@@ -280,9 +282,15 @@ function listToOdt(state: OdtBuildState, list: PMNode): string {
   if (ordered) state.usedOrderedList = true;
   else state.usedBulletList = true;
   const styleName = ordered ? "L_number" : "L_bullet";
+  // Omitted for the schema default (1) — same "omit for the default"
+  // convention every other attr here follows, and lets a plain list-style
+  // starting at 1 stay untouched.
+  const order = ordered ? (list.attrs["order"] as number) : 1;
   let items = "";
+  let index = 0;
   list.forEach((item) => {
-    items += listItemToOdt(state, item);
+    items += listItemToOdt(state, item, index === 0 && order !== 1 ? order : undefined);
+    index++;
   });
   return `<text:list text:style-name="${styleName}">${items}</text:list>`;
 }
