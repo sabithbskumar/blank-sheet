@@ -1766,3 +1766,155 @@ above was round-tripped through actual LibreOffice (`soffice --headless
 confirm bold/underline/color/heading-alignment/nested-bullet-indent/
 page-break all render correctly to a real ODF consumer, not just this
 app's own lenient reader.
+
+**Addendum — `ordered_list`'s custom `order` (start number) round trip.**
+A follow-up bug report: an `ordered_list` starting at a custom number
+(e.g. from the "3. " markdown autoformat — see input.ts's
+`maybeAutoformatList`) reset to 1 on ODT export→reimport.
+`odtExport.ts` never wrote the number at all, and — a deeper gap — even
+the SHARED `clipboard.ts` HTML list parser/serializer that
+`odtImport.ts` funnels through didn't round-trip it either, meaning
+Export HTML and copy/paste of a custom-numbered list lost it too, not
+just ODT. Fixed at all three layers: `odtExport.ts`'s `listToOdt` writes
+ODF's `text:start-value` on a list's own first `text:list-item` when
+`order !== 1`; `odtImport.ts`'s `listToHtml` reads it back off that
+first item and re-expresses it as the standard HTML `<ol start="N">`;
+`clipboard.ts`'s `serializeList`/`parseListElement` now read/write that
+same `start` attribute. Verified against real LibreOffice rendering
+(not just this app's own reader) that a custom start value actually
+renders starting at the right number. Regression: `export-odt.spec.ts`
+ODT4b.
+
+## 19. DOCX export
+
+Added `docxExport.ts` (`serializeDocToDocx`) plus an `Export DOCX`
+button, mirroring `odtExport.ts`'s "walk the doc once, hand-roll the
+XML, zip it with `JSZip`" shape. The two formats differ in exactly the
+two places OOXML's document model is structurally different from ODF's:
+
+**No style-registry needed for run/paragraph formatting.** ODF's
+`text:span`/paragraph automatic styles are named, indirect, and have to
+be deduped in a registry (`odtExport.ts`'s `getTextStyleName`/
+`getParagraphStyleName`); OOXML allows fully local `w:rPr`/`w:pPr` on
+every single run/paragraph, so `runPropsXml`/`paragraphPrXml` just
+inline the XML directly, no registry at all. `w:rPr`'s children DO have
+a required schema order though (rFonts, b, i, caps, smallCaps, strike,
+color, sz, u, vertAlign) — `runPropsXml` builds them in exactly that
+order, verified via `export-docx.spec.ts`'s DX2 asserting the emitted
+order matches a sorted-by-position check, not just presence.
+
+**List nesting flattens to `w:ilvl`, not nested elements.** ODF/HTML
+express a nested list as its own element wrapped inside the parent's
+`text:list-item`/`<li>`; OOXML has no such nesting at all — EVERY item
+of an entire multi-level list, at any depth, is a flat sibling `<w:p>`
+in the body, distinguished only by `w:ilvl` on a shared `w:numId`. That
+numId's own `w:abstractNum` fixes ONE format per level, globally, for
+the whole list tree — `listToDocx` walks the doc's nested
+`bullet_list`/`ordered_list` structure once to `collectLevelInfo` (which
+type, and which `order`, is used at each depth — first occurrence wins
+if a depth is genuinely mixed, a shape unreachable via this app's own
+Tab/Shift+Tab nesting), builds one fresh `w:abstractNum`+`w:num` pair
+per TOP-LEVEL list (never shared, unlike ODF's reusable L_bullet/
+L_number), then a separate `flattenListItems` walk emits the actual flat
+`<w:p>` sequence. A custom `order` (see §18's addendum for the identical
+ODF feature) becomes `w:start` directly on that dedicated abstractNum's
+own level definition — no separate numbering-instance override needed,
+since the abstractNum is already exclusive to this one list.
+
+**Headings need a named `Heading1`-`Heading6` style, unlike ODF.**
+`<text:h>` is ODF's own distinct element — every ODF-consuming app
+(confirmed: real LibreOffice) applies built-in bold/size formatting to
+it automatically even with no explicit style reference. OOXML has no
+such distinct element at all; a "heading" is just a `<w:p>` that
+conventionally references a named paragraph style. Without one, a
+reader has nothing telling it to render the text any differently from
+body text. `word/styles.xml` explicitly defines `Heading1`-`Heading6`
+(`w:styleId` and `w:name` matching Word's own real built-in IDs/names,
+so this doesn't rely on a foreign reader's own defaults either) with
+`w:b` and a size taken directly from doc-core's own exported
+`HEADING_FONT_SIZES` — the single source of truth for what this app
+itself actually renders a heading at, so the exported visual weight
+can't silently drift from what the canvas/PDF show.
+
+**Tables reuse `computeTableGrid`** (this app's own TableMap-equivalent,
+already shared by `moveVertical`/column-resize/`odtExport.ts`'s own
+table walk) to reconstruct which grid positions a `rowspan` covers.
+OOXML's placeholder for a covered position is
+`<w:tc><w:tcPr><w:vMerge/></w:tcPr><w:p/></w:tc>` — `w:vMerge` with no
+`w:val` defaults to "continue" a merge started by an earlier row's
+`w:val="restart"`; Word requires at least one block inside every
+`w:tc`, so the empty `<w:p/>` isn't optional the way ODF's bare
+`<table:covered-table-cell/>` is. `colspan` needs no placeholder in
+either format — `w:gridSpan`/`table:number-columns-spanned` both claim
+those columns directly on the real cell. Borders (`w:tblBorders`, gray
+`#999999`, matching layout.ts's own `TABLE_BORDER_COLOR`) are explicit,
+since a bare `<w:tbl>` with no border properties renders borderless in
+Word by default — this app's own canvas/PDF rendering always shows
+table borders (`layout.ts`'s `TABLE_BORDER_PT`/`TABLE_BORDER_COLOR`), so
+omitting them would be a real visual regression versus what the app
+itself displays.
+
+**A real bug, found via a genuinely useful design accident**: a
+`w:tblBorders` edge (`w:top`/`w:left`/.../`w:insideV`) takes `sz`/
+`space`/`color` as its OWN flat attributes
+(`<w:top w:val="single" w:sz="6" w:space="0" w:color="999999"/>`) — NOT
+nested child elements the way ODF's `fo:border-bottom` shorthand-string
+convention might suggest by analogy. The first draft wrote
+`<w:top w:val="single" ${borderEdge}/>` with `borderEdge` itself being
+`<w:sz.../><w:space.../><w:color.../>` — malformed XML
+(`<w:top w:val="single" <w:sz .../>`, missing a `>` to close `w:top`
+before the next tag starts). This app's own `parseHtmlToSlice`/DOMParser
+pipeline never exercises `word/document.xml` directly (docx import goes
+through `mammoth`, which reads the raw XML with its own strict parser)
+so nothing in this app's own rendering would ever have caught it — it
+was caught by driving the file through mammoth's real (strict) XML
+parser via the actual `#importDocxBtn` picker, which threw
+`[xmldom error] element parse error: Error: invalid attribute:<w:sz`.
+Confirmed as a genuine regression test (not just an incidental catch):
+reverting the fix and rerunning DX7 (the real-file-picker round-trip
+test) reproduces that exact same parse error and DX7 times out waiting
+for "Imported"; every other DX test still passes, since only DX7 drives
+the XML through an actual strict parser rather than regex-matching
+fragments of it.
+
+**`mammoth`'s own lossy-by-design HTML conversion limits what round-
+trips back through this app's own DOCX import** — same "one-way and
+lossy" characterization docx import already carries (§10). Confirmed
+empirically (not assumed) via a real export→reimport: heading/paragraph
+alignment, run color, an ordered list's custom start number, and an
+image's exact width/height ALL still get lost on reimport, even though
+the exported XML correctly carries all of them (confirmed separately by
+inspecting the raw XML and by rendering through real LibreOffice) —
+mammoth's own semantic-HTML-focused conversion simply doesn't expose or
+map those particular OOXML properties, the same reason `DOCX_STYLE_MAP`
+already had to exist at all for caps. Two of the four turned out to be
+fixable the same way: mammoth's documented "direct formatting" selector
+syntax (already used for `all-caps`/`small-caps`) also covers
+`u => u`/`strike => s` — added to `DOCX_STYLE_MAP` in `main.ts`, fixing
+underline/strike loss on reimport for free. Alignment/color/custom-
+start/image-dimensions have no equivalent mammoth hook and are accepted,
+documented, pre-existing import limitations — not a defect in the
+exported file itself (LibreOffice renders all of them correctly; only
+this app's own mammoth-based reimport can't see them).
+
+Permanent regression coverage: `export-docx.spec.ts` DX1-DX8 — the
+downloaded file is a valid OOXML zip with the required package parts
+(DX1), every mark folds into one run's `w:rPr` in schema-required child
+order (DX2), a heading references its named `HeadingN` style rather than
+direct formatting (DX3), nested lists flatten to `w:ilvl` on a shared
+`numId` with a custom `order` applied via `w:start` (DX4), table
+`colspan`/`rowspan` via `gridSpan`/`vMerge` restart-and-continue
+placeholders (DX5), `horizontal_rule`/`page_break` shapes (DX6), a full
+export-then-reimport round trip through the real `#importDocxBtn` file
+picker preserving what mammoth actually can (heading level, bold/
+italic/underline/strike, nested list depth, table structure) — the test
+that caught the border-attribute bug above (DX7), and canvas/PDF
+rendering agreement on DOCX-imported content, mirroring ODT8/MD9 (DX8).
+Additionally spot-checked outside the permanent suite: a real doc
+exercising every feature (rich-formatted heading/paragraph, a
+custom-start nested list, a colspan+rowspan table, hr, a page break, an
+image) was round-tripped through actual LibreOffice
+(`soffice --headless --convert-to pdf`, rendered to PNG via `pdftoppm`)
+to visually confirm every one of them — including the page break
+actually producing a second page and the rowspan cell actually
+merging — renders correctly to a real OOXML consumer.

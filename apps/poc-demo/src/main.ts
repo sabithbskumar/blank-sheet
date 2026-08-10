@@ -87,6 +87,7 @@ import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDoc
 import { convertOdtToHtml } from "./editor/odtImport.js";
 import { serializeDocToMarkdown } from "./editor/markdown.js";
 import { serializeDocToOdt } from "./editor/odtExport.js";
+import { serializeDocToDocx } from "./editor/docxExport.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -111,6 +112,7 @@ const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const exportMdBtn = document.getElementById("exportMdBtn") as HTMLButtonElement;
 const exportOdtBtn = document.getElementById("exportOdtBtn") as HTMLButtonElement;
+const exportDocxBtn = document.getElementById("exportDocxBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
@@ -1530,7 +1532,15 @@ async function main(): Promise<void> {
    * font-variant:small-caps / text-transform:uppercase — matching what
    * odtImport.ts emits for the same ODF properties too.
    */
-  const DOCX_STYLE_MAP = ["small-caps => span[style='font-variant:small-caps']", "all-caps => span[style='text-transform:uppercase']"];
+  const DOCX_STYLE_MAP = [
+    "small-caps => span[style='font-variant:small-caps']",
+    "all-caps => span[style='text-transform:uppercase']",
+    // mammoth drops underline/strike direct formatting by default too (same
+    // reason it drops caps) — its own documented "direct formatting"
+    // selector syntax covers both, same mechanism as the caps rules above.
+    "u => u",
+    "strike => s",
+  ];
 
   /**
    * Converts the picked .docx to HTML via mammoth (style/list/table-aware,
@@ -1724,6 +1734,18 @@ async function main(): Promise<void> {
     a.click();
     URL.revokeObjectURL(url);
     resultEl.textContent = `Exported ODT (${bytes.byteLength} bytes).`;
+  };
+
+  exportDocxBtn.onclick = async () => {
+    const bytes = await serializeDocToDocx(editorState.doc);
+    const blob = new Blob([bytes], { type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poc-export.docx";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Exported DOCX (${bytes.byteLength} bytes).`;
   };
 
   diffBtn.onclick = async () => {
