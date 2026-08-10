@@ -86,6 +86,7 @@ import { getCssPxPerPt, getOnScreenPxPerPt, setZoom } from "./editor/zoom.js";
 import { parseHtmlToNodes, parseHtmlToSlice, parsePlainTextToSlice, serializeDocToHtml } from "./editor/clipboard.js";
 import { convertOdtToHtml } from "./editor/odtImport.js";
 import { serializeDocToMarkdown } from "./editor/markdown.js";
+import { serializeDocToOdt } from "./editor/odtExport.js";
 import { findColumnResizeTarget, hitTestPoint } from "./editor/hitTest.js";
 import { recorder } from "./editor/recorder.js";
 import { CancelledError } from "./async.js";
@@ -109,6 +110,7 @@ const uploadFontFileInput = document.getElementById("uploadFontFileInput") as HT
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
 const exportHtmlBtn = document.getElementById("exportHtmlBtn") as HTMLButtonElement;
 const exportMdBtn = document.getElementById("exportMdBtn") as HTMLButtonElement;
+const exportOdtBtn = document.getElementById("exportOdtBtn") as HTMLButtonElement;
 const diffBtn = document.getElementById("diffBtn") as HTMLButtonElement;
 const cancelBtn = document.getElementById("cancelBtn") as HTMLButtonElement;
 const stressTestBtn = document.getElementById("stressTestBtn") as HTMLButtonElement;
@@ -1710,6 +1712,18 @@ async function main(): Promise<void> {
     a.click();
     URL.revokeObjectURL(url);
     resultEl.textContent = `Exported Markdown (${markdown.length} bytes).`;
+  };
+
+  exportOdtBtn.onclick = async () => {
+    const bytes = await serializeDocToOdt(editorState.doc);
+    const blob = new Blob([bytes], { type: "application/vnd.oasis.opendocument.text" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "poc-export.odt";
+    a.click();
+    URL.revokeObjectURL(url);
+    resultEl.textContent = `Exported ODT (${bytes.byteLength} bytes).`;
   };
 
   diffBtn.onclick = async () => {

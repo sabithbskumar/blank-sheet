@@ -98,8 +98,12 @@ test("FF4: copied HTML carries a real, human-readable font-family (not the inter
   await waitForIdle(page);
 
   const copy = await dispatchClipboard(page, "copy");
+  // Single-quoted, not double: the whole style string is embedded inside an
+  // already double-quoted `style="..."` HTML attribute (buildInlineStyleAttr
+  // in clipboard.ts) — a double-quoted value here would prematurely
+  // terminate that attribute and corrupt the tag.
   expect(copy["text/html"], "clipboard HTML carries a real, human-readable font-family, not the internal id").toContain(
-    `font-family:"${secondFamilyLabel}"`,
+    `font-family:'${secondFamilyLabel}'`,
   );
 
   // Paste an EXTERNAL-style HTML span naming that same real family (the shape a plain webpage's "Copy" would produce) into a fresh spot.

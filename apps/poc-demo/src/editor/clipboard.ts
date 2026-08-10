@@ -39,10 +39,16 @@ export function buildInlineStyleAttr(node: PMNode): string {
   // Written as the real, human-readable family name (not the mark's own
   // FontOption id) so pasting into another app carries a font-family an
   // ordinary browser can actually use — parseFontFamilyId reverses this by
-  // matching the name back against FONT_OPTIONS on the way in.
+  // matching the name back against FONT_OPTIONS on the way in. Single-quoted
+  // (not double): the whole thing is later embedded inside an already
+  // double-quoted `style="..."` HTML attribute (see renderTextNode below) —
+  // a double-quoted value here would prematurely terminate that attribute
+  // at the family name's own opening quote, corrupting the tag. Found via
+  // odtExport.ts/odtImport.ts's own font-family round trip test, which was
+  // the first thing to actually exercise this path.
   if (fontFamilyMark) {
     const option = FONT_OPTIONS.find((o) => o.id === fontFamilyMark.attrs["family"]);
-    if (option) styleParts.push(`font-family:"${option.family}"`);
+    if (option) styleParts.push(`font-family:'${option.family}'`);
   }
   return styleParts.join(";");
 }

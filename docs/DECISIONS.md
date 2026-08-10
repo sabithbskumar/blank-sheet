@@ -1653,3 +1653,116 @@ own ID1 pattern (MD7), a full export-then-reimport round trip preserving
 alignment/underline/image dimensions AND catching the whitespace
 regression above (MD8), and canvas/PDF rendering agreement on imported
 content, mirroring ID2 (MD9).
+
+## 18. ODT export
+
+Added `odtExport.ts` (`serializeDocToOdt`) plus an `Export ODT` button.
+Unlike markdown, ODF has a native representation for everything this
+schema carries — bold/italic/underline/strike/super/subscript, color,
+font size/family, small-caps/all-caps, paragraph alignment/indent/tab
+stops, headings, nested lists, tables with `colspan`/`rowspan`, images,
+horizontal rules, and page breaks — so there's no HTML-fallback
+compromise to make here the way markdown export needed. The output is a
+real `.odt` (a zip built with `JSZip`, the same library `odtImport.ts`
+already reads with): a `mimetype` entry stored uncompressed and written
+first (per the ODF spec, so format-sniffing tools can read it without
+inflating anything), `META-INF/manifest.xml`, `content.xml`,
+`styles.xml` (a minimal `office:document-styles` carrying the doc's own
+page size/orientation/margin from `pageSettings.ts`, so the exported
+file's page geometry matches what this app actually shows), `meta.xml`,
+and one `Pictures/imageN.png`/`.jpg` per embedded image.
+
+**Flat text-properties, not nested tags**: ODF has no equivalent of
+`<strong><em>...` — every run's full mark set (bold, italic, underline,
+strike, super/subscript, size, color, family, caps) collapses into ONE
+`style:text-properties` element, referenced by a single `<text:span
+text:style-name="Tn">`. `getTextStyleName` reads every mark directly
+(rather than reusing `clipboard.ts`'s tag-wrapping `renderTextNode`) and
+dedupes on the combined tuple, same "reuse an identical style" instinct
+`markdown.ts`'s run renderer already has, just applied to ODF's
+flat-style model instead of nested HTML tags.
+
+**Tables reconstruct ODF's covered-cell placeholders from
+`computeTableGrid`**: this schema's `table_row` (like plain HTML) has no
+placeholder for a grid position covered by an earlier row's `rowspan` —
+`computeTableGrid` (`tableUtil.ts`, the same TableMap-style structure
+`moveVertical`/column-resize already rely on) is what reconstructs which
+positions those are. ODF, unlike HTML, actually requires an explicit
+`<table:covered-table-cell/>` for each one, or a real consumer's column
+count goes out of sync. `tableToOdt` walks the grid column-by-column per
+row, emitting a real `<table:table-cell>` (with
+`table:number-columns-spanned`/`-rows-spanned`) wherever a placement
+starts, and a `<table:covered-table-cell/>` everywhere else.
+
+**A confirmed, non-obvious ODF rendering bug, found via real LibreOffice
+output, not just this app's own reader**: a nested list rendered as a
+plain "1." fallback numbering in LibreOffice — even a bullet nested
+under a bullet — until every `text:list-style` referenced by ANY nested
+list defined an entry for every nesting depth actually used, not just
+`text:level="1"`. A brand-new `<text:list>` starting inside a
+`text:list-item` does NOT reset which level of its referenced
+list-style gets looked up; the DOCUMENT's nesting depth picks the level,
+regardless of how many separate `<text:list>` elements are involved.
+Confirmed by hand-editing a real exported `.odt`'s `content.xml` and
+round-tripping it through `soffice --headless --convert-to pdf`
+(rendering to actual pixels, not trusting a text-only conversion) both
+before and after adding a `text:level="2"` entry. A second, separate
+fix was needed even after that: nesting depth also needs increasing
+`text:space-before` per level, or every depth renders flush against the
+same left margin. `bulletListStyleXml`/`numberListStyleXml` pre-define
+`MAX_LIST_LEVEL` (10) levels for exactly this reason — not simply
+"reuse the same style name for dedup" the way `getParagraphStyleName`/
+`getTextStyleName` dedup elsewhere, but a required workaround for how a
+real ODF consumer resolves nesting depth.
+
+**A latent quote-escaping bug in `clipboard.ts`, found via this
+feature's own round-trip test**: `buildInlineStyleAttr` (shared by HTML
+export and `markdown.ts`'s own run renderer) wrote a run's font-family
+as `font-family:"Family Name"` — double-quoted — then wrapped the whole
+style string in an ALSO double-quoted `style="..."` HTML attribute. The
+family name's own opening quote prematurely terminates the `style`
+attribute, corrupting the tag; nothing before this session ever
+exercised a font-family round trip through HTML/clipboard/markdown to
+notice. `odtImport.ts`'s own new `wrapRun` font-family branch (added for
+this feature, to let export→reimport preserve `fontFamily` via ODF's
+native `style:font-name`) was written copying that exact same buggy
+pattern before the bug was caught. Fixed in both places by single-
+quoting the CSS value instead (`parseFontFamilyId`'s existing quote-
+stripping regex already handled both quote styles on the read side, so
+no read-side change was needed). Verified via the usual revert-and-
+confirm-fail discipline: reverting `odtImport.ts`'s fix alone (leaving
+`clipboard.ts`'s fixed) reproduces ODT7's exact failure — the
+`fontFamily` mark silently missing after a real export→reimport round
+trip through the `#importOdtBtn` file picker, not just a unit-level
+string check.
+
+**Scope cut, matching `odtImport.ts`'s own existing coverage**:
+`horizontal_rule` exports as a paragraph with a bottom border
+(`fo:border-bottom`), and `page_break` as an empty paragraph with
+`fo:break-before="page"` (confirmed via a real `soffice --headless
+--convert-to pdf` render that this actually forces a second page) — but
+neither round-trips back through `odtImport.ts` as its own node type on
+reimport, same pre-existing gap DOCX/ODT import already has for these
+two node types (nothing here regresses it, and nothing here was asked
+to fix it either).
+
+Permanent regression coverage: `export-odt.spec.ts` ODT1-ODT8 — the
+downloaded file is a real ODF zip with `mimetype` stored uncompressed
+first (ODT1), every mark folds into one merged `text:span`/style rather
+than nested tags (ODT2), heading level via `text:outline-level` and
+alignment via `fo:text-align` (ODT3), the list-level/indent regression
+above (ODT4), table `colspan` via `number-columns-spanned` plus a
+correctly-placed `covered-table-cell` for a `rowspan` (ODT5),
+`horizontal_rule`/`page_break` shapes (ODT6), a full export-then-
+reimport round trip through the real `#importOdtBtn` file picker
+preserving heading level/alignment, bold/underline/color/`fontFamily`,
+nested list depth, table structure, and image dimensions — the test
+that caught the quote-escaping bug above (ODT7), and canvas/PDF
+rendering agreement on ODT-imported content, mirroring MD9/ID2 (ODT8).
+Additionally spot-checked outside the permanent suite (not something
+Playwright/jsdom can assert on): a real doc exercising every one of the
+above was round-tripped through actual LibreOffice (`soffice --headless
+--convert-to pdf`, then rendered to PNG via `pdftoppm`) to visually
+confirm bold/underline/color/heading-alignment/nested-bullet-indent/
+page-break all render correctly to a real ODF consumer, not just this
+app's own lenient reader.

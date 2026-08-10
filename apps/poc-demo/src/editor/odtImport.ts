@@ -5,6 +5,9 @@ const STYLE_NS = "urn:oasis:names:tc:opendocument:xmlns:style:1.0";
 const TEXT_NS = "urn:oasis:names:tc:opendocument:xmlns:text:1.0";
 const TABLE_NS = "urn:oasis:names:tc:opendocument:xmlns:table:1.0";
 const FO_NS = "urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0";
+const DRAW_NS = "urn:oasis:names:tc:opendocument:xmlns:drawing:1.0";
+const XLINK_NS = "http://www.w3.org/1999/xlink";
+const SVG_NS = "urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0";
 
 type ScriptValue = "normal" | "super" | "sub";
 type TextAlign = "left" | "center" | "right" | "justify";
@@ -19,6 +22,7 @@ interface TextProps {
   script: ScriptValue;
   fontSizePt: number | null;
   color: string | null;
+  fontFamily: string | null;
   caps: CapsValue;
 }
 
@@ -30,6 +34,7 @@ const EMPTY_PROPS: TextProps = {
   script: "normal",
   fontSizePt: null,
   color: null,
+  fontFamily: null,
   caps: "normal",
 };
 
@@ -90,6 +95,13 @@ function parseTextProps(styleEl: Element): Partial<TextProps> {
   }
   const color = attr(tp, FO_NS, "color");
   if (color && /^#[0-9a-fA-F]{6}$/.test(color)) props.color = color.toLowerCase();
+  // `style:font-name` is a reference into `office:font-face-decls`, but
+  // odtExport.ts (this app's own writer) always uses the real family name
+  // as the reference id itself, so it can be read back directly here with
+  // no font-face-decls lookup needed — same "trust our own prior output"
+  // convention parseTabStopsAttr/colspan/rowspan already follow elsewhere.
+  const fontName = attr(tp, STYLE_NS, "font-name");
+  if (fontName) props.fontFamily = fontName;
   // Confirmed via a real LibreOffice-generated .odt: ODF uses these exact
   // property names/values (fo:text-transform="uppercase",
   // fo:font-variant="small-caps") — same CSS property names odtImport.ts's
@@ -342,6 +354,9 @@ function wrapRun(text: string, props: TextProps): string {
   const styleParts: string[] = [];
   if (props.fontSizePt !== null) styleParts.push(`font-size:${props.fontSizePt}pt`);
   if (props.color !== null) styleParts.push(`color:${props.color}`);
+  // Single-quoted — see clipboard.ts's buildInlineStyleAttr for why a
+  // double-quoted value here would corrupt the enclosing style="..." attribute.
+  if (props.fontFamily !== null) styleParts.push(`font-family:'${props.fontFamily}'`);
   if (props.caps === "all") styleParts.push("text-transform:uppercase");
   if (props.caps === "small") styleParts.push("font-variant:small-caps");
   if (styleParts.length > 0) out = `<span style="${styleParts.join(";")}">${out}</span>`;
@@ -402,30 +417,72 @@ function paragraphToHtml(el: Element, styles: Map<string, StyleDef>): string {
     : `<p${styleAttr}${tabStopsAttr}>${inner}</p>`;
 }
 
-function blockChildToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
-  if (el.localName === "p" || el.localName === "h") return paragraphToHtml(el, styles);
-  if (el.localName === "list") return listToHtml(el, styles, listStyles);
-  if (el.localName === "table") return tableToHtml(el, styles, listStyles);
-  if (el.namespaceURI === TEXT_NS && el.localName === "section") return bodyToHtml(el, styles, listStyles);
+/**
+ * A `text:p` whose ENTIRE content is a single `draw:frame`/`draw:image`
+ * (exactly what `odtExport.ts`'s own `imageToOdt` produces for every image,
+ * and also what real ODF-writing tools commonly do for a standalone image)
+ * is treated as an image block rather than a paragraph — `getElementsByTagNameNS`
+ * finds a nested frame regardless of depth, but a paragraph genuinely mixing
+ * real text with an inline image (rare, and not something this app's own
+ * writer ever produces) falls through to the ordinary text path below and
+ * loses the image, same "degrade, don't crash" stance the rest of this file
+ * takes for shapes it doesn't specifically model.
+ */
+function findSoleImageElement(el: Element): Element | null {
+  const imageEls = Array.from(el.getElementsByTagNameNS(DRAW_NS, "image"));
+  return imageEls.length === 1 ? imageEls[0]! : null;
+}
+
+/**
+ * `data-width-pt`/`data-height-pt` — the exact convention clipboard.ts's
+ * `parseImageElement` already prefers on the way in (see its own comment),
+ * populated here from ODF's native `svg:width`/`svg:height` on the
+ * enclosing `draw:frame` rather than a round trip through CSS px.
+ */
+function imageElementToHtml(imageEl: Element, images: Map<string, string>): string | null {
+  const href = attr(imageEl, XLINK_NS, "href");
+  if (!href) return null;
+  const dataUri = images.get(href);
+  if (!dataUri) return null;
+  const frameEl = imageEl.parentElement;
+  const widthPt = frameEl ? parseLengthPt(attr(frameEl, SVG_NS, "width")) : null;
+  const heightPt = frameEl ? parseLengthPt(attr(frameEl, SVG_NS, "height")) : null;
+  const dims = widthPt !== null && heightPt !== null ? ` data-width-pt="${widthPt}" data-height-pt="${heightPt}"` : "";
+  return `<img src="${dataUri}"${dims}>`;
+}
+
+function blockChildToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {
+  if (el.localName === "p") {
+    const imageEl = findSoleImageElement(el);
+    if (imageEl) {
+      const html = imageElementToHtml(imageEl, images);
+      if (html) return html;
+    }
+    return paragraphToHtml(el, styles);
+  }
+  if (el.localName === "h") return paragraphToHtml(el, styles);
+  if (el.localName === "list") return listToHtml(el, styles, listStyles, images);
+  if (el.localName === "table") return tableToHtml(el, styles, listStyles, images);
+  if (el.namespaceURI === TEXT_NS && el.localName === "section") return bodyToHtml(el, styles, listStyles, images);
   return "";
 }
 
-function listItemToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
+function listItemToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {
   let inner = "";
-  for (const child of Array.from(el.children)) inner += blockChildToHtml(child, styles, listStyles);
+  for (const child of Array.from(el.children)) inner += blockChildToHtml(child, styles, listStyles, images);
   return `<li>${inner}</li>`;
 }
 
-function listToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
+function listToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {
   const styleName = attr(el, TEXT_NS, "style-name");
   const ordered = styleName !== null && listStyles.get(styleName) === "ordered";
   const tag = ordered ? "ol" : "ul";
   let items = "";
-  for (const item of children(el, TEXT_NS, "list-item")) items += listItemToHtml(item, styles, listStyles);
+  for (const item of children(el, TEXT_NS, "list-item")) items += listItemToHtml(item, styles, listStyles, images);
   return `<${tag}>${items}</${tag}>`;
 }
 
-function tableToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
+function tableToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {
   let rows = "";
   for (const row of children(el, TABLE_NS, "table-row")) {
     let cells = "";
@@ -433,7 +490,7 @@ function tableToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map
       const colspan = Math.max(1, Number(attr(cell, TABLE_NS, "number-columns-spanned") ?? "1") || 1);
       const rowspan = Math.max(1, Number(attr(cell, TABLE_NS, "number-rows-spanned") ?? "1") || 1);
       let inner = "";
-      for (const child of Array.from(cell.children)) inner += blockChildToHtml(child, styles, listStyles);
+      for (const child of Array.from(cell.children)) inner += blockChildToHtml(child, styles, listStyles, images);
       const spanAttrs = `${colspan > 1 ? ` colspan="${colspan}"` : ""}${rowspan > 1 ? ` rowspan="${rowspan}"` : ""}`;
       cells += `<td${spanAttrs}>${inner}</td>`;
     }
@@ -445,13 +502,41 @@ function tableToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map
   return `<table>${rows}</table>`;
 }
 
-function bodyToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">): string {
+function bodyToHtml(el: Element, styles: Map<string, StyleDef>, listStyles: Map<string, "ordered" | "bullet">, images: Map<string, string>): string {
   let html = "";
   for (const child of Array.from(el.children)) {
     if (child.namespaceURI !== TEXT_NS && child.namespaceURI !== TABLE_NS) continue;
-    html += blockChildToHtml(child, styles, listStyles);
+    html += blockChildToHtml(child, styles, listStyles, images);
   }
   return html;
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = { png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg" };
+
+/**
+ * Pre-resolves every `draw:image`'s zip-relative `xlink:href` to a base64
+ * `data:` URI BEFORE the (synchronous) HTML walk below runs — `bodyToHtml`'s
+ * whole call tree stays synchronous this way (it's shared with the
+ * synchronous paste path via `parseHtmlToSlice` elsewhere), rather than
+ * threading async/Promise.all through every one of blockChildToHtml's five
+ * mutually-recursive functions just for this one leaf case.
+ */
+async function resolveImageAssets(doc: Document, zip: JSZip): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const imageEls = Array.from(doc.getElementsByTagNameNS(DRAW_NS, "image"));
+  await Promise.all(
+    imageEls.map(async (el) => {
+      const href = attr(el, XLINK_NS, "href");
+      if (!href || map.has(href)) return;
+      const entry = zip.file(href);
+      if (!entry) return;
+      const base64 = await entry.async("base64");
+      const ext = href.split(".").pop()?.toLowerCase() ?? "";
+      const mimeType = IMAGE_MIME_BY_EXT[ext] ?? "image/png";
+      map.set(href, `data:${mimeType};base64,${base64}`);
+    }),
+  );
+  return map;
 }
 
 /**
@@ -486,6 +571,8 @@ export async function convertOdtToHtml(arrayBuffer: ArrayBuffer): Promise<string
   const bodyText = contentDoc.getElementsByTagNameNS(OFFICE_NS, "text")[0];
   if (!bodyText) throw new Error("Not a valid .odt file (missing office:text body)");
 
+  const images = await resolveImageAssets(contentDoc, zip);
+
   // No whitespace directly around the interpolated body, AND none after
   // </body> either: walkHtml (unlike a browser's own layout engine) visits
   // every child node including whitespace-only text, and per the HTML5
@@ -498,5 +585,5 @@ export async function convertOdtToHtml(arrayBuffer: ArrayBuffer): Promise<string
   // genuine extra trailing text-node child of body with content "\n\n" —
   // which showed up as a real, visible tofu-box-rendering paragraph at the
   // end of an imported document.
-  return `<!DOCTYPE html><html><body>${bodyToHtml(bodyText, styles, listStyles)}</body></html>`;
+  return `<!DOCTYPE html><html><body>${bodyToHtml(bodyText, styles, listStyles, images)}</body></html>`;
 }
