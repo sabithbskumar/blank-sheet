@@ -331,7 +331,7 @@ export function setupInput(
     }
     const text = $from.parent.textContent;
     const bulletMatch = /^[-*]\s$/.test(text);
-    const orderedMatch = /^\d+\.\s$/.test(text);
+    const orderedMatch = /^(\d+)\.\s$/.exec(text);
     if (!bulletMatch && !orderedMatch) return;
 
     const paraStart = $from.start();
@@ -339,7 +339,12 @@ export function setupInput(
     const $mapped = tr.doc.resolve(tr.mapping.map(paraStart));
     const range = $mapped.blockRange($mapped);
     const listType = bulletMatch ? schema.nodes["bullet_list"]! : schema.nodes["ordered_list"]!;
-    if (range && wrapRangeInList(tr, range, listType)) dispatch(tr.scrollIntoView());
+    // Starts the list's own numbering at whatever number was typed (e.g.
+    // "3. " -> order:3) rather than always defaulting to 1 — layout.ts's
+    // own list-numbering counter already reads `order` as its starting
+    // value, so this was purely a gap in the trigger, not the renderer.
+    const attrs = orderedMatch ? { order: Number(orderedMatch[1]) } : null;
+    if (range && wrapRangeInList(tr, range, listType, attrs)) dispatch(tr.scrollIntoView());
   }
 
   /**

@@ -131,6 +131,17 @@ test("L4: markdown autoformat '1. ' creates a numbered item", async ({ page }) =
   expect(text, "trigger text consumed, no literal '1. AUTONUMBER' leftover").not.toContain("1. AUTONUMBER");
 });
 
+test("L4b: markdown autoformat '3. ' starts the list's numbering at 3, not 1 (regression)", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("3. AUTONUMBER");
+  await waitForIdle(page);
+  await expect(page.locator("#orderedListBtn")).toHaveClass(/active/);
+  const text = await getPdfText(page);
+  expect(text).toContain("3.");
+  expect(text).not.toContain("1.");
+  expect(text).toContain("AUTONUMBER");
+});
+
 test("L5: single Ctrl+Z fully undoes the autoformat itself (one atomic action)", async ({ page }) => {
   // Typing "- " alone (the trigger only, nothing after) isolates the
   // autoformat's own delete+wrap transaction so a single Ctrl+Z tests its
