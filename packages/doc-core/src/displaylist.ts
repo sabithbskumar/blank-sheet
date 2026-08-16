@@ -52,7 +52,37 @@ export interface PositionedGlyph {
    * glyph.
    */
   isTab?: boolean;
+  /**
+   * The exact source Unicode text this glyph paints, for building an
+   * accurate PDF ToUnicode CMap (the mapping a PDF reader uses to turn
+   * copied/selected glyph ids back into text). Set on the FIRST glyph of
+   * each shaped cluster to that cluster's full source substring, and to
+   * `CLUSTER_CONTINUATION_TEXT` on every subsequent glyph of a multi-glyph
+   * cluster (e.g. a Malayalam consonant + reordering vowel sign, or any
+   * ligature) — so a reader's copy of the whole cluster produces the
+   * source text exactly once, not once per glyph. Left undefined only for
+   * glyphs with no source text of their own to report (there are none as
+   * of writing; kept optional so a renderer can still degrade gracefully
+   * rather than require it). Renderers other than PDF export currently
+   * ignore this.
+   */
+  text?: string;
 }
+
+/**
+ * Placeholder `PositionedGlyph.text` for a cluster-continuation glyph —
+ * deliberately NOT `""`. pdf.js's own text-extraction fallback is
+ * `this.toUnicode.get(charcode) || charcode` (its font.js, confirmed by
+ * reading the shipped `pdf.worker.mjs`): an empty string is falsy in JS, so
+ * a `""` ToUnicode mapping is silently treated as "no mapping" and pdf.js
+ * substitutes the raw glyph id as if it were a Unicode code point instead —
+ * producing garbage ASCII characters on copy for exactly the multi-glyph
+ * clusters this field exists to get right (confirmed directly: glyph ids
+ * 65/64 in a real Malayalam conjunct came back as literal "A"/"@" on copy
+ * before this constant replaced the empty string). A real, if invisible,
+ * character is truthy and survives that fallback correctly.
+ */
+export const CLUSTER_CONTINUATION_TEXT = "​";
 
 /** Fields shared by any paintable run of glyphs, real document content or not. */
 interface GlyphRunFields {

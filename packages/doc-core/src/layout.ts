@@ -2,15 +2,16 @@ import type { Node as PMNode } from "prosemirror-model";
 import { pickFont, type FontSet, type LoadedFont } from "./fonts.js";
 import { shapeText, type ShapedGlyph } from "./shape.js";
 import { findBreakOpportunities } from "./linebreak.js";
-import type {
-  DisplayItem,
-  DisplayList,
-  FontRef,
-  FooterGlyphRunItem,
-  GlyphRunItem,
-  PageDisplayList,
-  PositionedGlyph,
-  RGBA,
+import {
+  CLUSTER_CONTINUATION_TEXT,
+  type DisplayItem,
+  type DisplayList,
+  type FontRef,
+  type FooterGlyphRunItem,
+  type GlyphRunItem,
+  type PageDisplayList,
+  type PositionedGlyph,
+  type RGBA,
 } from "./displaylist.js";
 
 /** Decodes a base64 payload (no `data:...;base64,` prefix — callers strip that) into raw bytes. `atob` is a standard Web/Node global, no bundler polyfill needed. */
@@ -100,6 +101,8 @@ interface ParagraphGlyph {
   color: string | null;
   /** Offset (points, +down) from the line's shared baseline — 0 for normal text, negative for superscript, positive for subscript. Baked in by shapeParagraph from the run's own (unscaled) size, already reflected in this glyph's `fontSizePt` too. */
   baselineShiftPt: number;
+  /** See PositionedGlyph.text (displaylist.ts) — computed here, against whatever string was actually SHAPED (e.g. allCaps/smallCaps's uppercased form, not the stored document text), and carried through unmodified from here on. */
+  text: string;
 }
 
 interface LineGlyph {
@@ -113,6 +116,7 @@ interface LineGlyph {
   strike: boolean;
   color: string | null;
   baselineShiftPt: number;
+  text: string;
   /** See PositionedGlyph.isTab (displaylist.ts) — carried through unmodified to the final glyph, same as baselineShiftPt. */
   isTab: boolean;
 }
@@ -215,6 +219,7 @@ function buildCachedLines(lines: Line[]): CachedLine[] {
           advance: g.advance,
           clusterOffset: g.cluster - charStart,
           isTab: g.isTab,
+          text: g.text,
         })),
       });
       subStart = i;
@@ -442,6 +447,32 @@ function splitIntoStyleRuns(paragraph: PMNode, forceBold: boolean): StyleRun[] {
 }
 
 /**
+ * Per-glyph source text for a ToUnicode-safe PDF copy (see
+ * PositionedGlyph.text's own doc comment for the contract), computed
+ * against `sourceText` — the EXACT string that was shaped to produce
+ * `glyphs` (which may be a transformed form, like allCaps/smallCaps's
+ * uppercased text, not necessarily the stored document text). Groups
+ * consecutive glyphs sharing one HarfBuzz `cluster` value (same technique
+ * used throughout this file for coverage classification and line-wrap
+ * safety) and assigns that cluster's source substring to the FIRST glyph,
+ * `CLUSTER_CONTINUATION_TEXT` to the rest.
+ */
+function glyphTexts(glyphs: ShapedGlyph[], sourceText: string): string[] {
+  const out: string[] = new Array(glyphs.length);
+  let i = 0;
+  while (i < glyphs.length) {
+    let j = i + 1;
+    while (j < glyphs.length && glyphs[j]!.cluster === glyphs[i]!.cluster) j++;
+    const clusterStart = glyphs[i]!.cluster;
+    const clusterEnd = j < glyphs.length ? glyphs[j]!.cluster : sourceText.length;
+    const text = clusterEnd > clusterStart ? sourceText.slice(clusterStart, clusterEnd) : CLUSTER_CONTINUATION_TEXT;
+    for (let k = i; k < j; k++) out[k] = k === i ? text : CLUSTER_CONTINUATION_TEXT;
+    i = j;
+  }
+  return out;
+}
+
+/**
  * Shapes each style run separately (HarfBuzz can't shape mixed-font text in
  * one call) and concatenates the results into one paragraph-relative glyph
  * stream. Cross-run kerning loss at a style boundary is correct, expected
@@ -482,7 +513,7 @@ function shapeParagraph(
     // A glyph carries whichever font actually shaped it — bold/italic still
     // pick the fallback's own bold/italic face, so a fallback-rendered
     // character in a bold run doesn't come out visually regular-weight.
-    const pushGlyph = (g: ShapedGlyph, glyphFont: LoadedFont): void => {
+    const pushGlyph = (g: ShapedGlyph, glyphFont: LoadedFont, text: string): void => {
       // smallCaps only shrinks a glyph whose ORIGINAL character was
       // actually lowercase (a letter with a distinct upper/lower form) —
       // a character already uppercase, a digit, or punctuation stays at
@@ -501,13 +532,20 @@ function shapeParagraph(
         strike: run.strike,
         color: run.color,
         baselineShiftPt,
+        text,
       });
     };
 
     const primaryGlyphs = shapeText(font, shapedText);
+    // Computed against `shapedText` (whatever was actually SHAPED — an
+    // allCaps/smallCaps run's uppercased form, not `run.text`), so a PDF
+    // copy of transformed text returns what's actually displayed, matching
+    // caps.spec.ts's own documented contract ("PDF text extraction shows
+    // the transform").
+    const primaryTexts = glyphTexts(primaryGlyphs, shapedText);
     const fallbackFonts = fallbackFontSets.map((fs) => pickFont(fs, run.bold, run.italic));
     if (fallbackFonts.length === 0) {
-      for (const g of primaryGlyphs) pushGlyph(g, font);
+      for (let i = 0; i < primaryGlyphs.length; i++) pushGlyph(primaryGlyphs[i]!, font, primaryTexts[i]!);
       continue;
     }
 
@@ -557,7 +595,7 @@ function shapeParagraph(
       const glyphEnd = clusterRuns[spanEnd - 1]!.glyphEnd;
 
       if (covered) {
-        for (let i = glyphStart; i < glyphEnd; i++) pushGlyph(primaryGlyphs[i]!, font);
+        for (let i = glyphStart; i < glyphEnd; i++) pushGlyph(primaryGlyphs[i]!, font, primaryTexts[i]!);
       } else {
         const minCluster = clusterRuns[spanStart]!.cluster;
         // The end boundary is wherever the NEXT cluster-run starts (always
@@ -580,7 +618,11 @@ function shapeParagraph(
           }
           chosen = { font: candidate, glyphs };
         }
-        for (const g of chosen!.glyphs) pushGlyph({ ...g, cluster: g.cluster + minCluster }, chosen!.font);
+        const fallbackTexts = glyphTexts(chosen!.glyphs, substring);
+        for (let i = 0; i < chosen!.glyphs.length; i++) {
+          const g = chosen!.glyphs[i]!;
+          pushGlyph({ ...g, cluster: g.cluster + minCluster }, chosen!.font, fallbackTexts[i]!);
+        }
       }
       spanStart = spanEnd;
     }
@@ -597,11 +639,17 @@ function shapeParagraph(
  */
 function shapeMarkerGlyphs(text: string, font: LoadedFont, fontSizePt: number): PositionedGlyph[] {
   const scale = fontSizePt / font.unitsPerEm;
+  const shaped = shapeText(font, text);
+  // clusterOffset is forced to 0 for every glyph here (see doc comment
+  // above), but `text` (glyphTexts) still needs shapeText's own per-glyph
+  // `cluster` to group multi-glyph clusters correctly.
+  const texts = glyphTexts(shaped, text);
   const out: PositionedGlyph[] = [];
   let x = 0;
-  for (const g of shapeText(font, text)) {
+  for (let i = 0; i < shaped.length; i++) {
+    const g = shaped[i]!;
     const advance = g.xAdvance * scale;
-    out.push({ glyphId: g.glyphId, x, y: 0, advance, clusterOffset: 0 });
+    out.push({ glyphId: g.glyphId, x, y: 0, advance, clusterOffset: 0, text: texts[i]! });
     x += advance;
   }
   return out;
@@ -814,6 +862,7 @@ function layoutParagraphLines(
         strike: g.strike,
         color: g.color,
         baselineShiftPt: g.baselineShiftPt,
+        text: g.text,
         isTab,
       });
       x += glyphAdvance;

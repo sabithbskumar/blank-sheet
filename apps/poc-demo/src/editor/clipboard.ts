@@ -499,19 +499,32 @@ function walkHtml(root: Node): HtmlBlock[] {
     if (depth > MAX_HTML_DEPTH) return;
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent ?? "";
-      // A pure-whitespace text node (as opposed to one with real content
-      // that merely STARTS or ENDS with a space, which is left untouched)
-      // only ever shows up here as formatting between sibling block-level
-      // tags — mammoth/odtImport.ts's own HTML builders never emit it (they
-      // concatenate block strings with no separator), but `marked`'s HTML
-      // output (markdown.ts's own import path) is pretty-printed with real
-      // newlines between block tags, which would otherwise materialize as a
-      // spurious extra paragraph containing just "\n" for every block
-      // boundary. Same failure mode odtImport.ts's own doc comment describes
-      // for a stray trailing "\n" turning into a visible tofu paragraph.
-      if (!text.trim()) return;
+      // A pure-whitespace text node shows up here two different ways, which
+      // must NOT be treated alike. (1) Formatting between sibling
+      // block-level tags — this app's own markdown-import HTML output
+      // (`marked`) is pretty-printed with real newlines between block tags,
+      // which would otherwise materialize as a spurious extra paragraph
+      // containing just "\n" (same failure mode odtImport.ts's own doc
+      // comment describes for a stray trailing "\n" turning into a visible
+      // tofu paragraph); mammoth/odtImport.ts's own HTML builders never
+      // emit this at all (they concatenate block strings with no
+      // separator). (2) A single literal space sitting between two
+      // adjacent INLINE elements in real-world externally-authored HTML —
+      // e.g. `<span>word1</span> <span>word2</span>`, extremely common in
+      // clipboard HTML copied from other sites/apps (confirmed via a real
+      // bug report: pasting Malayalam text copied from elsewhere silently
+      // dropped every inter-word space, merging words together). Case (1)
+      // always contains a newline; case (2) never does — matching how
+      // HTML's own whitespace-collapsing rules distinguish structural
+      // indentation from meaningful inter-content spacing. So: a
+      // whitespace-only node with a newline (or truly empty) is dropped, a
+      // whitespace-only node with none collapses to one space rather than
+      // vanishing. A node with real content that merely STARTS or ENDS
+      // with a space is untouched either way.
+      const isWhitespaceOnly = !text.trim();
+      if (isWhitespaceOnly && (text.length === 0 || text.includes("\n"))) return;
       const runs = currentRuns();
-      if (runs) runs.push({ text, strong, em, underline, strike, fontSize, color, fontFamily, script, caps });
+      if (runs) runs.push({ text: isWhitespaceOnly ? " " : text, strong, em, underline, strike, fontSize, color, fontFamily, script, caps });
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;

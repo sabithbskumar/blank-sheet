@@ -35,11 +35,12 @@ test.beforeEach(async ({ page }) => {
 test("FF1: a character missing from the body font is rendered by the bundled Noto Sans fallback, not dropped as tofu", async ({ page }) => {
   await goToEmptyParagraph(page);
   // "Start"/"Word" deliberately avoid any "ft" letter pair — Source Serif 4
-  // forms an "ft" ligature glyph with no direct cmap entry, which this
-  // app's PDF ToUnicode generation (pdf-lib's automatic, cmap-reachable-
-  // glyphs-only strategy) can't map back to text; that's a real, but
-  // separate and pre-existing, gap unrelated to font-fallback behavior —
-  // confirmed to reproduce identically on the pre-fallback codebase.
+  // forms an "ft" ligature glyph, which used to have no usable PDF
+  // ToUnicode entry (pdf-lib's default per-codepoint CMap only reaches
+  // glyphs via an isolated codepoint lookup, never a contextual ligature).
+  // That gap is now fixed (see PositionedGlyph.text/CLUSTER_CONTINUATION_TEXT
+  // in doc-core and FF5 below) — kept avoiding it here anyway since this
+  // test is specifically about fallback-font behavior, not ligatures.
   await page.keyboard.type(`Start${FALLBACK_CHAR}Word`);
   await waitForIdle(page);
 
@@ -107,4 +108,39 @@ test("FF4: uploading a custom font adds a second fallback tier for glyphs even N
   expect(afterFontId, "after upload, the same character now resolves through the newly-loaded custom fallback tier").toMatch(
     /^custom-fallback-/,
   );
+});
+
+/**
+ * Regression for a real user report: copying Malayalam text out of an
+ * exported PDF produced wrong letters. Root cause traced to pdf-lib's
+ * default PDF ToUnicode CMap (the reverse glyph-id -> text mapping a PDF
+ * reader uses on copy) being built from an isolated, single-codepoint
+ * `glyphForCodePoint` lookup per character — never reachable for a glyph
+ * HarfBuzz's real shaping pass only produces contextually (a ligature, or
+ * an Indic conjunct/reordered cluster). This app now builds its own
+ * ToUnicode CMap from the exact glyph ids it painted (see
+ * PositionedGlyph.text in doc-core's displaylist.ts and
+ * installToUnicodeOverride in pdfRenderer.ts).
+ *
+ * A real Malayalam font isn't bundled in this repo, so this exercises the
+ * identical code path (shapeParagraph's fallback-font tier, a multi-glyph
+ * single-character-cluster ligature) with an already-bundled font instead:
+ * Source Serif 4 shapes "ft" as one ligature glyph. Before the fix, that
+ * glyph id had either no ToUnicode entry (pdf.js's own fallback then
+ * treats the raw glyph id as if it were a Unicode code point, producing
+ * garbage ASCII — confirmed directly: glyph ids 65/64 came back as literal
+ * "A"/"@") or, if mapped to `""` for a cluster's continuation glyph, hit
+ * the exact same bug (pdf.js's `toUnicode.get(charcode) || charcode`
+ * treats `""` as falsy). No spaces are adjacent to the ligature word here
+ * deliberately — a separate, real pdf.js text-extraction heuristic quirk
+ * can still drop/insert whitespace next to a multi-character glyph
+ * mapping; that's a distinct, unresolved limitation this test isn't
+ * about.
+ */
+test("FF5: a font's own ligature glyph (one glyph, multiple source characters) round-trips exactly through PDF copy", async ({ page }) => {
+  await goToEmptyParagraph(page);
+  await page.keyboard.type("Startcraftword");
+  await waitForIdle(page);
+  const text = await getPdfText(page);
+  expect(text).toContain("Startcraftword");
 });

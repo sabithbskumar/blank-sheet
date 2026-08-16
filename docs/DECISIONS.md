@@ -1918,3 +1918,172 @@ image) was round-tripped through actual LibreOffice
 to visually confirm every one of them — including the page break
 actually producing a second page and the rowspan cell actually
 merging — renders correctly to a real OOXML consumer.
+
+## 20. PDF export: ToUnicode CMap correctness for complex-script/ligature copy-paste
+
+**The problem**, reported by a real user: loading a Malayalam font,
+typing Malayalam text, exporting to PDF, and copying the text back out
+produced wrong letters — sometimes stray ASCII garbage.
+
+**Root cause**: `pdfRenderer.ts` already paints exactly the glyph ids
+HarfBuzz's real shaping pass chose (see this file's own header comment on
+why — avoiding a second, independent shaping pass through pdf-lib/
+fontkit). But the PDF's ToUnicode CMap (the reverse glyph-id -> text
+mapping a reader uses on copy/select) was left to `@cantoo/pdf-lib`'s
+default `CustomFontEmbedder.embedUnicodeCmap`, which builds it by
+iterating the font's `characterSet` and calling `glyphForCodePoint` per
+*isolated* codepoint — an entirely different, un-contextual "shaping"
+pass. For a complex script, HarfBuzz's real shaping routinely produces
+glyphs only reachable contextually (a Malayalam conjunct/reordered
+cluster, or even an ordinary Latin ligature like "ft") that this
+per-codepoint lookup can never produce. Confirmed directly with a real
+Malayalam font (`NotoSansMalayalam-Regular.ttf`, not committed — same
+"real font, never committed" convention as §13's original fallback-font
+bug hunt) and a real user-shaped phrase: glyph ids with no reachable
+per-codepoint mapping came back on copy as literal wrong ASCII letters.
+
+**The fix, three layers, two of them found only because a real user kept
+testing past the first "fix"**:
+
+1. **doc-core now tags every painted glyph with its own source text**
+   (`PositionedGlyph.text` in `displaylist.ts`). `buildCachedLines` and
+   `shapeMarkerGlyphs` (`layout.ts`) group each style run's shaped glyphs
+   into cluster-runs (same "consecutive glyphs sharing one HarfBuzz
+   `cluster` value" technique §13 already established for coverage
+   classification and line-wrap safety) and set the FIRST glyph of each
+   cluster to that cluster's exact source substring.
+
+2. **First attempt — a bug found via real testing.** A cluster's
+   non-first glyphs (e.g. the second glyph of a two-glyph Malayalam
+   conjunct) initially mapped to `""`, the natural "produces no text on
+   copy" PDF convention, and `pdfRenderer.ts` built a ToUnicode CMap keyed
+   directly by native glyph id, first-non-empty-mapping-wins. `""`
+   reproduced the *exact same* wrong-letter symptom the fix was supposed
+   to solve. Traced by reading `pdf.worker.mjs` directly: pdf.js's own
+   text-extraction fallback is `this.toUnicode.get(charcode) || charcode`
+   — `""` is falsy in JS, so pdf.js treats an empty mapping as "no
+   mapping" and substitutes the raw glyph id as if it were a Unicode code
+   point (confirmed: glyph ids 65/64 came back as literal "A"/"@", i.e.
+   `String.fromCharCode(65/64)`). Fixed by mapping continuation glyphs to
+   `CLUSTER_CONTINUATION_TEXT` (`displaylist.ts`, a zero-width space) — a
+   real but invisible, and therefore truthy, character — instead of `""`.
+   `layout.ts`'s `clusterText` helper also guards the *first* glyph of a
+   cluster against ever computing an empty slice (a hypothetical
+   non-monotonic cluster ordering from some other script, not observed
+   with real data), for the same reason.
+
+3. **Second attempt — a deeper, structural bug, again found only by a
+   real user testing a second, different real phrase after "fix" #2**:
+   copying `ഇവിടെ മലയാളം എഴുതാം. ഇത് കൊള്ളാലോ` still came back with wrong
+   letters — `ഇത്` came back as `ഇതാം`, `കൊള്ളാലോ` came back as
+   `ടെള്ളാലോ`. Traced with a real glyph/text dump: HarfBuzz's shaper
+   legitimately reuses ONE native glyph id for DIFFERENT clusters in
+   different words — glyph id 38 painted `"താം"` in one word and
+   `"ത്"` in another; glyph id 71 painted `"ടെ"` in one word and
+   `"കൊ"` in another. A PDF ToUnicode CMap can only give one CID one
+   meaning for the *entire* document, so "first mapping for this glyph id
+   wins" was structurally guaranteed to corrupt every later reuse with a
+   different meaning — not a rare edge case, this specific short test
+   sentence hit it twice. Not fixable by any smarter merge heuristic
+   ("most common wins" would still corrupt the minority occurrences,
+   unpredictably) — the CID space itself has to grow. Fixed properly in
+   `pdfRenderer.ts`'s `GlyphCidAssigner`: a native glyph id keeps itself
+   as its own CID the first time it's used (identity, the overwhelmingly
+   common case — most glyphs mean one thing throughout a document); a
+   *reuse* with different text gets a fresh synthetic CID, numbered
+   starting just above the font's own real glyph count
+   (`embedder.font.numGlyphs`, via `@pdf-lib/fontkit`'s real API, so it
+   can never collide with a real glyph id). This makes `CIDToGIDMap:
+   'Identity'` (pdf-lib's hardcoded default, assumed by its own
+   `computeWidths` too) no longer sufficient — `installCidRemapOverride`
+   additionally replaces `embedCIDFontDict` wholesale with one that
+   writes an explicit `CIDToGIDMap` stream (each synthetic CID resolved
+   back to its real glyph for outline lookup) and a `W` widths array
+   rebuilt from `@pdf-lib/fontkit`'s own `getGlyph(gid).advanceWidth`,
+   keyed by the new CID numbering instead of raw glyph id. Rendering
+   itself (glyph outlines/positions) is completely unaffected — this is
+   purely a PDF *encoding*-layer concern, resolved back to the same real
+   glyph either way.
+
+None of `pdfRenderer.ts`'s two private-embedder reaches (`embedUnicodeCmap`,
+`embedCIDFontDict`) have a public pdf-lib API equivalent; reimplementing the
+surrounding FontDescriptor/font-stream embedding to avoid the reach
+entirely felt like far more risk than overriding two methods pdf-lib
+itself created (`embedFontDescriptor`, called from the override, is
+reused unmodified).
+
+**A separate, NOT fixed, limitation found during this investigation**:
+copying text adjacent to any single glyph whose ToUnicode maps to more
+than one character (any ligature, not just complex scripts) can still
+lose or gain a whitespace character on copy. Root cause identified (not
+just observed): pdf.js's `getTextContent` heuristically inserts a
+literal space whenever the geometric gap between two consecutive
+glyph-positioning operations falls in a "looks like an inter-word gap"
+range (`spaceInFlowMin`/`spaceInFlowMax`, `pdf.worker.mjs`) — a heuristic
+tuned for PDF generators that rely on natural font-declared advances,
+which doesn't hold for this app's deliberate one-`Tm`-per-glyph painting
+strategy (see `pdfRenderer.ts`'s header comment) once a glyph's declared
+width no longer corresponds 1:1 with its ToUnicode character count.
+Confirmed to reproduce identically with plain Source Serif 4 Latin text
+("craft word" extracts as "craftword", losing the real space) — i.e. not
+Malayalam-specific and not introduced by this fix (this fix touches zero
+positioning code); pre-existing and orthogonal to character-identity
+correctness. Left as a known gap: fixing it for real would mean changing
+how glyphs within one styled run are painted (e.g. one `TJ` array per
+run instead of `N` separate absolute `Tm`+`Tj` calls), a materially
+larger change to a hot rendering path, out of scope for this fix.
+
+Permanent regression coverage: `font-fallback.spec.ts` FF5 — Source
+Serif 4's own "ft" ligature (one glyph, two source characters) round-
+trips exactly through PDF copy, with no adjacent whitespace so the test
+targets character identity specifically, not the separate whitespace
+limitation above. No Malayalam-specific test is committed (no Malayalam
+font is bundled in this repo, matching §13's precedent) — verified
+manually instead with a real Malayalam font and a real Malayalam phrase,
+per this project's established "real fixtures over guessed-at shapes"
+discipline (§13, §10).
+
+**A regression this fix itself introduced, caught by the existing full
+test suite, not new testing**: `PositionedGlyph.text` was first computed
+in `buildCachedLines`, sliced out of `node.textContent` — the RAW,
+stored document text. That's wrong whenever what's actually painted
+differs from what's stored, which allCaps/smallCaps does on purpose
+(`shapeParagraph`'s own `shapedText = run.text.toUpperCase()`) —
+`caps.spec.ts`'s C2 already asserted the established, correct contract
+("PDF text extraction shows the transform"), and started failing:
+copying small-caps/all-caps text returned the ORIGINAL lowercase, not
+what was visually shown. Fixed by moving `text` computation to where the
+correctly-transformed string is still in scope — `shapeParagraph`'s own
+`shapedText`/fallback `substring`, via a new shared `glyphTexts` helper —
+and threading it straight through `ParagraphGlyph` -> `LineGlyph` ->
+`PositionedGlyph` unchanged, rather than reconstructing it later from a
+string that's sometimes the wrong one. `buildCachedLines` no longer
+takes a `text` parameter at all. Caught by `caps.spec.ts` C2/C4/C5/C6/C7
+(five tests, all failing identically) on a routine full-suite rerun
+before this fix was considered done — a reminder that "the new field
+only has one write site" doesn't mean "that write site has the right
+string in scope."
+
+## Addendum — clipboard paste dropped inter-word spaces from external HTML
+
+**The problem**, reported by the same user in the same investigation:
+copying Malayalam text from elsewhere and pasting it into the editor
+silently dropped every space between words.
+
+**Root cause**: `clipboard.ts`'s `walkHtml` (the shared HTML-to-doc-nodes
+walk behind paste, and behind every import path that goes through
+`parseHtmlToNodes`) dropped any whitespace-only text node outright
+(`if (!text.trim()) return;`). That's correct for ONE of the two real
+shapes a whitespace-only node takes — pretty-printed indentation between
+sibling BLOCK tags (this app's own markdown-import HTML, via `marked`,
+uses real newlines there) — but wrong for the other: a single literal
+space sitting between two adjacent INLINE elements in real,
+externally-authored HTML (`<span>word1</span> <span>word2</span>`,
+extremely common in clipboard HTML copied from other sites/apps). Fixed
+by distinguishing the two the same way HTML's own whitespace-collapsing
+algorithm does: a whitespace-only node containing a newline (or truly
+empty) is structural and gets dropped; one with no newline collapses to
+a single space rather than vanishing. Verified via the existing
+`clipboard.spec.ts`/`markdown.spec.ts` suites (14 tests, all still
+passing) — the markdown-import path this distinction exists to protect
+was exercised by MD7/MD8/MD9 and stayed correct.

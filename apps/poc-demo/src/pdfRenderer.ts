@@ -1,6 +1,7 @@
 import {
   PDFDocument,
   PDFHexString,
+  PDFString,
   rgb,
   pushGraphicsState,
   popGraphicsState,
@@ -15,8 +16,7 @@ import {
   type PDFOperator,
 } from "@cantoo/pdf-lib";
 import fontkit from "@pdf-lib/fontkit";
-import type { DisplayList } from "@blank-sheet/doc-core";
-import type { LoadedFont } from "@blank-sheet/doc-core";
+import type { DisplayList, LoadedFont } from "@blank-sheet/doc-core";
 import { throwIfAborted, yieldToBrowser, type Progress } from "./async.js";
 
 export interface RenderToPdfOptions {
@@ -49,14 +49,160 @@ function runWidth(item: DecoratableGlyphRun): number {
   return last.x + last.advance - first.x;
 }
 
+function utf16CodeUnitsHex(text: string): string {
+  let hex = "";
+  for (let i = 0; i < text.length; i++) hex += text.charCodeAt(i).toString(16).padStart(4, "0");
+  return hex;
+}
+
+const BFCHAR_CHUNK_SIZE = 100;
+
+/** A PDF ToUnicode CMap (PostScript-ish CMap syntax, same shape pdf-lib's own default one uses) mapping our own glyph id -> exact source text, chunked to the spec's 100-entries-per-beginbfchar block limit. */
+function buildToUnicodeCmap(glyphUnicode: Map<number, string>): string {
+  const entries = [...glyphUnicode.entries()].sort((a, b) => a[0] - b[0]);
+  const lines = entries.map(([glyphId, text]) => `<${glyphId.toString(16).padStart(4, "0")}> <${utf16CodeUnitsHex(text)}>`);
+  let blocks = "";
+  for (let i = 0; i < lines.length; i += BFCHAR_CHUNK_SIZE) {
+    const chunk = lines.slice(i, i + BFCHAR_CHUNK_SIZE);
+    blocks += `${chunk.length} beginbfchar\n${chunk.join("\n")}\nendbfchar\n`;
+  }
+  return `/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000><ffff>
+endcodespacerange
+${blocks}endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end`;
+}
+
+/** The subset of PDFContext's public API these overrides need. */
+interface PdfLibContextLike {
+  flateStream: (contents: string | Uint8Array) => unknown;
+  register: (obj: unknown) => unknown;
+  obj: (literal: Record<string, unknown>) => unknown;
+}
+
+/**
+ * Assigns each painted (native glyph id, source text) pair actually used by
+ * one font a PDF CID (the code this file writes into each `Tj`/`showText`
+ * call). A native glyph id gets to keep itself as its own CID — the
+ * overwhelmingly common case, and what makes `CIDToGIDMap` stay a pure
+ * identity pass-through for every glyph used consistently. Only a native
+ * glyph id reused with a genuinely DIFFERENT source text (HarfBuzz legally
+ * reuses one glyph shape across unrelated clusters/words — confirmed with
+ * real Malayalam text: the same glyph id painted "ടെ" in one word and
+ * "കൊ" in another) gets a fresh, synthetic CID starting just above the
+ * font's own real glyph count — so it can never collide with a real
+ * glyph id. This is what makes per-occurrence-correct ToUnicode possible
+ * at all: a PDF ToUnicode CMap can only give one CID one meaning for the
+ * WHOLE document, so two different meanings for what HarfBuzz calls "the
+ * same glyph" must become two different CIDs, not one glyph id doing
+ * double duty.
+ */
+class GlyphCidAssigner {
+  private readonly firstTextByGlyph = new Map<number, string>();
+  private readonly cidByPair = new Map<string, number>();
+  private nextSyntheticCid: number;
+  readonly cidToGid = new Map<number, number>();
+  readonly cidToText = new Map<number, string>();
+
+  constructor(numGlyphs: number) {
+    this.nextSyntheticCid = numGlyphs;
+  }
+
+  cidFor(glyphId: number, text: string): number {
+    const key = `${glyphId} ${text}`;
+    const existing = this.cidByPair.get(key);
+    if (existing !== undefined) return existing;
+
+    const firstText = this.firstTextByGlyph.get(glyphId);
+    const cid = firstText === undefined ? glyphId : this.nextSyntheticCid++;
+    if (firstText === undefined) this.firstTextByGlyph.set(glyphId, text);
+    this.cidByPair.set(key, cid);
+    this.cidToGid.set(cid, glyphId);
+    this.cidToText.set(cid, text);
+    return cid;
+  }
+}
+
+/**
+ * Replaces pdf-lib's own ToUnicode CMap AND CIDToGIDMap/widths construction
+ * (`CustomFontEmbedder.embedUnicodeCmap`/`embedCIDFontDict`, called
+ * internally during `pdfDoc.save()`) with ones built from `assigner`'s own
+ * ground truth. pdf-lib's default ToUnicode CMap is built by iterating the
+ * font's `characterSet` and doing an isolated, single-codepoint
+ * `glyphForCodePoint` lookup per character — a different, un-contextual
+ * "shaping" pass from the real HarfBuzz pass `shape.ts` already ran to pick
+ * the glyph ids this file paints (see this file's own header comment), and
+ * its default `CIDToGIDMap: 'Identity'` (assumed by `computeWidths` too)
+ * can't express the same glyph id meaning two different things depending
+ * on where it's used. There's no public pdf-lib API for either, so this
+ * reaches into the embedder instance pdf-lib itself created and swaps in
+ * our own before `pdfDoc.save()` invokes it.
+ */
+function installCidRemapOverride(pdfFont: PDFFont, assigner: GlyphCidAssigner): void {
+  if (assigner.cidToGid.size === 0) return;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const embedder = (pdfFont as any).embedder;
+
+  const cmapText = buildToUnicodeCmap(assigner.cidToText);
+
+  const cidGidEntries = [...assigner.cidToGid.entries()].sort((a, b) => a[0] - b[0]);
+  const maxCid = cidGidEntries[cidGidEntries.length - 1]![0];
+  const cidToGidBytes = new Uint8Array((maxCid + 1) * 2);
+  for (const [cid, gid] of cidGidEntries) {
+    cidToGidBytes[cid * 2] = (gid >> 8) & 0xff;
+    cidToGidBytes[cid * 2 + 1] = gid & 0xff;
+  }
+
+  // Same `1000 / unitsPerEm` convention CustomFontEmbedder's own
+  // constructor uses for its `scale` field — CID font widths are always
+  // expressed in a 1000-unit em, independent of the font's real unitsPerEm.
+  const scale = 1000 / embedder.font.unitsPerEm;
+  const widths: (number | number[])[] = [];
+  for (const [cid, gid] of cidGidEntries) {
+    const glyph = embedder.font.getGlyph(gid);
+    widths.push(cid, [glyph.advanceWidth * scale]);
+  }
+
+  embedder.embedUnicodeCmap = (context: PdfLibContextLike) => context.register(context.flateStream(cmapText));
+
+  embedder.embedCIDFontDict = async (context: PdfLibContextLike) => {
+    const fontDescriptorRef = await embedder.embedFontDescriptor(context);
+    const cidToGidMapRef = context.register(context.flateStream(cidToGidBytes));
+    const cidFontDict = context.obj({
+      Type: "Font",
+      Subtype: embedder.font.cff ? "CIDFontType0" : "CIDFontType2",
+      CIDToGIDMap: cidToGidMapRef,
+      BaseFont: embedder.baseFontName,
+      CIDSystemInfo: { Registry: PDFString.of("Adobe"), Ordering: PDFString.of("Identity"), Supplement: 0 },
+      FontDescriptor: fontDescriptorRef,
+      W: widths,
+    });
+    return context.register(cidFontDict);
+  };
+}
+
 /**
  * Renders a DisplayList to PDF bytes as real, selectable/searchable text —
- * each font variant is embedded once (whole file, not subsetted: pdf-lib
- * always writes CIDToGIDMap=Identity when not subsetting, so CID equals
- * our own glyph id directly, with no subsetter glyph-renumbering table to
- * reverse-engineer), and every glyph is shown via its own explicit text
- * matrix + Tj with its glyph id encoded directly as the 2-byte Identity-H
- * code. Deliberately not using pdf-lib's embedFont().encodeText()/drawText,
+ * each font variant is embedded once (whole file, not subsetted), and every
+ * glyph is shown via its own explicit text matrix + Tj with a CID encoded
+ * directly as the 2-byte Identity-H code. That CID equals the glyph's own
+ * HarfBuzz-chosen glyph id for the overwhelmingly common case; only when
+ * the very same glyph id gets reused for genuinely different source text
+ * elsewhere in the document (real, not rare, for a complex script — see
+ * GlyphCidAssigner) does it get its own synthetic CID instead, resolved
+ * back to the real glyph via installCidRemapOverride's own explicit
+ * CIDToGIDMap (pdf-lib's default assumes CIDToGIDMap=Identity when not
+ * subsetting, i.e. CID always equals glyph id — true almost everywhere,
+ * but not sufficient for correct copy-paste on its own). Deliberately not
+ * using pdf-lib's embedFont().encodeText()/drawText,
  * which shape a JS string through fontkit's own layout — a second,
  * independently computed shaping pass, exactly what this project has
  * avoided everywhere else. Setting each glyph's position via its own Tm
@@ -89,6 +235,17 @@ export async function renderToPdf(
   const embeddedFonts = new Map<string, PDFFont>();
   for (const [fontId, font] of Object.entries(fonts)) {
     embeddedFonts.set(fontId, await pdfDoc.embedFont(font.bytes, { subset: false }));
+  }
+
+  // One CID assigner per font, seeded with that font's own real glyph
+  // count (fontkit's own `numGlyphs`, via the same private embedder reach
+  // installCidRemapOverride needs anyway) so synthetic disambiguation CIDs
+  // can never collide with a real glyph id.
+  const cidAssigners = new Map<string, GlyphCidAssigner>();
+  for (const [fontId, pdfFont] of embeddedFonts) {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const numGlyphs = (pdfFont as any).embedder.font.numGlyphs as number;
+    cidAssigners.set(fontId, new GlyphCidAssigner(numGlyphs));
   }
 
   for (const page of displayList.pages) {
@@ -138,6 +295,7 @@ export async function renderToPdf(
         setFontAndSize(fontName, item.fontSizePt),
       ];
 
+      const assigner = cidAssigners.get(item.fontId)!;
       for (const glyph of item.glyphs) {
         // A tab's synthetic glyph carries a real position/advance for
         // hit-testing but paints nothing — its own shaped glyphId is
@@ -146,7 +304,8 @@ export async function renderToPdf(
         const x = item.originX + glyph.x;
         const y = pageHeight - (item.originY + glyph.y);
         ops.push(setTextMatrix(1, 0, 0, 1, x, y));
-        ops.push(showText(PDFHexString.of(glyph.glyphId.toString(16).padStart(4, "0"))));
+        const cid = glyph.text !== undefined ? assigner.cidFor(glyph.glyphId, glyph.text) : glyph.glyphId;
+        ops.push(showText(PDFHexString.of(cid.toString(16).padStart(4, "0"))));
       }
 
       ops.push(endText(), popGraphicsState());
@@ -173,6 +332,10 @@ export async function renderToPdf(
     options?.onProgress?.({ done: page.pageIndex + 1, total });
     throwIfAborted(options?.signal);
     await yieldToBrowser();
+  }
+
+  for (const [fontId, pdfFont] of embeddedFonts) {
+    installCidRemapOverride(pdfFont, cidAssigners.get(fontId)!);
   }
 
   return pdfDoc.save();
