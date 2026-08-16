@@ -919,6 +919,23 @@ this project's established discipline (§10, §5 below) of preferring real
 fixtures over guessed-at shapes wherever the bug class makes that
 possible.
 
+**Addendum — Noto Sans Malayalam bundled as a first-class, user-selectable
+family.** Every real Malayalam testing this file and §20 describe (both
+the original three-bug hunt and the ToUnicode/CID work) depended on a
+Malayalam font being loaded via the manual "Upload Font" fallback-tier
+picker, since none was bundled — real, but not reachable from a fresh
+page load, and not exercised by any committed regression test. Added
+`NotoSansMalayalam-{Regular,Bold}.ttf` (SIL OFL 1.1, same license family
+as the already-bundled Noto Sans; `OFL-NotoSansMalayalam.txt`) to
+`fixture.ts`'s `FONT_OPTIONS` as a normal third family alongside Source
+Serif 4 and PT Serif — appears in the font-family `<select>`, usable as
+the PRIMARY font for a run (not just the invisible fallback tier), no
+new code path. Noto Sans Malayalam ships no italic face (Malayalam has
+no conventional italic form); `urls.italic`/`urls.boldItalic` reuse the
+regular/bold files rather than leaving them unset, so an italic-marked
+run in this font renders upright instead of erroring or silently
+substituting a different family.
+
 ## 14. Testing conventions
 
 - **Repro-then-regress workflow.** Nearly every bug fix in this log

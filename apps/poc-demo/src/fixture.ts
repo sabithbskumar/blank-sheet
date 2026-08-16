@@ -41,6 +41,21 @@ export const FONT_OPTIONS: FontOption[] = [
       boldItalic: "/fonts/PTSerif-BoldItalic.ttf",
     },
   },
+  {
+    id: "noto-sans-malayalam",
+    family: "Noto Sans Malayalam",
+    flavor: "TrueType (quadratic)",
+    urls: {
+      regular: "/fonts/NotoSansMalayalam-Regular.ttf",
+      bold: "/fonts/NotoSansMalayalam-Bold.ttf",
+      // Noto Sans Malayalam ships no italic face (Malayalam has no
+      // conventional italic form) — reusing regular/bold here means an
+      // italic-marked run in this font renders upright rather than
+      // crashing or silently falling back to a different family.
+      italic: "/fonts/NotoSansMalayalam-Regular.ttf",
+      boldItalic: "/fonts/NotoSansMalayalam-Bold.ttf",
+    },
+  },
 ];
 
 export const PARAGRAPHS: string[] = [
